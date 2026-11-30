@@ -90,7 +90,7 @@ const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:a
                 requests.append((parse_qs(urlsplit(self.path).query, keep_blank_values=True), self.headers.get('X-Token')))
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"result":"NO"}')
+                self.wfile.write(b'{"protocol":2,"result":"NO"}')
 
             def log_message(self, *args):
                 pass
@@ -100,27 +100,38 @@ const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:a
         thread.start()
         try:
             for path in paths:
-                text = path.read_text().split('http_confirm() {', 1)[1].split('\n}\n', 1)[0]
-                function = 'http_confirm() {' + text + '\n}\n'
+                source = path.read_text()
+                text = source.split('approval_http() {', 1)[1].split('\n}\n', 1)[0]
+                # Redirect only the inert transport fixture, never contact the real bridge.
+                text = text.replace('127.0.0.1:3095', '127.0.0.1:' + str(server.server_port))
+                text = text.replace('port:3095', 'port:' + str(server.server_port))
+                function = 'approval_http() {' + text + '\n}\n'
+                self.assertIn('ROOT_SESSION_ID=${DSH_APPROVAL_ROOT_SESSION_ID:-}', source)
+                self.assertIn('SESSION_ID=${DSH_SESSION_ID:-}', source)
+                self.assertIn('"root_session_id=$ROOT_SESSION_ID"', source)
+                self.assertIn('"session_id=$SESSION_ID"', source)
                 for client in ('curl', 'python3', 'node'):
                     with self.subTest(path=path, client=client):
-                        select = ('command() { if [ "$1" = -v ]; then [ "$2" = ' + shlex.quote(client)
-                                  + ' ] || return 1; fi; builtin command "$@"; }\n')
-                        args = [str(server.server_port), 'fixture-token', 'inert & "命令" + % $x', '2']
-                        if 'local host=' in text:
-                            args.insert(0, '127.0.0.1')
                         env = dict(os.environ, BASH_ENV='', DSH_SESSION_ID='child-id',
+                                   TOKEN='fixture-token', DSH_CONFIRM_HTTP_CLIENT=client,
                                    DSH_APPROVAL_ROOT_SESSION_ID='root-id',
                                    DSH_APPROVAL_CONVERSATION_TITLE='主对话 & + % "标题" 😀',
-                                   DSH_APPROVAL_AGENT_TITLE='子任务\n第二行 & =')
+                                    DSH_APPROVAL_AGENT_TITLE='子任务\n第二行 & =')
+                        args = ['/confirm/submit', 'request_id=' + 'a' * 32,
+                                'cmd=inert & "命令" + % $x', 'force=2',
+                                'root_session_id=' + env['DSH_APPROVAL_ROOT_SESSION_ID'],
+                                'session_id=' + env['DSH_SESSION_ID'],
+                                'conversation_title=' + env['DSH_APPROVAL_CONVERSATION_TITLE'],
+                                'agent_title=' + env['DSH_APPROVAL_AGENT_TITLE']]
                         result = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c',
-                                                 select + function + 'http_confirm ' + shlex.join(args)],
-                                                env=env, capture_output=True, text=True, timeout=10)
+                                                 function + 'approval_http ' + shlex.join(args)],
+                                                 env=env, capture_output=True, text=True, timeout=10)
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertEqual(json.loads(result.stdout), {'result': 'NO'})
+                        self.assertEqual(json.loads(result.stdout), {'protocol': 2, 'result': 'NO'})
                         query, token = requests[-1]
                         self.assertEqual(token, 'fixture-token')
-                        self.assertEqual(query, {'cmd': [args[-2]], 'force': ['2'], 'session_id': ['child-id'],
+                        self.assertEqual(query, {'request_id': ['a' * 32],
+                                                'cmd': ['inert & "命令" + % $x'], 'force': ['2'], 'session_id': ['child-id'],
                                                 'root_session_id': ['root-id'],
                                                 'conversation_title': [env['DSH_APPROVAL_CONVERSATION_TITLE']],
                                                 'agent_title': [env['DSH_APPROVAL_AGENT_TITLE']]})
