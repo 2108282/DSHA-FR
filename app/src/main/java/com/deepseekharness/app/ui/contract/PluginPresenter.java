@@ -22,6 +22,7 @@ import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import com.deepseekharness.app.R;
+import com.deepseekharness.app.ui.DshaCardDialogs;
 import com.deepseekharness.app.ui.ModernBadgeView;
 import com.deepseekharness.app.ui.MonetEngine;
 
@@ -556,11 +557,14 @@ public class PluginPresenter implements PluginActions {
             ToastHelper.makeText(context, "没有可回退的历史版本", Toast.LENGTH_SHORT).show();
             return;
         }
-        new com.deepseekharness.app.ui.DshaDialogBuilder(activity)
-                .setTitle("回退插件版本？")
-                .setMessage("是否将 " + item.name + " 回退至上一版本 v" + item.rollbackVersion + "？\n\n回退后将保留启用状态，重启 Web 后生效。")
-                .setPositiveButton("确认回退", (d, which) -> repository.rollback(item))
-                .setNegativeButton("取消", null)
+        DshaCardDialogs.confirm(
+                activity,
+                "回退插件版本？",
+                "是否将 " + item.name + " 回退至上一版本 v" + item.rollbackVersion + "？\n\n回退后将保留启用状态，重启 Web 后生效。",
+                "取消",
+                "确认回退",
+                R.drawable.ic_plugins,
+                () -> repository.rollback(item))
                 .show();
     }
 }
