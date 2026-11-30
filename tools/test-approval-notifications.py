@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Exercise production approval gate/decision method with harmless JVM stubs."""
+"""Run production approval methods/queue on the JVM, without Android or root I/O."""
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -12,11 +13,20 @@ JAVA = ROOT / 'app/src/main/java/com/deepseekharness/app'
 def method(text, signature):
     start = text.index(signature)
     brace = text.index('{', start)
-    depth = 1
-    end = brace + 1
-    while depth:
-        depth += (text[end] == '{') - (text[end] == '}')
-        end += 1
+    depth, end = 1, brace + 1
+    # Ignore braces inside Java strings, chars and comments when extracting bodies.
+    token = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/|[{}]', re.S)
+    for match in token.finditer(text, end):
+        value = match.group()
+        if value == '{':
+            depth += 1
+        elif value == '}':
+            depth -= 1
+        if not depth:
+            end = match.end()
+            break
+    else:
+        raise ValueError(f'Unbalanced Java body: {signature}')
     return text[start:end]
 
 
@@ -43,7 +53,18 @@ class SourceProbe {
    String longTitle = "😀".repeat(250);
    String capped = new CommandApprovalSource("a", "a", longTitle, "").getConversationTitle();
    check(capped.codePointCount(0, capped.length()) == 201 && capped.endsWith("…"));
-   check(capped.substring(0, capped.length()-1).equals("😀".repeat(200)));
+    check(capped.substring(0, capped.length()-1).equals("😀".repeat(200)));
+    check(main.hasConversation() && child.hasConversation());
+    check(!CommandApprovalSource.UNKNOWN.hasConversation());
+    check(!new CommandApprovalSource("root", "", "", "").hasConversation());
+    check(!new CommandApprovalSource("", "session", "", "").hasConversation());
+    check(new CommandApprovalSource("a".repeat(200), "s_1-2", "", "").hasConversation());
+    check(!new CommandApprovalSource("a".repeat(201), "s", "", "").hasConversation());
+    check(!new CommandApprovalSource("root", "s".repeat(201), "", "").hasConversation());
+    for (String invalid : new String[]{"root/id", "root.id", "root id", "root\nid", "根", "a\u0000b"}) {
+      check(!new CommandApprovalSource(invalid, "session", "", "").hasConversation());
+      check(!new CommandApprovalSource("root", invalid, "", "").hasConversation());
+    }
  }
 }'''
         with tempfile.TemporaryDirectory(prefix='dsha-source-test-') as directory:
@@ -55,100 +76,155 @@ class SourceProbe {
 
     def test_production_gate_and_decision(self):
         service = (JAVA / 'HttpShellService.java').read_text()
-        decision = method(service, 'public boolean resolveConfirm(ShellDecision decision, long epoch)')
-        harness = '''package com.deepseekharness.app;
-import java.util.concurrent.CountDownLatch;
-class Probe {
- enum ShellDecision { ALLOW_ONCE, ALLOW_10MIN, DENY }
- final ApprovalRequestGate approvalRequests = new ApprovalRequestGate();
- boolean pendingAllow; CountDownLatch pendingLatch;
- static final long UI_GRANT_MS = 600000; long lease; int dismissals;
- void grantAuthLease(long value) { lease = value; }
- void dismissAllApprovalUi() { dismissals++; }
- static class ConfirmReceiver {
-   static int writes; static String result;
-   static void writeApprovalDecision(String value, ApprovalRequestGate gate, long epoch) {
-     gate.writeIfCurrent(epoch, () -> { writes++; result = value; });
-   }
- }
- static void check(boolean ok) { if (!ok) throw new AssertionError(); }
- DECISION
- public static void main(String[] args) throws Exception {
-   Probe p = new Probe(); long old = p.approvalRequests.begin();
-   long active = p.approvalRequests.begin();
-   check(!p.resolveConfirm(ShellDecision.ALLOW_10MIN, old));
-   check(p.lease == 0 && ConfirmReceiver.writes == 0 && p.dismissals == 0);
-   p.pendingLatch = new CountDownLatch(1);
-   check(p.resolveConfirm(ShellDecision.ALLOW_10MIN, active));
-   check(p.pendingAllow && p.lease == 600000 && p.pendingLatch.getCount() == 0);
-   check("allowed-once".equals(ConfirmReceiver.result) && ConfirmReceiver.writes == 1);
-   check(!p.resolveConfirm(ShellDecision.DENY, active));
-   check(p.lease == 600000 && ConfirmReceiver.writes == 1);
-   long expired = p.approvalRequests.begin(); p.approvalRequests.expire(expired);
-   check(!p.resolveConfirm(ShellDecision.ALLOW_10MIN, expired));
-   long denied = p.approvalRequests.begin();
-   check(p.resolveConfirm(ShellDecision.DENY, denied));
-   check(!p.pendingAllow && "rejected".equals(ConfirmReceiver.result));
-   check(p.lease == 600000);
-   long accepted = p.approvalRequests.begin(); check(p.approvalRequests.claim(accepted));
-   p.approvalRequests.begin();
-   p.approvalRequests.writeIfCurrent(accepted, () -> { throw new AssertionError("late write"); });
-   p.approvalRequests.invalidate();
-   check(!p.approvalRequests.claim(accepted));
-   ApprovalRequestGate replacement = new ApprovalRequestGate();
-   replacement.begin(); check(!replacement.claim(active));
-   long concurrent = replacement.begin();
-   java.util.concurrent.atomic.AtomicInteger winners = new java.util.concurrent.atomic.AtomicInteger();
-   Thread[] clicks = new Thread[32];
-   for (int i=0;i<clicks.length;i++) {
-     clicks[i] = new Thread(() -> { if (replacement.claim(concurrent)) winners.incrementAndGet(); });
-     clicks[i].start();
-   }
-   for (Thread click : clicks) click.join();
-   check(winners.get() == 1);
- }
-}'''.replace('DECISION', decision)
+        signatures = (
+            'public HttpShellService(Context ctx)',
+            'private static final class CoreApproval',
+            'private static final class ActiveApproval',
+            'private boolean needsCommandConfirmation(',
+            'private static String getParam(', 'private static String queryOf(',
+            'private static CommandApprovalSource commandSource(',
+            'private String commandApprovalProtocol(',
+            'private static String approvalErrorJson(',
+            'private static String approvalWireResult(',
+            'private static String approvalSnapshotJson(',
+            'private String appTaskCancel(',
+            'private static String jsonEscape(',
+            'private void requestApprovalPump(', 'private void pumpApprovals(',
+            'private void clearActiveApprovalUi(',
+            'public boolean resolveConfirm(ShellDecision decision, long epoch)',
+            'public boolean resolveConfirm(boolean allow, long epoch)',
+            'public boolean isCoreApproval(',
+            'private String enqueueCoreApproval(', 'private void cancelCoreApproval(',
+            'public void dismissAllApprovalUi(', 'public void cancelPendingApprovals(',
+        )
+        methods = '\n'.join(method(service, signature) for signature in signatures)
+        fields = service[service.index('private final Context ctx;'):
+                         service.index('private static final class CoreApproval')]
+        duration = re.search(r'private static final long UI_GRANT_MS\s*=\s*[^;]+;', service).group()
+        overlay = (JAVA / 'DangerConfirmOverlay.kt').read_text()
+        choices = method(overlay, 'enum class ShellDecision').split('{', 1)[1].rsplit('}', 1)[0]
+        harness = INTEGRATION_HARNESS.replace('// PRODUCTION_FIELDS', fields + '\n' + duration)
+        harness = harness.replace('// PRODUCTION_METHODS', methods)
+        harness += '\nenum ShellDecision {' + choices + '}\n'
         with tempfile.TemporaryDirectory(prefix='dsha-approval-test-') as directory:
             tmp = Path(directory)
-            (tmp / 'ApprovalRequestGate.java').write_text((JAVA / 'ApprovalRequestGate.java').read_text())
-            (tmp / 'Probe.java').write_text(harness)
-            (tmp / 'Log.java').write_text('package android.util; public class Log { public static int i(String a,String b) { return 0; } }')
-            subprocess.run(['javac', '-d', str(tmp), *map(str, tmp.glob('*.java'))], check=True)
-            subprocess.run(['java', '-cp', str(tmp), 'com.deepseekharness.app.Probe'], check=True)
+            (tmp / 'HttpShellService.java').write_text(harness)
+            for name, source in JVM_STUBS.items():
+                (tmp / name).write_text(source)
+            real_sources = [JAVA / name for name in ('ApprovalRequestGate.java',
+                'CommandApprovalQueue.java', 'CommandApprovalSource.java', 'DangerShellGuard.java', 'util/Query.java')]
+            subprocess.run(['javac', '--release', '17', '-d', str(tmp), *map(str, real_sources),
+                            *map(str, tmp.glob('*.java'))], check=True, timeout=30)
+            subprocess.run(['java', '-cp', str(tmp), 'com.deepseekharness.app.HttpShellService'],
+                           check=True, timeout=30)
 
-    def test_guard_mode_respects_lease_and_switch(self):
+    def test_authentication_precedes_protocol_dispatch(self):
         service = (JAVA / 'HttpShellService.java').read_text()
-        start = service.index('boolean needConfirm = force ||')
-        expression = service[start:service.index(';', start) + 1]
-        source = '''class LeaseProbe {
- static boolean enabled, dangerous, leased, isTaskWaived, isTaskActive;
- static boolean confirmEnabled() { return enabled; }
- static boolean isLeaseActive() { return leased; }
- static class DangerShellGuard { static boolean isDangerous(String c) { return dangerous; } }
- static boolean needs(String mode) {
-  String cmd = "opaque terminal command";
-  boolean force = "1".equals(mode), guarded = "2".equals(mode);
-  EXPRESSION
-  return needConfirm;
+        handle = method(service, 'private void handle(Socket client)')
+        self.assertRegex(handle, r'if\s*\(!authed\)\s*\{\s*result\s*=\s*"\[UNAUTHORIZED\]";\s*\}\s*else if\s*\(endpoint.equals\("/confirm/submit"\)')
+        self.assertEqual(handle.count('commandApprovalProtocol(endpoint, path)'), 1)
+        self.assertLess(handle.index('tokenMatch('), handle.index('commandApprovalProtocol('))
+
+    def test_only_new_command_approval_protocol_is_dispatched(self):
+        service = (JAVA / 'HttpShellService.java').read_text()
+        handle = method(service, 'private void handle(Socket client)')
+        self.assertNotIn('endpoint.equals("/confirm")', handle)
+        self.assertNotIn('endpoint.equals("/exec")', handle)
+        self.assertNotIn('execRootCommand(', handle)
+        self.assertNotIn('compatibilityPool', service)
+        self.assertNotIn('deferCompatibilityCommand', service)
+        selftest = (ROOT / 'app/src/main/assets/selftest.py').read_text()
+        self.assertIn('http://%s:%d/health?token=%s', selftest)
+        self.assertNotIn('/exec?cmd=', selftest)
+
+    def test_native_paths_cannot_approve_web_permissions(self):
+        service = (JAVA / 'HttpShellService.java').read_text()
+        self.assertNotIn('dismissWebApprovalDialogs', service)
+        for signature in ('public boolean resolveConfirm(ShellDecision decision, long epoch)',
+                          'private void clearActiveApprovalUi(', 'private void pumpApprovals('):
+            body = method(service, signature)
+            self.assertNotIn('evaluateJavascript', body)
+            self.assertNotIn('syncApprovalDecision', body)
+        for name, epoch in (('QuickChatSheetActivity.java', 'currentBannerEpoch'),
+                            ('PureQuickChatSheetActivity.java', 'currentApprovalEpoch')):
+            text = (JAVA / 'ui' / name).read_text()
+            for value in ('true', 'false'):
+                self.assertRegex(text, rf'if\s*\(svc.isCoreApproval\({epoch}\)\)\s*syncApprovalDecision\({value}\);')
+
+    def test_core_writer_calls_completion_even_for_stale_generation(self):
+        receiver = (JAVA / 'ConfirmReceiver.java').read_text()
+        writer = method(receiver, 'static void writeApprovalDecision(String decision, ApprovalRequestGate gate, long epoch, Runnable completed)')
+        self.assertIn('gate.writeIfCurrent(epoch,', writer)
+        self.assertRegex(writer, r'finally\s*\{\s*(?://[^\n]*\n\s*)*completed.run\(\);')
+        probe = r'''package com.deepseekharness.app;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+class WriterProbe {
+ static CountDownLatch entered, release;
+ static int writes;
+ static void check(boolean ok) { if (!ok) throw new AssertionError(); }
+ static void await(CountDownLatch latch) throws Exception { check(latch.await(3, TimeUnit.SECONDS)); }
+ static void writeApprovalDecisionNow(String value) {
+   writes++; entered.countDown();
+   try { check(release.await(3, TimeUnit.SECONDS)); }
+   catch (InterruptedException e) { throw new AssertionError(e); }
  }
- public static void main(String[] args) {
-  enabled=true; dangerous=false;
-  if (!needs("2")) throw new AssertionError("guard mode missed");
-  leased=true;
-  if (needs("2")) throw new AssertionError("guard mode broke lease");
-  if (!needs("1")) throw new AssertionError("explicit force changed");
-  leased=false; enabled=false;
-  if (needs("2")) throw new AssertionError("guard ignored switch");
-  enabled=true; isTaskWaived=true; isTaskActive=true;
-  if (needs("2")) throw new AssertionError("guard ignored task waiver");
+ WRITER
+ public static void main(String[] args) throws Exception {
+   ApprovalRequestGate gate = new ApprovalRequestGate();
+   long old = gate.begin(); gate.begin();
+   CountDownLatch staleDone = new CountDownLatch(1);
+   writeApprovalDecision("allowed-once", gate, old, staleDone::countDown);
+   await(staleDone); check(writes == 0);
+   long current = gate.begin(); check(gate.claim(current));
+   entered = new CountDownLatch(1); release = new CountDownLatch(1);
+   CountDownLatch completed = new CountDownLatch(1);
+   writeApprovalDecision("allowed-once", gate, current, completed::countDown);
+   await(entered); check(completed.getCount() == 1); check(writes == 1);
+   release.countDown(); await(completed);
+   // A later generation also completes after its own write.
+   entered = new CountDownLatch(1); release = new CountDownLatch(0);
+   CountDownLatch secondDone = new CountDownLatch(1);
+   writeApprovalDecision("rejected", gate, gate.begin(), secondDone::countDown);
+   await(secondDone); check(writes == 2);
  }
-}'''.replace('EXPRESSION', expression)
-        with tempfile.TemporaryDirectory(prefix='dsha-lease-test-') as directory:
+}'''.replace('WRITER', writer)
+        with tempfile.TemporaryDirectory(prefix='dsha-writer-test-') as directory:
             tmp = Path(directory)
-            file = tmp / 'LeaseProbe.java'
-            file.write_text(source)
-            subprocess.run(['javac', '-d', str(tmp), str(file)], check=True)
-            subprocess.run(['java', '-cp', str(tmp), 'LeaseProbe'], check=True)
+            (tmp / 'WriterProbe.java').write_text(probe)
+            subprocess.run(['javac', '--release', '17', '-d', str(tmp),
+                            str(JAVA / 'ApprovalRequestGate.java'), str(tmp / 'WriterProbe.java')],
+                           check=True, timeout=30)
+            subprocess.run(['java', '-cp', str(tmp), 'com.deepseekharness.app.WriterProbe'],
+                           check=True, timeout=15)
+
+    def test_complete_service_java_syntax(self):
+        # Parse the complete service with javac's Java 17 parser. Android symbols
+        # are unnecessary for parsing; the approval integration above also checks
+        # types for its production methods and their real Java dependencies.
+        source = '''import javax.tools.*;
+import com.sun.source.util.JavacTask;
+class SyntaxProbe {
+ public static void main(String[] args) throws Exception {
+   DiagnosticCollector<JavaFileObject> errors = new DiagnosticCollector<>();
+   JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+   try (StandardJavaFileManager files = compiler.getStandardFileManager(errors, null, null)) {
+     JavacTask task = (JavacTask) compiler.getTask(null, files, errors,
+         java.util.List.of("--release", "17", "-proc:none"), null,
+         files.getJavaFileObjects(args));
+     for (Object tree : task.parse()) {}
+     for (Diagnostic<?> diagnostic : errors.getDiagnostics()) {
+       if (diagnostic.getKind() == Diagnostic.Kind.ERROR) throw new AssertionError(diagnostic.toString());
+     }
+   }
+ }
+}'''
+        with tempfile.TemporaryDirectory(prefix='dsha-java-syntax-') as directory:
+            tmp = Path(directory)
+            (tmp / 'SyntaxProbe.java').write_text(source)
+            subprocess.run(['javac', '-d', str(tmp), str(tmp / 'SyntaxProbe.java')], check=True, timeout=30)
+            subprocess.run(['java', '-cp', str(tmp), 'SyntaxProbe', str(JAVA / 'HttpShellService.java')],
+                           check=True, timeout=30)
 
     def test_receiver_has_no_unvalidated_writes(self):
         text = (JAVA / 'ConfirmReceiver.java').read_text()
@@ -159,11 +235,349 @@ class Probe {
 
     def test_notification_identity_contains_epoch(self):
         text = (JAVA / 'HttpShellService.java').read_text()
-        for signature in ('private void showConfirmNotification(', 'private void showApprovalWaitingNotification('):
+        for signature, expected in (('private void showConfirmNotification(', 3),
+                                   ('private void showApprovalWaitingNotification(String title, String reason, long myEpoch)', 2)):
             notification = method(text, signature)
+            count = 0
             for declaration in notification.split('Intent ')[1:]:
                 if 'new Intent(ctx, ConfirmReceiver.class)' in declaration:
+                    count += 1
                     self.assertIn('.setData(Uri.parse("dsha://approval/" + ', declaration.split(';')[0])
+                    self.assertIn('.putExtra(ConfirmReceiver.EXTRA_EPOCH, ', declaration.split(';')[0])
+            self.assertEqual(count, expected)
+        notification = method(text, 'private void showConfirmNotification(')
+        self.assertEqual(re.findall(r'\.addAction\(0, "([^"]+)"', notification),
+                         ['允许一次', '10分钟授权', '拒绝'])
+        self.assertNotIn('ALLOW_CONVERSATION', notification)
+
+
+JVM_STUBS = {
+    'Context.java': 'package android.content; public class Context {}',
+    'Looper.java': '''package android.os;
+public class Looper { public static Looper getMainLooper() { return new Looper(); } }''',
+    'SystemClock.java': '''package android.os;
+public class SystemClock { public static long now; public static long elapsedRealtime() { return now; } }''',
+    'Log.java': '''package android.util;
+public class Log { public static int w(String tag, String message) {
+ throw new AssertionError("Unexpected production warning: " + message); } }''',
+    'Handler.java': '''package android.os;
+public class Handler {
+ public static boolean onUi;
+ private final java.util.ArrayDeque<Runnable> immediate = new java.util.ArrayDeque<>();
+ private final java.util.ArrayDeque<Runnable> delayed = new java.util.ArrayDeque<>();
+ public Handler(Looper looper) {}
+ public synchronized void removeCallbacks(Runnable r) { immediate.removeIf(x -> x == r); delayed.removeIf(x -> x == r); }
+ public synchronized boolean post(Runnable r) { immediate.add(r); return true; }
+ public synchronized boolean postDelayed(Runnable r, long ms) { delayed.add(r); return true; }
+ public void runOne() {
+   Runnable r; synchronized(this) { r = immediate.poll(); }
+   if (r == null) throw new AssertionError("No scheduled UI work");
+   if (onUi) throw new AssertionError("Reentrant UI pump");
+   onUi = true; try { r.run(); } finally { onUi = false; }
+ }
+}''',
+}
+
+
+# The production methods, constructor, queue policy and approval fields are injected
+# verbatim above. Stubs replace Android drawing, preferences and disk I/O only.
+INTEGRATION_HARNESS = r'''package com.deepseekharness.app;
+import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import com.deepseekharness.app.util.Query;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public final class HttpShellService {
+ // PRODUCTION_FIELDS
+ static HttpShellService instance;
+ boolean running = true;
+ static boolean isApprovalWaiting;
+ static long sCurrentApprovalEpoch;
+ static final long CONFIRM_TIMEOUT_S = 60;
+ boolean enabled = true;
+ long leaseUntil, grantedDuration;
+ int grants, coreDisplays, notificationDisplays, dismissals;
+ static int checks, sequence;
+
+ boolean confirmEnabled() { return enabled; }
+ boolean isLeaseActive() { return SystemClock.now < leaseUntil; }
+ void grantAuthLease(long duration) { grants++; grantedDuration = duration; leaseUntil = SystemClock.now + duration; }
+ static String safeDisplay(String value) { return value; }
+ static String safeError(Throwable value) { return String.valueOf(value); }
+ boolean notificationsEnabled() { return true; }
+ void showApprovalWaitingNotification(String title, String reason, long epoch) { ui(); coreDisplays++; }
+ void showConfirmNotification(String command, long epoch) { ui(); notificationDisplays++; }
+ void dismissConfirmDialog() { ui(); dismissals++; }
+  void cancelConfirmNotification() { ui(); isApprovalWaiting = false; sCurrentApprovalEpoch = -1; }
+  void cancelRunningNotification() {}
+ static void ui() { check(Handler.onUi, "UI work escaped mainHandler"); }
+
+ static class OverlayController { static void dismissConfirm(Context ctx) { ui(); } }
+ interface Listener { void decide(ShellDecision decision, long epoch); }
+ static class DangerConfirmOverlay {
+   static int shows, dismissals;
+   static boolean available = true;
+   static boolean show(Context c, String command, CommandApprovalSource source,
+                       long epoch, long timeout, Listener listener) { ui(); shows++; return available; }
+   static void dismiss(long epoch) { ui(); dismissals++; }
+ }
+ static class ConfirmReceiver {
+   static int submitted, writes;
+   static String value;
+   static Runnable pending;
+   static void writeApprovalDecision(String decision, ApprovalRequestGate gate, long epoch, Runnable completed) {
+     check(pending == null, "Overlapping core file writers");
+     submitted++;
+     pending = () -> {
+       try { gate.writeIfCurrent(epoch, () -> { writes++; value = decision; }); }
+       finally { completed.run(); }
+     };
+   }
+   static void finish() { Runnable work = pending; pending = null; check(work != null, "Missing writer"); work.run(); }
+ }
+
+ // PRODUCTION_METHODS
+
+ static HttpShellService fresh() {
+   check(ConfirmReceiver.pending == null, "Previous test left a core writer running");
+   SystemClock.now = 100;
+   DangerConfirmOverlay.shows = DangerConfirmOverlay.dismissals = 0;
+   DangerConfirmOverlay.available = true;
+   ConfirmReceiver.submitted = ConfirmReceiver.writes = 0;
+   ConfirmReceiver.value = null;
+   instance = new HttpShellService(new Context());
+   isApprovalWaiting = false;
+   return instance;
+ }
+ static String id() { return "request_" + String.format("%024d", ++sequence); }
+ static String enc(String s) { return java.net.URLEncoder.encode(s, java.nio.charset.StandardCharsets.UTF_8); }
+ String wire(String action, String id, String root, String session, String extra) {
+   String endpoint = "/confirm/" + action;
+   return commandApprovalProtocol(endpoint, endpoint + "?request_id=" + enc(id)
+       + "&root_session_id=" + enc(root) + "&session_id=" + enc(session) + extra);
+ }
+ String submit(String root, String session, String mode, String command) {
+   String id = id();
+   result(wire("submit", id, root, session, "&force=" + mode + "&cmd=" + enc(command)),
+       DangerShellGuard.isPolicyBlocked(command) ? "POLICY_BLOCKED" :
+       (mode.equals("1") || enabled && !isLeaseActive() &&
+           (mode.equals("2") || DangerShellGuard.isDangerous(command))) &&
+           (mode.equals("1") || !commandApprovals.isConversationGranted(root)) ? "QUEUED" : "YES");
+   return id;
+ }
+ void pump() { requestApprovalPump(); mainHandler.runOne(); }
+ long epoch() { check(activeApproval != null, "No visible approval"); return activeApproval.epoch; }
+ String active() { return activeApproval == null ? "" : activeApproval.request.id; }
+ void state(String id, String root, String session, String value) { result(wire("status", id, root, session, ""), value); }
+ static void result(String json, String expected) {
+   check(json.contains("\"protocol\":2"), "Wrong protocol: " + json);
+   check(json.contains("\"result\":\"" + expected + "\""), "Expected " + expected + ": " + json);
+ }
+ static void eq(Object expected, Object actual) { check(java.util.Objects.equals(expected, actual), "Expected " + expected + " but got " + actual); }
+ static void check(boolean ok, String why) { checks++; if (!ok) throw new AssertionError(why); }
+
+ static void nativeDecisionsAndEpochs() {
+   for (ShellDecision choice : ShellDecision.values()) {
+     HttpShellService p = fresh();
+     String a = p.submit("rootA", "childA", "2", "first");
+     String b = p.submit("rootB", "childB", "1", "second");
+     eq(0, DangerConfirmOverlay.shows); // The bridge worker must only schedule UI.
+     p.pump(); eq(a, p.active()); long old = p.epoch();
+     check(!p.resolveConfirm(choice, old - 1), "Accepted old epoch");
+     check(!p.resolveConfirm(null, old), "Accepted null decision");
+     eq(0, p.grants); eq(0, ConfirmReceiver.submitted);
+     check(p.resolveConfirm(choice, old), "Current native decision rejected: " + choice);
+     int dismissals = p.dismissals;
+     check(!p.resolveConfirm(choice, old), "Duplicate click accepted");
+     eq(dismissals, p.dismissals); // Cleanup belongs to the UI pump.
+     p.state(a, "rootA", "childA", choice == ShellDecision.DENY ? "NO" : "YES");
+     eq(0, ConfirmReceiver.submitted); eq(0, ConfirmReceiver.writes);
+     p.pump(); eq(b, p.active()); long next = p.epoch();
+     check(next != old, "Next item reused epoch");
+     check(!p.resolveConfirm(ShellDecision.ALLOW_10MIN, old), "Old notification affected next item");
+     p.state(b, "rootB", "childB", "SHOWING");
+     eq(choice == ShellDecision.ALLOW_10MIN ? 1 : 0, p.grants);
+     check(!p.isCoreApproval(next), "Native approval misidentified as core");
+     check(p.resolveConfirm(false, next), "Boolean deny adapter failed");
+     p.pump(); eq("", p.active()); eq(0, ConfirmReceiver.submitted);
+   }
+ }
+
+ static void conversationGrantUsesVisibleSource() {
+   HttpShellService p = fresh();
+   String a = p.submit("rootA", "childA", "2", "first");
+   String sibling = p.submit("rootA", "childB", "2", "second");
+   String foreign = p.submit("rootB", "childB", "2", "third");
+   p.pump(); long epoch = p.epoch();
+   // Polling with another source must not alter the source attached to the head.
+   result(p.wire("status", a, "rootB", "childB", ""), "FORBIDDEN");
+   check(p.resolveConfirm(ShellDecision.ALLOW_CONVERSATION, epoch), "Conversation decision failed");
+   check(p.commandApprovals.isConversationGranted("rootA"), "Visible source root not granted");
+   check(!p.commandApprovals.isConversationGranted("rootB"), "Grant leaked to other root");
+   eq(0, p.grants); eq(0, ConfirmReceiver.submitted);
+   p.pump(); eq(foreign, p.active());
+   p.state(sibling, "rootA", "childB", "YES");
+   p.state(foreign, "rootB", "childB", "SHOWING");
+   String forced = p.submit("rootA", "nested", "1", "force");
+   p.resolveConfirm(false, p.epoch()); p.pump(); eq(forced, p.active());
+   p.resolveConfirm(true, p.epoch()); p.pump();
+
+   p = fresh(); String unknown = p.submit("", "", "2", "unknown"); p.pump();
+   long unknownEpoch = p.epoch();
+   check(!p.resolveConfirm(ShellDecision.ALLOW_CONVERSATION, unknownEpoch), "Unknown source granted");
+   p.state(unknown, "", "", "SHOWING");
+   check(p.resolveConfirm(true, unknownEpoch), "Invalid conversation consumed claim");
+   eq(0, ConfirmReceiver.submitted);
+ }
+
+ static void globalLeaseAndGuardPolicy() {
+   HttpShellService p = fresh();
+   String first = p.submit("rootA", "a", "2", "first");
+   String other = p.submit("rootB", "b", "2", "other");
+   p.pump(); check(p.resolveConfirm(ShellDecision.ALLOW_10MIN, p.epoch()), "Global decision failed");
+   eq(1, p.grants); eq(600000L, p.grantedDuration);
+   p.pump(); p.state(other, "rootB", "b", "YES"); eq("", p.active());
+   String safe = p.submit("rootC", "c", "2", "guarded while leased");
+   p.state(safe, "rootC", "c", "YES");
+   String forced = p.submit("rootC", "c", "1", "forced while leased");
+   p.pump(); eq(forced, p.active()); p.resolveConfirm(false, p.epoch()); p.pump();
+   SystemClock.now += 600001;
+   String expired = p.submit("rootD", "d", "2", "guarded after expiration");
+   p.pump(); eq(expired, p.active());
+   eq(0, ConfirmReceiver.submitted); eq(0, ConfirmReceiver.writes);
+
+   for (boolean enabled : new boolean[]{false, true}) {
+     for (boolean leased : new boolean[]{false, true}) {
+       for (String mode : new String[]{"0", "1", "2"}) {
+         for (String command : new String[]{"echo harmless", "rm sample-file", "setenforce 0"}) {
+           HttpShellService f = fresh(); f.enabled = enabled;
+           if (leased) f.leaseUntil = SystemClock.now + 1000;
+           String item = id();
+           boolean blocked = command.equals("setenforce 0");
+           boolean needs = mode.equals("1") || enabled && !leased && (mode.equals("2") || command.startsWith("rm "));
+           result(f.wire("submit", item, "r", "s", "&force=" + mode + "&cmd=" + enc(command)),
+               blocked ? "POLICY_BLOCKED" : needs ? "QUEUED" : "YES");
+         }
+       }
+     }
+   }
+ }
+
+ static void protocolOwnershipAndParsing() {
+   HttpShellService p = fresh(); String item = id();
+   result(p.wire("submit", item, "root", "child", "&force=2&xcmd=wrong&cmd=echo%20a%26b&conversation_title=one"), "QUEUED");
+   eq("echo a&b", p.commandApprovals.status(item, "root", "child").request.command);
+   result(p.wire("submit", item, "root", "child", "&force=2&cmd=echo%20a%26b&conversation_title=renamed"), "QUEUED");
+   result(p.wire("submit", item, "root", "child", "&force=1&cmd=echo%20a%26b"), "CONFLICT");
+   result(p.wire("submit", item, "other", "child", "&force=2&cmd=echo%20a%26b"), "CONFLICT");
+   String forbidden = p.wire("status", item, "other", "child", "");
+   result(forbidden, "FORBIDDEN"); check(!forbidden.contains(item), "Status leaked request identity");
+   result(p.wire("cancel", item, "root", "other", ""), "FORBIDDEN");
+   p.state(item, "root", "child", "QUEUED");
+   eq(0, DangerConfirmOverlay.shows);
+   p.pump(); eq(item, p.active());
+   result(p.wire("cancel", item, "root", "child", ""), "CANCELLED");
+   check(!p.resolveConfirm(ShellDecision.ALLOW_ONCE, p.epoch()), "Cancelled request accepted");
+   p.pump(); eq("", p.active());
+   p.state(item, "root", "child", "CANCELLED");
+   result(p.wire("submit", item, "root", "child", "&force=2&cmd=echo%20a%26b"), "CANCELLED");
+   String missing = id();
+   result(p.wire("status", missing, "root", "child", ""), "NOT_FOUND");
+   result(p.wire("cancel", missing, "root", "child", ""), "NOT_FOUND");
+   result(p.wire("submit", missing, "root", "child", "&force=9&cmd=x"), "INVALID_REQUEST");
+   result(p.wire("status", missing, "root", "child", ""), "NOT_FOUND");
+   result(p.wire("submit", "short", "root", "child", "&force=2&cmd=x"), "INVALID_REQUEST");
+   result(p.wire("submit", id(), "bad\nroot", "child", "&force=2&cmd=x"), "INVALID_REQUEST");
+   result(p.wire("submit", id(), "root", "child", "&force=2&cmd="), "INVALID_REQUEST");
+   eq(0, ConfirmReceiver.submitted);
+ }
+
+ static void coreWriterSerializesQueue() {
+   for (boolean allow : new boolean[]{true, false}) {
+     HttpShellService p = fresh();
+     String nativeFirst = p.submit("r", "s", "2", "first");
+     eq("OK", p.enqueueCoreApproval("Core", "permission")); String core = p.coreApprovalId;
+     String nativeLast = p.submit("q", "t", "1", "last");
+     p.pump(); eq(nativeFirst, p.active());
+     check(!p.isCoreApproval(p.epoch()), "FIFO head should be native");
+     p.resolveConfirm(false, p.epoch()); p.pump(); eq(core, p.active());
+     long epoch = p.epoch(); check(p.isCoreApproval(epoch), "Core head identity lost"); eq(1, p.coreDisplays);
+     check(!p.resolveConfirm(ShellDecision.ALLOW_CONVERSATION, epoch), "Core granted conversation");
+     check(!p.resolveConfirm(ShellDecision.ALLOW_10MIN, epoch), "Core granted global lease");
+     eq(0, p.grants); eq(0, ConfirmReceiver.submitted);
+     check(p.resolveConfirm(allow, epoch), "Core once/deny rejected");
+     eq(1, ConfirmReceiver.submitted); eq(0, ConfirmReceiver.writes);
+     check(p.coreDecisionWriting, "Core write not marked in-flight");
+     p.pump(); eq(core, p.active()); // File writer has not finished: do not begin a new epoch.
+     p.state(nativeLast, "q", "t", "QUEUED"); eq(epoch, p.epoch());
+     check(!p.resolveConfirm(true, epoch), "Duplicate core click accepted");
+     ConfirmReceiver.finish();
+     eq(1, ConfirmReceiver.writes); eq(allow ? "allowed-once" : "rejected", ConfirmReceiver.value);
+     check(!p.coreDecisionWriting, "Core completion failed to release queue");
+     p.pump(); eq(nativeLast, p.active()); check(!p.isCoreApproval(p.epoch()), "Native tail became core");
+     check(!p.resolveConfirm(true, epoch), "Core epoch accepted for native tail");
+     eq(0, p.grants); p.resolveConfirm(false, p.epoch()); p.pump(); eq(1, ConfirmReceiver.writes);
+   }
+   HttpShellService p = fresh();
+   String nativeItem = p.submit("r", "s", "2", "native"); p.pump(); long epoch = p.epoch();
+   eq("OK", p.enqueueCoreApproval("Core", "permission")); String core = p.coreApprovalId;
+   p.dismissAllApprovalUi(); p.pump();
+   eq(nativeItem, p.active()); eq(epoch, p.epoch());
+   p.state(core, "", "", "CANCELLED");
+   p.resolveConfirm(false, epoch); p.pump(); eq(0, ConfirmReceiver.writes);
+ }
+
+ static void gateConcurrencyAndStaleWriters() throws Exception {
+   ApprovalRequestGate gate = new ApprovalRequestGate();
+   long accepted = gate.begin(); check(gate.claim(accepted), "Claim failed");
+   long current = gate.begin();
+   gate.writeIfCurrent(accepted, () -> { throw new AssertionError("Stale file write"); });
+   gate.expire(current); check(!gate.claim(current), "Expired epoch accepted");
+   gate.invalidate(); check(!gate.claim(accepted), "Invalidated epoch accepted");
+   ApprovalRequestGate replacement = new ApprovalRequestGate();
+   long concurrent = replacement.begin(); check(concurrent != accepted, "Replacement reused epoch");
+   AtomicInteger winners = new AtomicInteger(); CountDownLatch start = new CountDownLatch(1);
+   Thread[] clicks = new Thread[32];
+   for (int i = 0; i < clicks.length; i++) {
+     clicks[i] = new Thread(() -> { try { start.await(); if (replacement.claim(concurrent)) winners.incrementAndGet(); }
+       catch (InterruptedException failure) { throw new AssertionError(failure); } });
+     clicks[i].start();
+   }
+   start.countDown(); for (Thread click : clicks) click.join(); eq(1, winners.get());
+ }
+
+  static void taskCancellationOwnership() {
+    HttpShellService p = fresh();
+    String a = p.submit("rootA", "child", "2", "first");
+    String b = p.submit("rootB", "child", "2", "second");
+    p.pump(); long current = p.epoch();
+    eq("OK", p.appTaskCancel("/app/task/cancel?root_session_id=rootB&session_id=child"));
+    p.state(a, "rootA", "child", "SHOWING");
+    p.state(b, "rootB", "child", "CANCELLED");
+    check(p.resolveConfirm(ShellDecision.ALLOW_CONVERSATION, current), "Unrelated cancellation changed current approval");
+    p.pump();
+    String forced = p.submit("rootA", "nested", "1", "force");
+    p.pump();
+    p.cancelPendingApprovals();
+    p.state(forced, "rootA", "nested", "CANCELLED");
+    check(p.commandApprovals.isConversationGranted("rootA"), "Task stop revoked conversation grant");
+  }
+
+  public static void main(String[] args) throws Exception {
+   nativeDecisionsAndEpochs();
+   conversationGrantUsesVisibleSource();
+   globalLeaseAndGuardPolicy();
+   protocolOwnershipAndParsing();
+    coreWriterSerializesQueue();
+    gateConcurrencyAndStaleWriters();
+     taskCancellationOwnership();
+   System.out.println("Production approval service integration passed: " + checks + " assertions");
+ }
+}
+'''
 
 
 if __name__ == '__main__':

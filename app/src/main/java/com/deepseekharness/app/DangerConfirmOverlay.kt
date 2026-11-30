@@ -36,7 +36,7 @@ import kotlin.math.roundToInt
  */
 enum class ShellDecision {
     ALLOW_ONCE,
-    ALLOW_TASK,
+    ALLOW_CONVERSATION,
     ALLOW_10MIN,
     DENY
 }
@@ -62,6 +62,9 @@ fun interface OnDecisionListener {
 object DangerConfirmOverlay {
     private const val TAG = "DangerConfirmOverlay"
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val stateLock = Any()
+    // Guarded by stateLock; identifies pending shows as well as the mounted card.
+    private var activeRequest: Any? = null
 
     @Volatile
     private var activeRoot: View? = null
@@ -88,16 +91,24 @@ object DangerConfirmOverlay {
         timeoutSeconds: Long = 60L,
         onDecision: OnDecisionListener
     ): Boolean {
-        dismiss()
+        val request = Any()
+        synchronized(stateLock) {
+            dismissLocked()
+            activeRequest = request
+            currentEpoch = epoch
+        }
         val appContext = context.applicationContext ?: context
         val latch = java.util.concurrent.CountDownLatch(1)
         val success = AtomicBoolean(false)
 
         val task = Runnable {
             try {
-                success.set(showInternal(appContext, cmd, source, epoch, timeoutSeconds, onDecision))
+                if (isCurrentRequest(request)) {
+                    success.set(showInternal(appContext, cmd, source, epoch, timeoutSeconds, request, onDecision))
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "showInternal uncaught error", t)
+                cancelRequest(request)
                 success.set(false)
             } finally {
                 latch.countDown()
@@ -109,10 +120,20 @@ object DangerConfirmOverlay {
         } else {
             mainHandler.post(task)
             try {
-                latch.await(600, java.util.concurrent.TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {}
+                if (!latch.await(600, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    cancelRequest(request)
+                    mainHandler.removeCallbacks(task)
+                    return false
+                }
+            } catch (_: InterruptedException) {
+                cancelRequest(request)
+                mainHandler.removeCallbacks(task)
+                Thread.currentThread().interrupt()
+                return false
+            }
         }
 
+        if (!success.get()) cancelRequest(request)
         return success.get()
     }
 
@@ -122,6 +143,7 @@ object DangerConfirmOverlay {
         source: CommandApprovalSource,
         epoch: Long,
         timeoutSeconds: Long,
+        request: Any,
         onDecision: OnDecisionListener
     ): Boolean {
         // 1. 获取 WindowManager 与 WindowType（优先无障碍，Root 形式兜底）
@@ -332,12 +354,16 @@ object DangerConfirmOverlay {
 
         // 统一决策收束
         fun decide(decision: ShellDecision) {
-            if (isDismissing.getAndSet(true)) return
-            dismiss()
+            synchronized(stateLock) {
+                // A removed card may still have a queued click/ticker; it must not dismiss its successor.
+                if (activeRequest !== request || activeRoot !== root || currentEpoch != epoch ||
+                    isDismissing.getAndSet(true)) return
+                dismissLocked()
+            }
             onDecision.onDecision(decision, epoch)
         }
 
-        // --- 按钮布局：垂直排列（允许一次 / 10分钟临时授权 / 拒绝请求） ---
+        // --- 按钮布局：垂直排列；来源不完整或不合规时不提供本对话放行 ---
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -355,9 +381,18 @@ object DangerConfirmOverlay {
             strokeColor = btnStroke,
             onClick = { decide(ShellDecision.ALLOW_ONCE) }
         )
+        val btnConversation = if (source.hasConversation()) createOptionButton(
+            context = context,
+            label = "本对话放行（含子代理）",
+            bgColor = Color.parseColor("#1A000000"),
+            textColor = textColor,
+            rippleColor = rippleColor,
+            strokeColor = btnStroke,
+            onClick = { decide(ShellDecision.ALLOW_CONVERSATION) }
+        ) else null
         val btn10Min = createOptionButton(
             context = context,
-            label = "10分钟临时授权",
+            label = "10 分钟临时授权（全局）",
             bgColor = Color.parseColor("#1A000000"), // 半透明黑
             textColor = textColor,
             rippleColor = rippleColor,
@@ -366,7 +401,7 @@ object DangerConfirmOverlay {
         )
         val btnDeny = createOptionButton(
             context = context,
-            label = "拒绝请求",
+            label = "拒绝",
             bgColor = Color.parseColor("#1AEF4444"), // 半透明红
             textColor = Color.parseColor("#EF4444"),
             rippleColor = rippleColor,
@@ -380,6 +415,7 @@ object DangerConfirmOverlay {
         val paramsLastBtn = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(context, 48))
 
         container.addView(btnAllowOnce, paramsBtn)
+        if (btnConversation != null) container.addView(btnConversation, paramsBtn)
         container.addView(btn10Min, paramsBtn)
         container.addView(btnDeny, paramsLastBtn)
         
@@ -392,6 +428,7 @@ object DangerConfirmOverlay {
         var targetWm = wm
         var targetType = windowType
 
+        if (!isCurrentRequest(request)) return false
         if (targetWm != null) {
             params.type = targetType
             try {
@@ -404,6 +441,7 @@ object DangerConfirmOverlay {
 
         // 若首次挂载未成功，立刻切换到 Root 通道兜底
         if (!attached) {
+            if (!isCurrentRequest(request)) return false
             try {
                 ensureRootAlertWindow(context)
                 val rootWm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
@@ -425,39 +463,47 @@ object DangerConfirmOverlay {
             }
         }
 
-        if (!attached || targetWm == null) {
-            return false
-        }
+        if (!attached) return false
+        val attachedWm = targetWm ?: return false
 
         return try {
-            activeRoot = root
-            activeWindowManager = targetWm
-            currentEpoch = epoch
-            isDismissing.set(false)
+            synchronized(stateLock) {
+                // show() can time out while WindowManager/Root setup is still running.
+                if (activeRequest !== request) {
+                    removeWindow(root, attachedWm)
+                    return false
+                }
+                activeRoot = root
+                activeWindowManager = attachedWm
+                currentEpoch = epoch
+                isDismissing.set(false)
 
-            // 入场微动画
-            root.alpha = 0f
-            root.translationY = dp(context, 24).toFloat()
-            root.animate().alpha(1f).translationY(0f).setDuration(220).start()
+                // 入场微动画
+                root.alpha = 0f
+                root.translationY = dp(context, 24).toFloat()
+                root.animate().alpha(1f).translationY(0f).setDuration(220).start()
 
-            // 倒计时任务
-            val deadline = SystemClock.uptimeMillis() + (timeoutSeconds * 1000L)
-            val ticker = object : Runnable {
-                override fun run() {
-                    val remaining = ((deadline - SystemClock.uptimeMillis() + 999) / 1000).toInt()
-                    if (remaining <= 0) {
-                        decide(ShellDecision.DENY)
-                    } else {
-                        countdownView.text = "${remaining}s"
-                        mainHandler.postDelayed(this, 1000)
+                // 倒计时任务
+                val deadline = SystemClock.uptimeMillis() + (timeoutSeconds * 1000L)
+                val ticker = object : Runnable {
+                    override fun run() {
+                        val remaining = ((deadline - SystemClock.uptimeMillis() + 999) / 1000).toInt()
+                        if (remaining <= 0) {
+                            decide(ShellDecision.DENY)
+                        } else synchronized(stateLock) {
+                            if (activeRequest !== request || activeRoot !== root || currentEpoch != epoch) return
+                            countdownView.text = "${remaining}s"
+                            mainHandler.postDelayed(this, 1000)
+                        }
                     }
                 }
+                countdownRunnable = ticker
+                mainHandler.postDelayed(ticker, 1000)
+                true
             }
-            countdownRunnable = ticker
-            mainHandler.postDelayed(ticker, 1000)
-            true
         } catch (e: Throwable) {
             Log.w(TAG, "初始化悬浮状态异常", e)
+            cancelRequest(request)
             false
         }
     }
@@ -467,6 +513,29 @@ object DangerConfirmOverlay {
      */
     @JvmStatic
     fun dismiss() {
+        synchronized(stateLock) { dismissLocked() }
+    }
+
+    /** Expired service cleanup may only close its own pending or mounted card. */
+    @JvmStatic
+    fun dismiss(epoch: Long) {
+        synchronized(stateLock) {
+            if (activeRequest != null && currentEpoch == epoch) dismissLocked()
+        }
+    }
+
+    private fun isCurrentRequest(request: Any): Boolean = synchronized(stateLock) {
+        activeRequest === request
+    }
+
+    private fun cancelRequest(request: Any) {
+        synchronized(stateLock) {
+            if (activeRequest === request) dismissLocked()
+        }
+    }
+
+    // Caller holds stateLock. Remove only the captured window, even when removal is queued.
+    private fun dismissLocked() {
         val root = activeRoot
         val wm = activeWindowManager
         val ticker = countdownRunnable
@@ -475,24 +544,30 @@ object DangerConfirmOverlay {
         activeWindowManager = null
         countdownRunnable = null
         currentEpoch = -1L
+        activeRequest = null
+        isDismissing.set(true)
 
         if (ticker != null) {
             mainHandler.removeCallbacks(ticker)
         }
 
         if (root != null && wm != null) {
-            val task = Runnable {
-                try {
-                    if (root.isAttachedToWindow) {
-                        wm.removeViewImmediate(root)
-                    }
-                } catch (_: Throwable) {}
-            }
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                task.run()
-            } else {
-                mainHandler.post(task)
-            }
+            removeWindow(root, wm)
+        }
+    }
+
+    private fun removeWindow(root: View, wm: WindowManager) {
+        val task = Runnable {
+            try {
+                if (root.isAttachedToWindow) {
+                    wm.removeViewImmediate(root)
+                }
+            } catch (_: Throwable) {}
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run()
+        } else {
+            mainHandler.post(task)
         }
     }
 

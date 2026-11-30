@@ -74,8 +74,6 @@ public final class HttpShellService {
 
     /** 宿主当前是否有后台任务正在活跃运行（供息屏自动休眠判定用） */
     public static volatile boolean isTaskActive = false;
-    /** 本任务内是否已获得危险命令免确认豁免（用户点击「本任务允许」） */
-    public static volatile boolean isTaskWaived = false;
     /** 当前是否有安全审批/危险权限确认正在挂起等待用户决断 */
     public static volatile boolean isApprovalWaiting = false;
     public static volatile AuthPromptInfo sCurrentApprovalInfo = null;
@@ -91,21 +89,39 @@ public final class HttpShellService {
 
     private final Context ctx;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private volatile CountDownLatch pendingLatch;
-    private volatile boolean pendingAllow;
-    /** 本轮确认是否已被认领：三条渠道（通知 / 弹窗 / 悬浮条）谁先点谁生效。
-     *
-     *  <p>没有它的时候，「检查 latch 未决 → 写 pendingAllow → countDown」这三步不是原子的：
-     *  两条渠道几乎同时被点（悬浮条点了没反应又去点通知，或纯误触），两个线程都能通过
-     *  {@code getCount() == 0} 的检查，于是后到的那个会把 pendingAllow 覆盖掉 ——
-     *  等待线程读到的是后写入的值。表现是<b>授权语义反转</b>：点「允许」却被拒绝，
-     *  更糟的是点「拒绝」而另一条渠道的「允许」后到，命令照样执行。 */
+    /** UI generation is separate from request IDs. A stale notification can never
+     *  decide the next queued request, including after a service replacement. */
     private final ApprovalRequestGate approvalRequests = new ApprovalRequestGate();
-    /** 确认进行中标志：并发确认请求直接拒绝（避免 latch 覆盖导致"点了允许却拒绝"）。
-     *  用 AtomicBoolean 而非 volatile boolean —— "检查后置位"必须原子，
-     *  否则两个请求线程可能同时通过检查、互相覆盖 pendingLatch。（吸收上游 PR#24） */
-    private final java.util.concurrent.atomic.AtomicBoolean confirmBusy =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** Core decision persistence holds the generation gate during bounded I/O;
+     *  keep that lock separate so polling and UI scheduling remain responsive. */
+    private final Object approvalState = new Object();
+    private final CommandApprovalQueue commandApprovals;
+    private final java.util.Map<String, CoreApproval> coreApprovals = new java.util.HashMap<>();
+    private String coreApprovalId = "";
+    private ActiveApproval activeApproval;
+    private boolean coreDecisionWriting;
+    /** All approval UI transitions run on the main thread under approvalState. */
+    private final Runnable approvalPump = this::pumpApprovals;
+
+    private static final class CoreApproval {
+        final String title;
+        final String reason;
+        CoreApproval(String title, String reason) {
+            this.title = title;
+            this.reason = reason;
+        }
+    }
+
+    private static final class ActiveApproval {
+        final CommandApprovalQueue.Request request;
+        final long epoch;
+        final boolean core;
+        ActiveApproval(CommandApprovalQueue.Request request, long epoch, boolean core) {
+            this.request = request;
+            this.epoch = epoch;
+            this.core = core;
+        }
+    }
     /** 当前挂起的弹窗：setCancelable(false) 后它自己关不掉，确认完必须主动 dismiss */
     private volatile androidx.appcompat.app.AlertDialog pendingDialog;
     /** /app/ask 的一次性问答状态（支持前台弹窗与通知栏快捷按钮双通道同步回答）。 */
@@ -132,6 +148,18 @@ public final class HttpShellService {
 
     public HttpShellService(Context ctx) {
         this.ctx = ctx;
+        commandApprovals = new CommandApprovalQueue(android.os.SystemClock::elapsedRealtime,
+                new CommandApprovalQueue.Policy() {
+                    @Override public boolean isBlocked(String command) {
+                        return DangerShellGuard.isPolicyBlocked(command);
+                    }
+                    @Override public boolean needsConfirmation(CommandApprovalQueue.Request request) {
+                        return needsCommandConfirmation(request);
+                    }
+                    @Override public void grantGlobal() {
+                        grantAuthLease(UI_GRANT_MS);
+                    }
+                });
     }
 
     public static HttpShellService instance() {
@@ -337,6 +365,7 @@ public final class HttpShellService {
             t.setDaemon(true);
             return t;
         });
+        mainHandler.post(approvalPump);
         Thread t = new Thread(() -> {
             try {
                 // 安全：仅绑定回环（loopback），外部网络无法访问！
@@ -404,6 +433,7 @@ public final class HttpShellService {
         if (!owner) return; // 非持有者：什么都别动，否则会把真桥的状态清掉
         owner = false;
         running = false;
+        mainHandler.removeCallbacks(approvalPump);
         isTaskActive = false;
         HarnessService.onTaskStateChanged(ctx, false);
         writeBridgeStatus("stopped");
@@ -420,15 +450,18 @@ public final class HttpShellService {
             pool.shutdownNow();
             pool = null;
         }
-        // 释放挂起的确认（默认拒绝）
-        synchronized (approvalRequests) {
+        commandApprovals.shutdown();
+        synchronized (approvalState) {
             approvalRequests.invalidate();
-            pendingAllow = false;
-            CountDownLatch l = pendingLatch;
-            if (l != null) l.countDown();
+            coreApprovals.clear();
+            coreApprovalId = "";
         }
-        dismissConfirmDialog();
-        cancelConfirmNotification();
+        // Wait for old UI removal before another service may publish a new generation.
+        runOnApprovalUi(() -> {
+            synchronized (approvalState) {
+                clearActiveApprovalUi();
+            }
+        });
         STARTED.set(false); // 释放跨实例启动标志，允许后续 start() / ensureStarted() 重新拉起
     }
 
@@ -495,20 +528,13 @@ public final class HttpShellService {
     }
 
     private void handle(Socket client) {
-        try (Socket c = client) {
+        try {
+            Socket c = client;
             BufferedReader reader = new BufferedReader(new InputStreamReader(c.getInputStream()));
             String line = reader.readLine();
             if (line == null) return;
             String[] parts = line.split(" ");
             String path = parts.length > 1 ? parts[1] : "/";
-            String cmd = "";
-            if (path.startsWith("/exec") || path.startsWith("/confirm")) {
-                // 走统一的查询串解析（Query.param）：值要截断到 &，参数名要精确匹配。
-                // 旧实现是 path.indexOf("cmd=") —— 值截断修过了，但参数名边界一直没有，
-                // 于是 ?xcmd=junk&cmd=真命令 会取到 junk。/confirm 的 cmd 是<b>给用户看的
-                // 命令原文</b>，取错就等于让用户批准了一条与实际不符的命令。
-                cmd = getParam(queryOf(path), "cmd", "");
-            }
             // 鉴权：token 必须匹配（通过 ?token= 或 X-Token header）
             boolean authed = false;
             String t = "";
@@ -542,13 +568,19 @@ public final class HttpShellService {
                 }
             }
             String result;
+            String responseJson = null;
+            String endpoint = path.split("\\?", 2)[0];
             if (!authed) {
                 result = "[UNAUTHORIZED]";
+            } else if (endpoint.equals("/confirm/submit") || endpoint.equals("/confirm/status")
+                    || endpoint.equals("/confirm/cancel")) {
+                result = "";
+                responseJson = commandApprovalProtocol(endpoint, path);
             } else if (retiredPhoneAction(path) != null) {
                 // Compatibility tombstones never execute a phone action or a shell fallback.
                 result = retiredPhoneAction(path);
             } else if (path.startsWith("/app/task/confirm/cancel")) {
-                dismissAllApprovalUi();
+                cancelCoreApproval();
                 result = "OK";
             } else if (path.startsWith("/app/task/confirm")) {
                 result = appTaskConfirm(path);
@@ -557,7 +589,7 @@ public final class HttpShellService {
             } else if (path.startsWith("/app/task/running")) {
                 result = appTaskRunning(path);
             } else if (path.startsWith("/app/task/cancel")) {
-                result = appTaskCancel();
+                result = appTaskCancel(path);
             } else if (path.startsWith("/app/freeze/state")) {
                 String q = queryOf(path);
                 boolean dead = "1".equals(getParam(q, "dead", "0"));
@@ -617,47 +649,17 @@ public final class HttpShellService {
                 result = DeviceSense.torch(ctx, !"0".equals(on) && !"off".equalsIgnoreCase(on));
             } else if (path.startsWith("/app/export")) {
                 result = appExport(path);
-            } else if (cmd.isEmpty()) {
-                result = "[NO_CMD]";
-            } else if (path.startsWith("/confirm")) {
-                // rootfs 内包装器请求的确认：只弹窗，不执行
-                if (DangerShellGuard.isPolicyBlocked(cmd)) {
-                    result = "NO";
-                } else {
-                    String mode = getParam(queryOf(path), "force", "0");
-                    boolean force = "1".equals(mode);
-                    // Mode 2 means the terminal already classified the expanded path as dangerous.
-                    // Unlike an explicit force prompt, it still honors the switch and 10-minute lease.
-                    boolean guarded = "2".equals(mode);
-                    boolean needConfirm = force || (confirmEnabled() && (guarded || DangerShellGuard.isDangerous(cmd))
-                            && !isLeaseActive() && !(isTaskWaived && isTaskActive));
-                    CommandApprovalSource source = new CommandApprovalSource(
-                            getParam(queryOf(path), "root_session_id", ""),
-                            getParam(queryOf(path), "session_id", ""),
-                            getParam(queryOf(path), "conversation_title", ""),
-                            getParam(queryOf(path), "agent_title", ""));
-                    result = needConfirm ? (requestUserConfirm(cmd, source) ? "YES" : "NO") : "YES";
-                }
-            } else if (DangerShellGuard.isPolicyBlocked(cmd)) {
-                result = "[POLICY_BLOCKED] 设备策略强制拦截：禁止修改底层块设备、分区、SELinux状态或挂载操作";
-            } else if (DangerShellGuard.isDangerous(cmd) && confirmEnabled() && !isLeaseActive() && !(isTaskWaived && isTaskActive)) {
-                result = awaitConfirm(cmd);
             } else {
-                result = execRootCommand(cmd);
+                result = "[UNKNOWN_ENDPOINT]";
             }
             // 关键：result 必须包引号 —— 旧实现输出 {"result":YES} 是非法 JSON，
             // 客户端（adb-shell.py 判 '"YES"' in body / agent 用 json 解析）全部失效：
             // 用户点「允许」也会被当成拒绝。
-            String body = "{\"result\":\"" + jsonEscape(result) + "\"}";
-            byte[] bodyBytes = body.getBytes("UTF-8");
-            String head = "HTTP/1.1 200 OK\r\n"
-                    + "Content-Type: application/json; charset=utf-8\r\n"
-                    + "Content-Length: " + bodyBytes.length + "\r\n"
-                    + "Connection: close\r\n\r\n";
-            c.getOutputStream().write(head.getBytes("UTF-8"));
-            c.getOutputStream().write(bodyBytes);
-            c.getOutputStream().flush();
+            writeBridgeResponse(c, responseJson != null ? responseJson
+                    : "{\"result\":\"" + jsonEscape(result) + "\"}");
         } catch (Exception ignored) {
+        } finally {
+            try { client.close(); } catch (IOException ignored) {}
         }
     }
 
@@ -750,6 +752,9 @@ public final class HttpShellService {
     // 命令确认租约：/confirm 与原生确认浮层仍共用，手机动作已迁至 MCP。
     private static volatile long uiGrantUntil = 0L;
     private static final long UI_GRANT_MS = 10 * 60 * 1000L;
+    private static volatile boolean authLeaseRevoked;
+    private static final java.util.concurrent.atomic.AtomicLong authLeaseGeneration = new java.util.concurrent.atomic.AtomicLong();
+    private static final Object authLeaseIo = new Object();
 
     public static final java.io.File ROOTFS_AUTH_LEASE = new java.io.File("/data/adb/dsha/rootfs/root/.dsh/.auth_lease");
     public static final java.io.File SDCARD_AUTH_LEASE = new java.io.File("/sdcard/Download/DSHA/.auth_lease");
@@ -758,23 +763,48 @@ public final class HttpShellService {
     /** 授予并持久化 10 分钟免打扰操作租约（写入容器与共享目录，双通道对齐） */
     public static void grantAuthLease(long durationMs) {
         long now = System.currentTimeMillis();
+        long generation = authLeaseGeneration.incrementAndGet();
+        authLeaseRevoked = false;
         uiGrantUntil = now + durationMs;
         long expireSec = (now + durationMs) / 1000L;
         new Thread(() -> {
-            try {
+            synchronized (authLeaseIo) {
+              if (authLeaseGeneration.get() != generation) return;
+              try {
                 String cmd = "mkdir -p /data/adb/dsha/rootfs/root/.dsh /sdcard/Download/DSHA 2>/dev/null; "
                         + "echo " + expireSec + " > /data/adb/dsha/rootfs/root/.dsh/.auth_lease 2>/dev/null; "
                         + "echo " + expireSec + " > /sdcard/Download/DSHA/.auth_lease 2>/dev/null; "
                         + "echo " + expireSec + " > /root/.dsh/.auth_lease 2>/dev/null; "
                         + "chmod 666 /data/adb/dsha/rootfs/root/.dsh/.auth_lease /sdcard/Download/DSHA/.auth_lease /root/.dsh/.auth_lease 2>/dev/null || true";
                 Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
-                p.waitFor();
-            } catch (Throwable ignored) {}
+                if (!p.waitFor(5, TimeUnit.SECONDS)) p.destroyForcibly();
+              } catch (Throwable ignored) {}
+            }
         }, "auth-lease-writer").start();
+    }
+
+    /** Emergency stop revokes the in-memory cache as well as its persisted files. */
+    public static void revokeAuthLease() {
+        long generation = authLeaseGeneration.incrementAndGet();
+        authLeaseRevoked = true;
+        uiGrantUntil = 0L;
+        new Thread(() -> {
+            synchronized (authLeaseIo) {
+                if (authLeaseGeneration.get() != generation) return;
+                try {
+                    String command = "rm -f /data/adb/dsha/rootfs/root/.dsh/.auth_lease "
+                            + "/sdcard/Download/DSHA/.auth_lease /root/.dsh/.auth_lease";
+                    Process process = new ProcessBuilder("su", "-c", command).start();
+                    if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroyForcibly();
+                } catch (Throwable ignored) {}
+            }
+        }, "auth-lease-revoker").start();
     }
 
     /** 检查租约是否仍然有效（内存优先，容器文件兜底） */
     public static boolean isLeaseActive() {
+        if (authLeaseRevoked) return false;
+        long generation = authLeaseGeneration.get();
         long now = System.currentTimeMillis();
         if (now < uiGrantUntil) return true;
         java.io.File[] candidates = new java.io.File[]{ ROOTFS_AUTH_LEASE, SDCARD_AUTH_LEASE, GUEST_AUTH_LEASE };
@@ -785,7 +815,7 @@ public final class HttpShellService {
                     if (line != null && !line.trim().isEmpty()) {
                         long ts = Long.parseLong(line.trim());
                         long leaseUntil = ts < 10000000000L ? ts * 1000L : ts;
-                        if (now < leaseUntil) {
+                        if (now < leaseUntil && !authLeaseRevoked && generation == authLeaseGeneration.get()) {
                             uiGrantUntil = leaseUntil;
                             return true;
                         }
@@ -904,7 +934,8 @@ public final class HttpShellService {
             + "/app/toast + text=…               App 内提示\n"
             + "/app/vibrate?ms=300               震动\n"
             + "/app/task/*、/app/overlay、/app/freeze/state 为既有插件/运行时调用保留\n"
-            + "/confirm 仅用于现有命令授权闭环；/exec 和 /health 保持原合同\n"
+            + "/confirm/submit、/confirm/status、/confirm/cancel 为命令审批协议 2；命令由原调用方执行\n"
+            + "/health 检查桥连通性；不再提供旧 /confirm 或 /exec 执行入口\n"
             + "\n"
             + "== 传感器与位置（默认关闭，需用户在配置页勾选）==\n"
             + "/app/location（加 fresh=1 强制重新定位，可能等数秒）\n"
@@ -1541,65 +1572,145 @@ public final class HttpShellService {
         }
     }
 
-    /** 危险命令：挂起等待用户确认（前台弹窗 / 后台通知），超时默认拒绝 */
-    private String awaitConfirm(String cmd) {
-        return requestUserConfirm(cmd) ? execRootCommand(cmd) : "[USER_REJECTED]";
+    /** Resolve the current switch/lease at submission AND again when leaving the queue.
+     *  The queue separately applies conversation grants, and always checks hard blocks first. */
+    private boolean needsCommandConfirmation(CommandApprovalQueue.Request request) {
+        return request.force || (confirmEnabled()
+                && (request.guarded || DangerShellGuard.isDangerous(request.command))
+                && !isLeaseActive());
     }
 
-    /** 只请求用户确认（不执行命令），返回是否允许；/confirm 端点用。
-     *  通知、灵动岛与统一 Skia 确认卡片双轨联动：
-     *  - 优先通过无障碍或 Root 弹出底部统一 UI 卡片（带允许一次/本任务允许/10分钟临时授权/拒绝请求 4 选项）；
-     *  - 卡片不可用时，通过通知栏与灵动岛推送高优先级确认；
-     *  - 谁先点谁生效，全通道级联瞬时销毁。 */
-    private boolean requestUserConfirm(String cmd) {
-        return requestUserConfirm(cmd, CommandApprovalSource.UNKNOWN);
+    private static CommandApprovalSource commandSource(String query) {
+        return new CommandApprovalSource(getParam(query, "root_session_id", ""),
+                getParam(query, "session_id", ""),
+                getParam(query, "conversation_title", ""), getParam(query, "agent_title", ""));
     }
 
-    private boolean requestUserConfirm(String cmd, CommandApprovalSource source) {
-        if (!confirmBusy.compareAndSet(false, true)) {
-            return false; // 已有确认在进行：拒绝新的（避免 pendingLatch 互相覆盖）
+    /** Authenticated, side-effect-free polling. Only submit creates a request;
+     *  cancellation/status require the same immutable owner as submission. */
+    private String commandApprovalProtocol(String endpoint, String path) {
+        String query = queryOf(path);
+        String id = getParam(query, "request_id", "");
+        CommandApprovalSource source = commandSource(query);
+        CommandApprovalQueue.Snapshot snapshot;
+        if (endpoint.equals("/confirm/submit")) {
+            String mode = getParam(query, "force", "0");
+            if (!mode.equals("0") && !mode.equals("1") && !mode.equals("2")) {
+                return approvalErrorJson("INVALID_REQUEST");
+            }
+            snapshot = commandApprovals.submit(new CommandApprovalQueue.Request(id,
+                    getParam(query, "cmd", ""), source, mode.equals("1"), mode.equals("2")));
+        } else if (endpoint.equals("/confirm/cancel")) {
+            snapshot = commandApprovals.cancel(id, source.getRootSessionId(), source.getSessionId());
+        } else {
+            snapshot = commandApprovals.status(id, source.getRootSessionId(), source.getSessionId());
         }
-        final long myEpoch;
-        CountDownLatch latch = new CountDownLatch(1);
-        myEpoch = approvalRequests.begin(() -> {
-            pendingAllow = false;
-            pendingLatch = latch;
-        });
+        requestApprovalPump();
+        return approvalSnapshotJson(snapshot);
+    }
+
+    private static String approvalErrorJson(String result) {
+        return "{\"protocol\":2,\"result\":\"" + jsonEscape(result) + "\"}";
+    }
+
+    private static String approvalWireResult(CommandApprovalQueue.State state) {
+        if (state == CommandApprovalQueue.State.ALLOWED) return "YES";
+        if (state == CommandApprovalQueue.State.DENIED) return "NO";
+        return state.name();
+    }
+
+    private static String approvalSnapshotJson(CommandApprovalQueue.Snapshot snapshot) {
+        String id = snapshot.request == null ? "" : snapshot.request.id;
+        return "{\"protocol\":2,\"result\":\"" + approvalWireResult(snapshot.state)
+                + "\",\"state\":\"" + snapshot.state.name()
+                + "\",\"request_id\":\"" + jsonEscape(id)
+                + "\",\"queue_position\":" + snapshot.queuePosition + "}";
+    }
+
+    private static void writeBridgeResponse(Socket client, String body) throws IOException {
+        byte[] bytes = body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String header = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
+                + "Content-Length: " + bytes.length + "\r\nConnection: close\r\n\r\n";
+        client.getOutputStream().write(header.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        client.getOutputStream().write(bytes);
+        client.getOutputStream().flush();
+    }
+
+    private void runOnApprovalUi(Runnable action) {
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run();
+        else mainHandler.post(action);
+    }
+
+    private void requestApprovalPump() {
+        if (!running) return;
+        mainHandler.removeCallbacks(approvalPump);
+        mainHandler.post(approvalPump);
+    }
+
+    /** One UI owner for both native command approvals and existing core permissions. */
+    private void pumpApprovals() {
         try {
-
-            // 1. 优先展示与手机操控同款样式的统一 UI 弹窗（无障碍 + Root 双通道兜底）
-            boolean overlayShown = DangerConfirmOverlay.show(ctx, safeDisplay(cmd), source, myEpoch, CONFIRM_TIMEOUT_S,
-                    (decision, ep) -> resolveConfirm(decision, ep));
-
-            // 2. 弹窗成功挂载时只显示底部卡片，绝不发通知；仅当弹窗不可用/挂载失败时，才降级退回到通知栏与灵动岛！
-            if (!overlayShown) {
-                showConfirmNotification(cmd, myEpoch);
-                OverlayController.askConfirm(ctx, safeDisplay(cmd),
-                        () -> resolveConfirm(ShellDecision.ALLOW_ONCE, myEpoch),
-                        () -> resolveConfirm(ShellDecision.DENY, myEpoch));
-                if (!notificationsEnabled()) {
-                    android.util.Log.w("DSHA", "无前台界面且通知权限被拒且弹窗未挂载，确认必然超时拒绝："
-                            + safeDisplay(cmd));
+            synchronized (approvalState) {
+                if (!running || instance != this) return;
+                commandApprovals.tick();
+                if (coreDecisionWriting) return;
+                if (activeApproval != null) {
+                    CommandApprovalQueue.Request previous = activeApproval.request;
+                    CommandApprovalQueue.Snapshot current = commandApprovals.status(previous.id,
+                            previous.source.getRootSessionId(), previous.source.getSessionId());
+                    if (!current.isTerminal()) return;
+                    clearActiveApprovalUi();
+                }
+                CommandApprovalQueue.Request next = commandApprovals.next();
+                if (next == null) return;
+                long epoch = approvalRequests.begin();
+                CoreApproval core = coreApprovals.get(next.id);
+                activeApproval = new ActiveApproval(next, epoch, core != null);
+                isApprovalWaiting = true;
+                sCurrentApprovalEpoch = epoch;
+                if (core != null) {
+                    showApprovalWaitingNotification(core.title, core.reason, epoch);
+                } else {
+                    boolean shown = DangerConfirmOverlay.show(ctx, safeDisplay(next.command), next.source,
+                            epoch, CONFIRM_TIMEOUT_S, (decision, ep) -> resolveConfirm(decision, ep));
+                    if (!shown) {
+                        showConfirmNotification(next.command, epoch);
+                        if (!notificationsEnabled()) {
+                            android.util.Log.w("DSHA", "确认浮层和通知均不可用，当前请求将在确认时限后过期");
+                        }
+                    }
                 }
             }
-
-            try {
-                boolean finished = latch.await(CONFIRM_TIMEOUT_S, TimeUnit.SECONDS);
-                return finished && pendingAllow;
-            } catch (InterruptedException e) {
-                return false;
+        } catch (Throwable failure) {
+            android.util.Log.w("DSHA", "审批界面异常: " + safeError(failure));
+            synchronized (approvalState) {
+                if (activeApproval != null) {
+                    CommandApprovalQueue.Request request = activeApproval.request;
+                    commandApprovals.cancel(request.id, request.source.getRootSessionId(), request.source.getSessionId());
+                    clearActiveApprovalUi();
+                }
             }
         } finally {
-            synchronized (approvalRequests) {
-                approvalRequests.expire(myEpoch);
-                pendingLatch = null;
+            if (running) {
+                mainHandler.removeCallbacks(approvalPump);
+                mainHandler.postDelayed(approvalPump, 500L);
             }
-            dismissConfirmDialog();
-            cancelConfirmNotification();
-            DangerConfirmOverlay.dismiss();
-            OverlayController.dismissConfirm(ctx);
-            confirmBusy.set(false);
         }
+    }
+
+    /** Main-thread, request-scoped cleanup. Native decisions never dismiss or approve Web permissions. */
+    private void clearActiveApprovalUi() {
+        ActiveApproval previous = activeApproval;
+        activeApproval = null;
+        if (previous == null) return;
+        approvalRequests.expire(previous.epoch);
+        coreApprovals.remove(previous.request.id);
+        if (coreApprovalId.equals(previous.request.id)) coreApprovalId = "";
+        DangerConfirmOverlay.dismiss(previous.epoch);
+        if (instance != null && instance != this) return;
+        dismissConfirmDialog();
+        cancelConfirmNotification();
+        OverlayController.dismissConfirm(ctx);
     }
 
     private boolean notificationsEnabled() {
@@ -1612,70 +1723,44 @@ public final class HttpShellService {
         }
     }
 
-    /** 全通道瞬时销毁：保证通知、灵动岛、前台弹窗、桌面悬浮条、WebUI 弹窗同时关闭 */
+    /** Explicit cancellation of the legacy core-permission surface only.
+     *  A core cancel must not hide an unrelated command at the queue head. */
     public void dismissAllApprovalUi() {
-        isApprovalWaiting = false;
-        sCurrentApprovalInfo = null;
-        sCurrentApprovalEpoch = -1L;
-        // 1. 关闭前台 AlertDialog
-        dismissConfirmDialog();
-        // 2. 取消通知栏卡片并收起灵动岛大胶囊
-        cancelConfirmNotification();
-        // 3. 关闭统一悬浮卡片
-        try {
-            DangerConfirmOverlay.dismiss();
-        } catch (Throwable ignored) {}
-        // 4. 关闭桌面悬浮条批准卡片
-        try {
-            OverlayController.dismissConfirm(ctx);
-        } catch (Throwable ignored) {}
-        // 5. 同步给活动的 WebView 消除 Web 上的审批弹窗
-        dismissWebApprovalDialogs();
-        // 6. 同步关闭抽屉原生审批条
-        com.deepseekharness.app.ui.QuickChatSheetActivity.dismissNativeApprovalBanner();
+        cancelCoreApproval();
     }
 
-    private void dismissWebApprovalDialogs() {
-        mainHandler.post(() -> {
-            try {
-                QuickChatSheetActivity.syncApprovalDecision(true);
-                WebPreviewActivity prev = WebPreviewActivity.currentInstance;
-                if (prev != null && prev.getWebView() != null) {
-                    QuickChatSheetActivity.executeApprovalDecisionScript(prev.getWebView(), true);
-                }
-            } catch (Throwable ignored) {}
-        });
-    }
-
-    /** 统一决策收束（支持 4 选项）：允许一次 / 本任务允许 / 10分钟临时授权 / 拒绝请求 */
+    /** Four native decisions, bound to the visible request's immutable source and generation. */
     public boolean resolveConfirm(ShellDecision decision, long epoch) {
-        synchronized (approvalRequests) {
-            // Generation validation and claiming must be atomic with begin()/expire().
-            if (!approvalRequests.claim(epoch)) {
-                android.util.Log.i("DSHA", "忽略过期或已处理的确认点击（epoch " + epoch + "）");
+        synchronized (approvalState) {
+            ActiveApproval visible = activeApproval;
+            if (decision == null || visible == null || visible.epoch != epoch || coreDecisionWriting) return false;
+            if (visible.core && decision != ShellDecision.ALLOW_ONCE && decision != ShellDecision.DENY) return false;
+            if (decision == ShellDecision.ALLOW_CONVERSATION && !visible.request.source.hasConversation()) return false;
+            CommandApprovalQueue.Snapshot before = commandApprovals.status(visible.request.id,
+                    visible.request.source.getRootSessionId(), visible.request.source.getSessionId());
+            if (before.state != CommandApprovalQueue.State.SHOWING || !approvalRequests.claim(epoch)) {
+                requestApprovalPump();
                 return false;
             }
-
-            if (decision == ShellDecision.ALLOW_ONCE) {
-                pendingAllow = true;
-                ConfirmReceiver.writeApprovalDecision("allowed-once", approvalRequests, epoch);
-            } else if (decision == ShellDecision.ALLOW_10MIN) {
-                pendingAllow = true;
-                grantAuthLease(UI_GRANT_MS);
-                // The lease is held by the bridge; unified approval consumers expect allowed-once.
-                ConfirmReceiver.writeApprovalDecision("allowed-once", approvalRequests, epoch);
-            } else {
-                pendingAllow = false;
-                ConfirmReceiver.writeApprovalDecision("rejected", approvalRequests, epoch);
+            CommandApprovalQueue.Decision choice;
+            if (decision == ShellDecision.ALLOW_ONCE) choice = CommandApprovalQueue.Decision.ALLOW_ONCE;
+            else if (decision == ShellDecision.ALLOW_CONVERSATION) choice = CommandApprovalQueue.Decision.ALLOW_CONVERSATION;
+            else if (decision == ShellDecision.ALLOW_10MIN) choice = CommandApprovalQueue.Decision.ALLOW_GLOBAL;
+            else choice = CommandApprovalQueue.Decision.DENY;
+            CommandApprovalQueue.Snapshot outcome = commandApprovals.decide(visible.request.id, choice);
+            if (visible.core) {
+                // Only the core permission adapter writes its global decision file. Native
+                // command approvals are returned exclusively through their own request ID.
+                coreDecisionWriting = true;
+                String value = outcome.state == CommandApprovalQueue.State.ALLOWED ? "allowed-once" : "rejected";
+                ConfirmReceiver.writeApprovalDecision(value, approvalRequests, epoch, () -> {
+                    synchronized (approvalState) {
+                        coreDecisionWriting = false;
+                    }
+                    requestApprovalPump();
+                });
             }
-
-            // 无论何种触发来源，立即全通道级联销毁
-            dismissAllApprovalUi();
-
-            CountDownLatch l = pendingLatch;
-            if (l != null) {
-                l.countDown();
-            }
+            requestApprovalPump();
             return true;
         }
     }
@@ -1683,6 +1768,14 @@ public final class HttpShellService {
     /** 兼容原有 boolean 回调 */
     public boolean resolveConfirm(boolean allow, long epoch) {
         return resolveConfirm(allow ? ShellDecision.ALLOW_ONCE : ShellDecision.DENY, epoch);
+    }
+
+    /** Legacy drawer banners also display command notifications. Only core
+     *  permission banners may mirror a decision into the Web permission UI. */
+    public boolean isCoreApproval(long epoch) {
+        synchronized (approvalState) {
+            return activeApproval != null && activeApproval.epoch == epoch && activeApproval.core;
+        }
     }
 
     /** 关掉挂起的弹窗：setCancelable(false) 让它自己关不掉，确认完成后必须主动 dismiss，
@@ -1978,8 +2071,17 @@ public final class HttpShellService {
         }
     }
 
-    private String appTaskCancel() {
+    private String appTaskCancel(String path) {
         try {
+            String query = queryOf(path);
+            String rootId = getParam(query, "root_session_id", "");
+            String sessionId = getParam(query, "session_id", "");
+            // Older task-status notifications have no owner; never cancel unrelated
+            // command requests merely because one conversation stopped reporting.
+            if (!rootId.isEmpty() || !sessionId.isEmpty()) {
+                commandApprovals.cancelOwner(rootId, sessionId);
+                requestApprovalPump();
+            }
             cancelRunningNotification();
             return "OK";
         } catch (Throwable e) {
@@ -2152,8 +2254,7 @@ public final class HttpShellService {
             String q = queryOf(path);
             String title = getParam(q, "title", "危险权限授权申请");
             String text = getParam(q, "text", "模型请求执行敏感操作，请确认是否允许");
-            showApprovalWaitingNotification(title, text);
-            return "OK";
+            return enqueueCoreApproval(title, text);
         } catch (Throwable e) {
             return "ERROR: " + safeError(e);
         }
@@ -2171,12 +2272,62 @@ public final class HttpShellService {
         }
     }
 
-    private void showApprovalWaitingNotification(String title, String reason) {
+    /** The existing core-permission UI participates in the same FIFO but does not
+     *  consume or create command conversation/global grants. */
+    private String enqueueCoreApproval(String title, String reason) {
+        synchronized (approvalState) {
+            CoreApproval previous = coreApprovals.get(coreApprovalId);
+            if (previous != null && previous.title.equals(title) && previous.reason.equals(reason)) {
+                CommandApprovalQueue.Snapshot status = commandApprovals.status(coreApprovalId, "", "");
+                if (!status.isTerminal() || coreDecisionWriting) return "OK";
+            }
+            if (!coreApprovalId.isEmpty()) {
+                commandApprovals.cancel(coreApprovalId, "", "");
+                if (activeApproval == null || !activeApproval.request.id.equals(coreApprovalId)) {
+                    coreApprovals.remove(coreApprovalId);
+                }
+            }
+            String id = java.util.UUID.randomUUID().toString().replace("-", "");
+            CoreApproval core = new CoreApproval(title, reason);
+            coreApprovals.put(id, core);
+            // The display text is metadata, never a shell command to classify or execute.
+            CommandApprovalQueue.Snapshot snapshot = commandApprovals.submit(new CommandApprovalQueue.Request(
+                    id, "DSH 核心权限审批", CommandApprovalSource.UNKNOWN, true, false));
+            if (snapshot.isTerminal()) {
+                coreApprovals.remove(id);
+                coreApprovalId = "";
+                return approvalWireResult(snapshot.state);
+            }
+            coreApprovalId = id;
+            requestApprovalPump();
+            return "OK";
+        }
+    }
+
+    private void cancelCoreApproval() {
+        synchronized (approvalState) {
+            if (!coreApprovalId.isEmpty()) {
+                commandApprovals.cancel(coreApprovalId, "", "");
+                if (activeApproval == null || !activeApproval.request.id.equals(coreApprovalId)) {
+                    coreApprovals.remove(coreApprovalId);
+                }
+                coreApprovalId = "";
+            }
+        }
+        requestApprovalPump();
+    }
+
+    /** Explicit global emergency-stop action. Preserve conversation grants across task stops. */
+    public void cancelPendingApprovals() {
+        commandApprovals.cancelAll();
+        synchronized (approvalState) {
+            coreApprovalId = "";
+        }
+        requestApprovalPump();
+    }
+
+    private void showApprovalWaitingNotification(String title, String reason, long myEpoch) {
         try {
-            final long myEpoch = approvalRequests.begin(() -> {
-                isApprovalWaiting = true;
-                pendingAllow = false;
-            });
             String rawPrompt = (reason != null && !reason.trim().isEmpty()) ? reason : title;
             AuthPromptInfo info = parseAuthPrompt(rawPrompt, "危险权限授权申请", new String[]{"允许", "拒绝"});
 
@@ -2294,7 +2445,6 @@ public final class HttpShellService {
         if (ctx == null) return;
         try {
             isTaskActive = false;
-            isTaskWaived = false;
             HarnessService.onTaskStateChanged(ctx, false);
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.cancel(Constants.NOTIF_TASK_RUNNING);

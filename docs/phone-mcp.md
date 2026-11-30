@@ -64,7 +64,7 @@ structuredContent与文字来自同一结果。dispatched=请求发出；observe
 
 /app/ui/*、/app/launch、/app/open、/app/clip、/app/share返回RETIRED_USE_MCP，旧独立Root/无障碍执行器已移除。/app/apps暂保留安装包只读差异，不作为打开App后备。
 
-保留task通知/confirm/overlay/plugins/freeze/exec/health和设备、传感器、导出服务。它们不进入本MCP目录。特别是HTTP /app/notify仍有任务结束职责，MCP notify仅普通提醒；/app/ask与handoff语义不同。
+保留task通知、审批协议2的/confirm/submit、/confirm/status、/confirm/cancel，以及overlay/plugins/freeze/health和设备、传感器、导出服务；旧/confirm、/exec入口已移除，APK与后端同步更新。它们不进入本MCP目录。特别是HTTP /app/notify仍有任务结束职责，MCP notify仅普通提醒；/app/ask与handoff语义不同。
 
 ## 后续新增功能/API设计
 

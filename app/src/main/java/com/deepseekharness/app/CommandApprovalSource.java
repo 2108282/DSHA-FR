@@ -18,6 +18,15 @@ public final class CommandApprovalSource {
     public String getRootSessionId() { return rootSessionId; }
     public String getSessionId() { return sessionId; }
 
+    /** Conversation grants require both IDs to satisfy the bridge's source-ID contract. */
+    public boolean hasConversation() {
+        return validSessionId(rootSessionId) && validSessionId(sessionId);
+    }
+
+    private static boolean validSessionId(String value) {
+        return value.length() >= 1 && value.length() <= 200 && value.matches("[A-Za-z0-9_-]+");
+    }
+
     public String getConversationTitle() {
         if (!conversationTitle.isEmpty()) return conversationTitle;
         return rootSessionId.isEmpty() ? "未知对话" : "未命名对话";

@@ -40,6 +40,7 @@ class TerminalGuardTest(unittest.TestCase):
         self.bin = self.base / 'stub-bin'
         self.bin.mkdir()
         (self.root / '.dsh').mkdir(parents=True)
+        (self.root / '.dsh/.bridge_token').write_text('inert-test-token')
         self.flag = self.root / '.dsh/.guard_enabled'
         self.flag.write_text('1\n')
         self.log = self.base / 'calls'
@@ -222,7 +223,7 @@ printf '%s' "${BASH_REMATCH[1]}"
         # Exercise both generated confirm scripts without contacting any bridge.
         curl = self.base / 'transport/curl'
         curl.parent.mkdir()
-        self.executable(curl, '#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\nprintf \'{"result":"YES"}\'\n')
+        self.executable(curl, '#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\nprintf \'{"protocol":2,"result":"YES"}\'\n')
         scripts = [heredoc(ASSET.read_text(), 'EOF'), start_heredoc(START.read_text(), 'CONFIRM_EOF')]
         for index, source in enumerate(scripts):
             path = self.base / ('confirm-' + str(index))
@@ -230,6 +231,28 @@ printf '%s' "${BASH_REMATCH[1]}"
             for option, expected in (('--guard', 2), ('--force', 1), ('', 0)):
                 self.run_shell(f'{path} {option} "mv synthetic critical"', guarded=False, PATH=str(curl.parent) + ':' + os.environ['PATH'])
                 self.assertIn('force=' + str(expected), self.lines(self.log)[-1])
+
+    def test_confirmation_lease_does_not_bypass_and_cleanup_whitelist_is_preserved(self):
+        (self.root / '.dsh/.auth_lease').write_text('9999999999\n')
+        curl = self.base / 'transport/curl'
+        curl.parent.mkdir()
+        self.executable(curl, '#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\nprintf \'{"protocol":2,"result":"YES"}\'\n')
+        scripts = [heredoc(ASSET.read_text(), 'EOF'), start_heredoc(START.read_text(), 'CONFIRM_EOF')]
+        for index, source in enumerate(scripts):
+            path = self.base / ('confirm-lease-' + str(index))
+            self.executable(path, self.rewrite(source))
+            # The narrow cleanup whitelist remains local and does not touch HTTP.
+            calls_before = len(self.lines(self.log))
+            self.run_shell(f'{path} rm /tmp/inert-cleanup-target', guarded=False, PATH=str(curl.parent) + ':' + os.environ['PATH'])
+            self.assertEqual(len(self.lines(self.log)), calls_before)
+            # An active lease must not bypass service validation, including force=1.
+            self.run_shell(f'{path} --force rm /tmp/inert-cleanup-target', guarded=False, PATH=str(curl.parent) + ':' + os.environ['PATH'])
+            self.assertEqual(len(self.lines(self.log)), calls_before + 1)
+            self.assertIn('/confirm/submit', self.lines(self.log)[-1])
+            self.assertIn('force=1', self.lines(self.log)[-1])
+            self.run_shell(f'{path} touch /etc/inert-target', guarded=False, PATH=str(curl.parent) + ':' + os.environ['PATH'])
+            self.assertEqual(len(self.lines(self.log)), calls_before + 2)
+            self.assertIn('force=0', self.lines(self.log)[-1])
 
     def test_existing_debug_trap_preserved(self):
         proc = self.run_shell(f'''set -T

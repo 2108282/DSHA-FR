@@ -97,6 +97,9 @@ public class ConfirmReceiver extends BroadcastReceiver {
 
     private void handleStopTask(Context ctx) {
         HttpShellService.isTaskActive = false;
+        HttpShellService.revokeAuthLease();
+        HttpShellService service = HttpShellService.instance();
+        if (service != null) service.cancelPendingApprovals();
         HarnessService.onTaskStateChanged(ctx, false);
         // 1. 取消运行中实时状态通知
         NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -111,8 +114,7 @@ public class ConfirmReceiver extends BroadcastReceiver {
             try {
                 String cmd = "mkdir -p /data/adb/dsha/rootfs/root/.dsh /sdcard/Download/DSHA 2>/dev/null && "
                         + "touch /data/adb/dsha/rootfs/root/.dsh/.cancel_requested && "
-                        + "chmod 666 /data/adb/dsha/rootfs/root/.dsh/.cancel_requested 2>/dev/null; "
-                        + "rm -f /data/adb/dsha/rootfs/root/.dsh/.auth_lease /sdcard/Download/DSHA/.auth_lease /root/.dsh/.auth_lease 2>/dev/null";
+                        + "chmod 666 /data/adb/dsha/rootfs/root/.dsh/.cancel_requested 2>/dev/null";
                 Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
                 p.waitFor();
             } catch (Throwable ignored) {}
@@ -238,8 +240,18 @@ public class ConfirmReceiver extends BroadcastReceiver {
     }
 
     static void writeApprovalDecision(String decision, ApprovalRequestGate gate, long epoch) {
-        new Thread(() -> gate.writeIfCurrent(epoch, () -> writeApprovalDecisionNow(decision)),
-                "approval-decision-writer").start();
+        writeApprovalDecision(decision, gate, epoch, () -> {});
+    }
+
+    static void writeApprovalDecision(String decision, ApprovalRequestGate gate, long epoch, Runnable completed) {
+        new Thread(() -> {
+            try {
+                gate.writeIfCurrent(epoch, () -> writeApprovalDecisionNow(decision));
+            } finally {
+                // The UI queue may advance only after this generation's write has ended.
+                completed.run();
+            }
+        }, "approval-decision-writer").start();
     }
 
     private static void writeApprovalDecisionNow(String decision) {

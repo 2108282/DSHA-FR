@@ -1597,7 +1597,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
             HttpShellService svc = HttpShellService.instance();
             if (svc != null && svc.resolveConfirm(false, currentApprovalEpoch)) {
                 ConfirmReceiver.triggerVibrate(this, 50);
-                syncApprovalDecision(false);
+                if (svc.isCoreApproval(currentApprovalEpoch)) syncApprovalDecision(false);
             }
             hideApprovalBanner();
         });
@@ -1612,7 +1612,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
             HttpShellService svc = HttpShellService.instance();
             if (svc != null && svc.resolveConfirm(true, currentApprovalEpoch)) {
                 ConfirmReceiver.triggerVibrate(this, 50);
-                syncApprovalDecision(true);
+                if (svc.isCoreApproval(currentApprovalEpoch)) syncApprovalDecision(true);
             }
             hideApprovalBanner();
         });

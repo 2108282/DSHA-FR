@@ -26,12 +26,12 @@
 - 删除旧 HTTP 的独立 UI、启动、剪贴板、文字/文件分享、链接打开执行器及未使用 UI 授权辅助方法。
 - 删除 `DshaAccessibilityService` 中只有旧 HTTP 调用的静态 UI 方法与其私有辅助实现。
 - 保留无障碍服务继承关系、连接状态、Root 连接、`onServiceConnected`、事件转发、`onInterrupt` 和 `onDestroy`。MCP 主屏驱动继续由父服务提供。
-- 保留命令确认租约；它仍服务于 `/confirm` 和原生确认浮层，不再作为第二套 UI 授权层。
+- 保留命令确认租约；它仍服务于 `/confirm/submit`、`/confirm/status`、`/confirm/cancel` 和原生确认浮层，不再作为第二套 UI 授权层。
 - `/app/help` 不再发布旧动作调用示例，也不再给出手机任务失败后改用 ADB/Root 的指导。
 
 ## 保留的职责
 
-以下基础设施实现和路由保持原合同：`/app/notify`、`/app/ask`、`/app/task/*`、`/confirm`、`/app/overlay`、`/app/plugins`、`/app/freeze/state`、`/exec`、`/health`。
+以下基础设施实现和路由保持原合同：`/app/notify`、`/app/ask`、`/app/task/*`、`/app/overlay`、`/app/plugins`、`/app/freeze/state`、`/health`。命令审批统一使用协议 2 的 `/confirm/submit`、`/confirm/status`、`/confirm/cancel`；旧 `/confirm`、`/exec` 入口已移除，APK 和后端同步更新，不提供旧协议适配。
 
 特别是 HTTP `/app/notify` 负责任务结果通知及运行状态切换，不能等同于 MCP 的普通提醒。`/app/ask` 多选阻塞问答也不等同于手机交接。
 

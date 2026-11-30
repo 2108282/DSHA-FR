@@ -236,8 +236,8 @@ def check_bridge():
     ok_hosts, bodies = [], []
     for port in (3095, 3090):
         for host in ("127.0.0.1", "[::1]"):
-            url = ("http://%s:%d/exec?cmd=%s&token=%s"
-                   % (host, port, urllib.parse.quote("echo dsha-selftest"), urllib.parse.quote(token)))
+            url = ("http://%s:%d/health?token=%s"
+                   % (host, port, urllib.parse.quote(token)))
             try:
                 with urllib.request.urlopen(url, timeout=4) as r:
                     bodies.append((port, r.read().decode("utf-8", "replace")))
