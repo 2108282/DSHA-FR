@@ -2,6 +2,10 @@
 
 本项目为 **DeepSeek Harness (DSH)** 专为 Android 12+ Root 设备打造的纯原生 Linux (chroot) 模块与底座工程。
 
+本仓库中由 DSHA 项目作者拥有的原创代码使用 [DSHA Non-Commercial License 1.0](LICENSE)：
+允许个人、学习、研究和非营利使用，**不允许商业用途**。该许可不是 OSI 认可的开源许可证。
+DSH 官方运行时及其他第三方材料仍按各自原始许可证使用，详见 [第三方许可说明](THIRD_PARTY_NOTICES.md)。
+
 Ubuntu ARM64 运行时直接部署于手机真实的 `ext4` 分区，使用原生 glibc，通过宿主控制脚本按需启停。
 
 > **💡 架构演进与开发维护指引（核心必读）**：

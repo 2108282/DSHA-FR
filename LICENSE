@@ -1,21 +1,74 @@
-MIT License
+DSHA NON-COMMERCIAL LICENSE 1.0
 
-Copyright (c) 2026 qiannianhuanxiang
+Copyright (c) 2026 2108282 and DSHA contributors
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+This license applies only to original material in this repository that is
+authored by, or that may lawfully be relicensed by, the copyright holders
+identified above. It does not replace or supersede the license of any
+third-party material. See THIRD_PARTY_NOTICES.md.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Definitions
+
+"Software" means the covered original material made available under this
+license.
+
+"Non-Commercial Purpose" means personal use, education, academic or
+non-profit research, hobby use, or other use that is not primarily intended
+for commercial advantage or monetary compensation.
+
+"Commercial Purpose" means any purpose primarily intended for commercial
+advantage or monetary compensation. This includes selling or sublicensing
+the Software, embedding it in a paid product or service, offering a paid
+hosted or managed service based on it, using it to provide a paid service to
+third parties, or using it as part of the ordinary business operations of a
+for-profit organization.
+
+2. Non-Commercial Permission
+
+Subject to this license, the copyright holders grant you a worldwide,
+non-exclusive, royalty-free license to use, reproduce, inspect, modify, and
+redistribute the Software, including modified versions, solely for a
+Non-Commercial Purpose.
+
+3. Conditions
+
+When you redistribute the Software or a substantial portion of it, you must:
+
+* include this license;
+* retain existing copyright, attribution, and notice files;
+* clearly mark material that you changed; and
+* not state or imply that your distribution is an official DSHA release or
+  that the copyright holders endorse you.
+
+You may not use the names, logos, or trademarks of DSHA or its contributors
+except as necessary to give factual attribution.
+
+4. Commercial Permission
+
+Commercial Purpose is not permitted under this license. A separate written
+license from the relevant copyright holder is required before any Commercial
+Purpose use.
+
+5. Third-Party Material
+
+This license grants no rights to third-party code, data, assets, trademarks,
+or services. Each such component remains subject to its own license and
+notices. In case of conflict, the component's original license controls that
+component.
+
+6. Disclaimer and Limitation of Liability
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. TO THE MAXIMUM EXTENT
+PERMITTED BY LAW, THE COPYRIGHT HOLDERS ARE NOT LIABLE FOR ANY CLAIM,
+DAMAGES, OR OTHER LIABILITY ARISING FROM THE SOFTWARE OR ITS USE.
+
+7. Termination
+
+Your rights under this license terminate automatically if you violate its
+terms. Rights that were properly granted before termination are not restored
+unless the relevant copyright holder agrees in writing.
+
+This is a source-available, non-commercial license. It is not an
+OSI-approved Open Source license.
