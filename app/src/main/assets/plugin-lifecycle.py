@@ -530,12 +530,15 @@ class Lifecycle:
             details.append('已将未引用的旧目录移入备份区：' + installed['retiredPath'])
         return message + ('\n' + '\n'.join(details) if details else '')
 
-    def install_package(self, spec, name, version, source='', restore_state=None):
+    def install_package(self, spec, name, version, source='', restore_state=None, registry=''):
         """官方安装的唯一事务入口；调用方不可在已持有 operation_lock 时再次进入。"""
+        registry = self.g['validate_registry'](registry)
         with self.builtin.operation_lock():
-            return self._install_package_locked(spec, name, version, source, restore_state)
+            return self._install_package_locked(spec, name, version, source, restore_state, registry)
 
-    def _install_package_locked(self, spec, name, version, source='', restore_state=None):
+    def _install_package_locked(self, spec, name, version, source='', restore_state=None, registry=''):
+        registry = self.g['validate_registry'](registry)
+        registry_options = {'registry': registry} if registry else {}
         self._check_pending_transactions()
         if not self.builtin.valid_name(name) or self.builtin.is_official_bundle(name):
             raise ValueError('官方核心或无效插件名不能由此安装')
@@ -556,7 +559,7 @@ class Lifecycle:
         backup = os.path.join(work, 'backup')
         os.mkdir(backup, mode=0o700)
         # 快照必须先落盘，再允许官方 add 修改 profile 或 pnpm 链接。
-        operation = {'name': name, 'spec': spec, 'version': str(version), 'source': source,
+        operation = {'name': name, 'spec': spec, 'version': str(version), 'source': source, 'registry': registry,
                      'createdAt': int(time.time())}
         self._record_operation(work, operation, 'preparing')
         try:
@@ -575,7 +578,7 @@ class Lifecycle:
         self._record_operation(work, operation, 'installing')
         try:
             self.g['_official_transaction'] = work
-            raw = self.g['cmd_official_add'](spec, name, str(version))
+            raw = self.g['cmd_official_add'](spec, name, str(version), **registry_options)
             active, pkg = self._verify_profile(name, version)
             self._record_operation(work, operation, 'verified')
             if restore_state is None:
@@ -602,7 +605,7 @@ class Lifecycle:
             try:
                 if previous.get('existed'):
                     archive = self._snapshot_archive(previous)
-                    self.g['cmd_official_add']('file:' + archive, name, previous['version'])
+                    self.g['cmd_official_add']('file:' + archive, name, previous['version'], **registry_options)
                     self._verify_profile(name, previous['version'])
                 else:
                     self._remove_failed_install(name)
@@ -714,9 +717,12 @@ class Lifecycle:
 
     def inspect_npm(self, spec, path, key, request, receive):
         """锁定 npm 的实际版本，再把 tarball 交给统一归档预览流程。"""
+        spec = self.g['validated_npm_spec'](spec)
         if not shutil.which('npm'):
             raise ValueError('npm 尚未就绪，请关闭终端后重新打开')
-        res = subprocess.run(['npm', 'view', spec, '--json'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+        registry = self.g['validate_registry'](request.get('registry', ''))
+        res = subprocess.run(['npm', 'view', spec, '--json'] + self.g['registry_args'](registry),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
         if res.returncode != 0:
             err = (res.stderr or res.stdout).strip()
             raise ValueError('npm 插件查询失败：' + (err[-600:] if err else '包不存在或网络错误'))
@@ -738,7 +744,8 @@ class Lifecycle:
         # 预览和确认必须针对同一个不可变版本，不能让 latest 在两次操作间漂移。
         exact_spec = name + '@' + version
         self.g['cmd_npm'](exact_spec,
-                           consume=lambda archive, source='': receive(archive, source=source, official_spec=exact_spec))
+                           consume=lambda archive, source='': receive(archive, source=source, official_spec=exact_spec),
+                           **({'registry': registry} if registry else {}))
         prepared = self.read(os.path.join(path, 'preview.json'), {})
         actual_items = prepared.get('items') or []
         if len(actual_items) != 1 or actual_items[0].get('name') != name \
@@ -807,6 +814,7 @@ class Lifecycle:
             request = json.loads(request)
         if not isinstance(request, dict):
             raise ValueError('安装请求格式错误')
+        registry = self.g['validate_registry'](request.get('registry', ''))
         command = request.get('command', '')
         if not isinstance(command, str) or len(command) > 8192:
             raise ValueError('安装链接过长或格式错误')
@@ -841,7 +849,7 @@ class Lifecycle:
                 raise ValueError('下载包的名称与选中的插件不一致')
             if request.get('version') and (len(items) != 1 or items[0]['version'] != request['version']):
                 raise ValueError('下载包版本与网页说明不一致')
-            prepared = {'previewId': key, 'source': source, 'command': command,
+            prepared = {'previewId': key, 'source': source, 'command': command, 'registry': registry,
                         'sha256': digest, 'officialSpec': str(official_spec or request.get('officialSpec', '') or ''),
                         'items': items, 'createdAt': int(time.time()), 'subdir': subdir,
                         'updateFor': request.get('updateFor', ''), 'fromVersion': request.get('fromVersion', '')}
@@ -877,6 +885,7 @@ class Lifecycle:
         preview = self.read(os.path.join(path, 'preview.json'), {})
         if not preview or time.time() - preview.get('createdAt', 0) > 3600:
             raise ValueError('安装预览已过期，请重新检查更新')
+        self.g['validate_registry'](preview.get('registry', ''))
         self.g['result']('ok', '请确认插件版本与兼容范围', preview=preview)
         return 0
 
@@ -898,6 +907,7 @@ class Lifecycle:
             raise ValueError('旧版 npm 预览已失效，请重新解析链接')
 
         try:
+            registry = self.g['validate_registry'](preview.get('registry', ''))
             archive = os.path.join(path, 'archive')
             if not os.path.isfile(archive) or self.digest(archive) != preview.get('sha256'):
                 raise ValueError('暂存包已变化，请重新解析链接')
@@ -914,7 +924,7 @@ class Lifecycle:
                     raise ValueError('官方安装器一次只支持一个插件包')
                 name = str(items[0]['name'])
                 installed = self.install_package(official_spec, name, str(items[0].get('version', '')),
-                                                 source=preview.get('source', ''))
+                                                 source=preview.get('source', ''), registry=registry)
                 extra = {key: installed[key] for key in ('warnings', 'retiredPath') if key in installed}
                 message = self.installation_message('已通过 DSH 官方 profile 安装器安装 ' + name + '；重启 Web 后生效。', installed)
                 self.g['result']('ok', message,
@@ -923,7 +933,7 @@ class Lifecycle:
                 return 0
             outcome = self.g['cmd_official_archive'](
                 archive, preview.get('subdir', ''), items, preview.get('sha256', ''),
-                source=preview.get('source', ''))
+                source=preview.get('source', ''), registry=registry)
             extra = {key: outcome[key] for key in ('warnings', 'retiredPath') if key in outcome}
             self.g['result'](outcome['status'], outcome['message'],
                              installed=outcome['installed'], official=True,
@@ -965,7 +975,13 @@ class Lifecycle:
             return 'download ' + shlex.quote(source)
         raise ValueError('此插件没有可检查的来源，请从作者页面取得新包后导入')
 
-    def check_updates(self, name=''):
+    def check_updates(self, name='', options=None):
+        # 兼容 check-updates [name]；新客户端可追加 {"registry":"..."} JSON。
+        if isinstance(options, str):
+            options = json.loads(options)
+        if options is not None and not isinstance(options, dict):
+            raise ValueError('检查更新参数必须是 JSON 对象')
+        registry = self.g['validate_registry']((options or {}).get('registry', ''))
         doc = self.builtin.read_manifest() or {}
         candidates = [name] if name else list(doc.get('dependencies', {}))
         states = self.read(self.path('plugin-updates.json'), {})
@@ -979,9 +995,10 @@ class Lifecycle:
             pkg = self.read(os.path.join(directory, 'package.json'), {}) if directory else {}
             if not (pkg.get('dsh') or {}).get('bundle'):
                 continue
-            status = {'name': item, 'installedVersion': str(pkg.get('version', '')), 'checkedAt': int(time.time()), 'available': False}
+            status = {'name': item, 'installedVersion': str(pkg.get('version', '')), 'registry': registry,
+                      'checkedAt': int(time.time()), 'available': False}
             try:
-                preview = self.inspect({'command': self.source_command(item), 'name': item,
+                preview = self.inspect({'command': self.source_command(item), 'name': item, 'registry': registry,
                                        'updateFor': item, 'fromVersion': pkg.get('version', '')}, False)
                 latest = preview['items'][0]
                 comparison = compare_versions(latest['version'], status['installedVersion'])

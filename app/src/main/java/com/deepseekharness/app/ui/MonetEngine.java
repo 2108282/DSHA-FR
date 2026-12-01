@@ -175,7 +175,7 @@ public final class MonetEngine {
 
             // 豁免危险警告按钮 (停止服务、删除、卸载等)，保持警示红醒目
             boolean isDanger = (btnId == R.id.launch_stop || btnId == R.id.btnPluginUninstall
-                    || btnId == R.id.btnPluginUninstallConfirm || btnId == R.id.btnDiscardConfirm || btnId == R.id.term_ctrlc);
+                    || btnId == R.id.btnPluginUninstallConfirm || btnId == R.id.btnDiscardConfirm);
 
             if (!isDanger) {
                 if (isPrimaryButton(btn)) {
@@ -204,7 +204,7 @@ public final class MonetEngine {
     private static boolean isPrimaryButton(TextView view) {
         int id = view.getId();
         if (id == R.id.launch_start || id == R.id.btnActionConfirm || id == R.id.btnDialogConfirm
-                || id == R.id.btnBackupConfirm || id == R.id.welcome_btn || id == R.id.term_send
+                || id == R.id.btnBackupConfirm || id == R.id.welcome_btn
                 || id == R.id.config_taskset_save || id == R.id.cred_copy_bridge_token
                 || id == R.id.cred_copy_auth_url || id == R.id.cred_copy_lan_addr || id == R.id.update_copy_cmd) {
             return true;
@@ -219,8 +219,8 @@ public final class MonetEngine {
                 || id == R.id.btnDialogCancel || id == R.id.btnDiscardCancel
                 || id == R.id.btnBackupCancel || id == R.id.cred_enter_web || id == R.id.update_copy_mirror_cmd
                 || id == R.id.cred_add_remote_btn || id == R.id.btnPluginAddr || id == R.id.btnPluginRename
-                || id == R.id.btnPluginExport || id == R.id.term_clear || id == R.id.term_pty
-                || id == R.id.pty_reset || id == R.id.pty_font_dec || id == R.id.pty_font_inc || id == R.id.pty_simple
+                || id == R.id.btnPluginExport
+                || id == R.id.pty_reset || id == R.id.pty_font_dec || id == R.id.pty_font_inc
                 || id == R.id.launch_port_chip_3080 || id == R.id.launch_port_chip_3088) {
             return true;
         }

@@ -499,21 +499,6 @@ public class ProotBootstrap {
     // ================= PTY 终端（Termux terminal-view） =================
 
     /**
-     * 委托模块 term.sh 创建交互式 bash 会话，保留 stdin/stdout 供终端读写。
-     * 与 execRootfs 执行单条命令不同，此入口传入交互确认环境变量。
-     */
-    public Process execRootfsInteractive() throws IOException {
-        List<String> argv = new ArrayList<>();
-        argv.add(ContainerRuntime.KsuChroot.findSuBinary());
-        argv.add("-c");
-        argv.add("/data/adb/dsha/scripts/term.sh");
-        ProcessBuilder pb = new ProcessBuilder(argv).redirectErrorStream(true);
-        pb.environment().put("DSH_CONFIRM", "1");
-        pb.environment().put("DSH_INTERACTIVE", "1");
-        return pb.start();
-    }
-
-    /**
      * PTY 终端 argv：直接通过 su -mm 以 Magisk/KernelSU root namespace 调用 term.sh，
      * term.sh 负责所有 bind-mount 与 chroot 准备工作，与手动在 MT 管理器执行完全等价。
      */

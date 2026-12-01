@@ -181,6 +181,48 @@
                         android:textStyle="bold" />
                 </LinearLayout>
 
+                <LinearLayout
+                    android:id="@+id/pluginRegistryRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:minHeight="48dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:paddingEnd="12dp"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="使用国内源"
+                            android:textColor="@color/text"
+                            android:textSize="14sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:text="npmmirror · 用于 npm 下载、更新和依赖安装，不加速 GitHub"
+                            android:textColor="@color/text_muted"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <com.deepseekharness.app.ui.DshaToggle
+                        android:id="@+id/pluginChinaRegistry"
+                        android:layout_width="44dp"
+                        android:layout_height="26dp"
+                        android:contentDescription="使用国内 npm 源" />
+                </LinearLayout>
+
                 <!-- 隐性提示占位 -->
                 <TextView
                     android:id="@+id/pluginLinkHint"

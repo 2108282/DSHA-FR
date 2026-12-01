@@ -110,22 +110,6 @@
                 android:textSize="13sp"
                 android:textStyle="bold" />
 
-            <!-- 操作胶囊: 切换简易终端 -->
-            <TextView
-                android:id="@+id/pty_simple"
-                android:layout_width="wrap_content"
-                android:layout_height="32dp"
-                android:layout_marginStart="6dp"
-                android:background="@drawable/m3_btn_tonal_expressive"
-                android:clickable="true"
-                android:focusable="true"
-                android:gravity="center"
-                android:paddingHorizontal="10dp"
-                android:stateListAnimator="@animator/btn_press_scale"
-                android:text="简易"
-                android:textColor="@color/primary"
-                android:textSize="13sp"
-                android:textStyle="bold" />
         </LinearLayout>
 
         <View

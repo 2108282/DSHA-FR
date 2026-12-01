@@ -9,9 +9,11 @@ import android.widget.ImageView;
 import android.widget.TextView;
 
 import androidx.activity.OnBackPressedCallback;
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.fragment.app.Fragment;
+import androidx.fragment.app.FragmentFactory;
 import androidx.fragment.app.FragmentManager;
 
 import com.deepseekharness.app.R;
@@ -59,6 +61,19 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
         }
+        // 覆盖安装后，旧版保存的简易终端页面状态直接恢复为 PTY。
+        FragmentManager fragmentManager = getSupportFragmentManager();
+        FragmentFactory originalFactory = fragmentManager.getFragmentFactory();
+        fragmentManager.setFragmentFactory(new FragmentFactory() {
+            @NonNull
+            @Override
+            public Fragment instantiate(@NonNull ClassLoader classLoader, @NonNull String className) {
+                if ("com.deepseekharness.app.ui.TerminalFragment".equals(className)) {
+                    className = PtyTerminalFragment.class.getName();
+                }
+                return originalFactory.instantiate(classLoader, className);
+            }
+        });
         super.onCreate(savedInstanceState);
         current = this;
 
@@ -238,9 +253,8 @@ public class MainActivity extends AppCompatActivity {
             f = new SettingsFragment();
             if (title != null) title.setText(R.string.nav_settings);
         } else {
-            // 终端：默认挂真 PTY 页（vim/htop/tmux 能跑），可在 PTY 页切回简易版
-            f = PtyTerminalFragment.preferred(this)
-                    ? new PtyTerminalFragment() : new TerminalFragment();
+            // 终端统一使用 PTY，旧版的简易模式偏好不再参与页面选择。
+            f = new PtyTerminalFragment();
             if (title != null) title.setText(R.string.nav_terminal);
         }
         SwipeFrameLayout container = findViewById(R.id.fragment_container);
@@ -287,7 +301,7 @@ public class MainActivity extends AppCompatActivity {
     private int navIdForFragment(Fragment fragment) {
         if (fragment instanceof PluginFragment) return R.id.nav_plugins;
         if (fragment instanceof SettingsFragment) return R.id.nav_settings;
-        if (fragment instanceof PtyTerminalFragment || fragment instanceof TerminalFragment) return R.id.nav_terminal;
+        if (fragment instanceof PtyTerminalFragment) return R.id.nav_terminal;
         return R.id.nav_launch;
     }
 
@@ -331,14 +345,10 @@ public class MainActivity extends AppCompatActivity {
     protected void onDestroy() {
         if (current == this) current = null;
         if (isFinishing()) {
-            // 仅在 Activity 真正关闭退出时收掉 PTY 会话与简易 shell（防在容器里留孤儿 bash）
+            // 仅在 Activity 真正关闭退出时收掉 PTY 会话（防在容器里留孤儿 bash）
             // 因主题切换或旋转屏幕触发的 recreate 不应杀灭用户正在运行的终端任务！
             try {
                 PtyTerminalFragment.shutdown();
-            } catch (Throwable ignored) {
-            }
-            try {
-                TerminalFragment.shutdownShell();
             } catch (Throwable ignored) {
             }
         }

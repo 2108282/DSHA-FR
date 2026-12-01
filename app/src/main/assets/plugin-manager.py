@@ -35,6 +35,7 @@ SOURCES = os.path.join(DSH_HOME, "plugin-sources.json")
 MAX_DOWNLOAD = 256 * 1024 * 1024
 MAX_EXPANDED = 768 * 1024 * 1024
 MAX_FILES = 50000
+TRUSTED_REGISTRIES = ("https://registry.npmmirror.com", "https://registry.npmjs.org")
 
 _lifecycle = None
 
@@ -69,6 +70,27 @@ def write_json(path, doc):
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(tmp, path)
+
+
+def validate_registry(value=""):
+    """仅允许界面提供的可信源；空值保留 npm/官方 CLI 的既有默认行为。"""
+    if not isinstance(value, str) or value not in ("", *TRUSTED_REGISTRIES):
+        raise ValueError("插件 registry 只支持 npm 官方源、npmmirror 或空值")
+    return value
+
+
+def registry_args(value=""):
+    value = validate_registry(value)
+    # 官方 CLI 的兼容性预检只识别 --registry=；避免独立 URL 被当作包规格。
+    return ["--registry=" + value] if value else []
+
+
+def validated_npm_spec(package):
+    spec = package.removeprefix("npm:") if isinstance(package, str) else ""
+    match = re.fullmatch(r"((?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*)(?:@([A-Za-z0-9][A-Za-z0-9._+~-]*))?", spec)
+    if not match or not builtin.valid_name(match.group(1)):
+        raise ValueError("请使用 npm 包名或 包名@版本，例如 @作者/插件@1.0.0")
+    return spec
 
 
 def repository_url(pkg):
@@ -872,17 +894,18 @@ def run_official_command(args, *, timeout, cwd, env, **unused):
         raise
 
 
-def cmd_official_add(spec, expected_name, expected_version=""):
+def cmd_official_add(spec, expected_name, expected_version="", registry=""):
     """通过官方 dsh plugin add 安装单个 bundle，并回查 profile 提交结果。"""
     if not isinstance(spec, str) or not spec.strip() or len(spec) > 2048 \
             or re.search(r'[\x00-\x1f\x7f]', spec) or spec.lstrip().startswith('-'):
         raise ValueError("官方插件规格无效")
     if not builtin.valid_name(expected_name):
         raise ValueError("官方插件名称无效")
+    selected_registry = registry_args(registry)
     env = dict(os.environ, DSH_HOME=local(DSH_HOME))
     try:
         process = run_official_command(
-            ["dsh", "plugin", "--profile", "web", "add", spec.strip()],
+            ["dsh", "plugin", "--profile", "web", "add", spec.strip()] + selected_registry,
             cwd=local(builtin.PROFILE), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, timeout=600,
         )
@@ -912,8 +935,9 @@ def cmd_official_add(spec, expected_name, expected_version=""):
     }
 
 
-def cmd_official_archive(archive, subdir, expected_items, archive_digest, source=""):
+def cmd_official_archive(archive, subdir, expected_items, archive_digest, source="", registry=""):
     """Normalize a checked archive into a stable local tarball for official pnpm install."""
+    registry = validate_registry(registry)
     if not isinstance(expected_items, list) or not expected_items or len(expected_items) > 30:
         raise ValueError("归档插件清单无效")
     if lifecycle().digest(archive) != archive_digest:
@@ -938,7 +962,8 @@ def cmd_official_archive(archive, subdir, expected_items, archive_digest, source
                 raise ValueError("插件版本与预览不一致：" + name)
             tarball = store_plugin_archive(root)
             try:
-                result = lifecycle().install_package("file:" + tarball, name, version, source=source)
+                result = lifecycle().install_package("file:" + tarball, name, version, source=source,
+                                                     registry=registry)
                 installed.append(name)
                 package_results.append({"name": name, **result})
             except OfficialInstallUncertain as error:
@@ -1187,16 +1212,15 @@ def cmd_list():
     return 0
 
 
-def cmd_npm(package, *, consume=None):
+def cmd_npm(package, *, consume=None, registry=""):
     """npm pack 只下载发布包；再走与界面完全相同的校验、依赖准备和登记。"""
-    spec = package.removeprefix("npm:")
-    match = re.fullmatch(r"((?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*)(?:@([A-Za-z0-9][A-Za-z0-9._+~-]*))?", spec)
-    if not match or not builtin.valid_name(match.group(1)):
-        raise ValueError("请使用 npm 包名或 包名@版本，例如 @作者/插件@1.0.0")
+    selected_registry = registry_args(registry)
+    spec = validated_npm_spec(package)
     if not shutil.which("npm"):
         raise ValueError("npm 尚未就绪，请关闭终端后重新打开")
     with tempfile.TemporaryDirectory(prefix="plugin-npm-", dir=local(DSH_HOME)) as staging:
-        process = subprocess.run(["npm", "pack", "--json", "--ignore-scripts", "--pack-destination", staging, "--", spec],
+        process = subprocess.run(["npm", "pack", "--json", "--ignore-scripts", "--pack-destination", staging]
+                                 + selected_registry + ["--", spec],
                                  cwd=staging, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
         if process.returncode:
             raise ValueError("npm 插件下载失败：" + (process.stderr or process.stdout)[-1600:].strip())
@@ -1223,8 +1247,9 @@ def main():
             return lifecycle().show_preview(args[1])
         if args[0] == "discard-preview" and len(args) == 2:
             return lifecycle().discard_preview(args[1])
-        if args[0] == "check-updates" and len(args) in (1, 2):
-            return lifecycle().check_updates(args[1] if len(args) == 2 else '')
+        if args[0] == "check-updates" and len(args) in (1, 2, 3):
+            return lifecycle().check_updates(args[1] if len(args) >= 2 else '',
+                                             args[2] if len(args) == 3 else None)
         if args[0] == "update" and len(args) == 2:
             return lifecycle().update(args[1])
         if args[0] == "rollback" and len(args) in (2, 3):

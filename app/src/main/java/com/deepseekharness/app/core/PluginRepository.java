@@ -85,6 +85,8 @@ public final class PluginRepository extends AndroidViewModel {
                         .append("\n").append(pkg.optString("compatibilityMessage")).append("\n\n");
             }
             text.append("来源：").append(json.optString("source").isEmpty() ? "本地插件包" : json.optString("source"))
+                    .append("\nnpm 源：").append(json.optString("registry").isEmpty()
+                            ? "默认源" : json.optString("registry"))
                     .append("\nSHA-256：").append(json.optString("sha256"))
                     .append("\n安装方式：DSH 官方 profile 安装器")
                     .append("\n\n确认后安装并登记；完成后重启 Web 生效。已安装包由官方 profile 管理器更新或移除。");
@@ -110,6 +112,26 @@ public final class PluginRepository extends AndroidViewModel {
     public boolean installationSucceeded() { return installationSucceeded; }
     public String installedDescription() { return installedDescription; }
     public LiveData<Preview> preview() { return preview; }
+
+    public boolean isChinaRegistryEnabled() {
+        return ConfigStore.get(getApplication()).isPluginChinaRegistryEnabled();
+    }
+
+    public void setChinaRegistryEnabled(boolean enabled) {
+        if (working.get()) return;
+        ConfigStore.get(getApplication()).setPluginChinaRegistryEnabled(enabled);
+        discardPreview();
+    }
+
+    private String selectedRegistry() {
+        return isChinaRegistryEnabled() ? "https://registry.npmmirror.com" : "";
+    }
+
+    private String updateCheckCommand(Item item, String registry) throws Exception {
+        JSONObject options = new JSONObject().put("registry", registry);
+        return "check-updates " + ShellQuote.arg(item == null ? "" : item.name)
+                + " " + ShellQuote.arg(options.toString());
+    }
 
     public void selectionMessage(String message) {
         DiagnosticLog.record(getApplication(), "FILE_SELECTION", message);
@@ -172,9 +194,11 @@ public final class PluginRepository extends AndroidViewModel {
         if (working.get()) return;
         installationSucceeded = false;
         discardPreview();
+        final String registry = selectedRegistry();
         submit("正在下载并解析：" + source.description(), proot -> {
             JSONObject request = new JSONObject().put("command", source.command())
                     .put("officialSpec", source.officialSpec())
+                    .put("registry", registry)
                     .put("sha256", sha256).put("name", name).put("version", version);
             return receivePreview(result(proot.runPluginManager("inspect " + ShellQuote.arg(request.toString()))));
         });
@@ -209,17 +233,21 @@ public final class PluginRepository extends AndroidViewModel {
     }
 
     public void checkUpdates(Item item) {
+        final String registry = selectedRegistry();
         submit("正在检查插件版本…", proot -> operationMessage(result(proot.runPluginManager(
-                "check-updates" + (item == null ? "" : " " + ShellQuote.arg(item.name))))));
+                updateCheckCommand(item, registry)))));
     }
 
     public void prepareUpdate(Item item) {
         if (working.get() || !item.updateAvailable) return;
         discardPreview();
+        final String registry = selectedRegistry();
         submit("正在读取更新信息…", proot -> {
             JSONObject output = result(proot.runPluginManager("show-preview " + ShellQuote.arg(item.updatePreviewId)));
-            if (!"ok".equals(output.optString("status"))) {
-                JSONObject refreshed = result(proot.runPluginManager("check-updates " + ShellQuote.arg(item.name)));
+            JSONObject cached = output.optJSONObject("preview");
+            if (!"ok".equals(output.optString("status")) || cached == null
+                    || !registry.equals(cached.optString("registry"))) {
+                JSONObject refreshed = result(proot.runPluginManager(updateCheckCommand(item, registry)));
                 JSONArray updates = refreshed.optJSONArray("updates");
                 JSONObject next = updates == null || updates.length() == 0 ? null : updates.getJSONObject(0);
                 if (next == null || !next.optBoolean("available")) throw new IOException(next == null
@@ -247,6 +275,7 @@ public final class PluginRepository extends AndroidViewModel {
         if (working.get()) return;
         installationSucceeded = false;
         discardPreview();
+        final String registry = selectedRegistry();
         submit("正在解析本地插件包，安装前需确认…", proot -> {
             File temporary = File.createTempFile("plugin-import-", ".bin", getApplication().getCacheDir());
             String container = "/root/.dsh/plugin-upload-" + UUID.randomUUID() + ".bin";
@@ -256,7 +285,8 @@ public final class PluginRepository extends AndroidViewModel {
                     copy(in, out);
                 }
                 if (!proot.pushFileIntoContainer(temporary, container)) throw new IOException("插件包写入容器失败");
-                JSONObject request = new JSONObject().put("command", "file " + ShellQuote.arg(container));
+                JSONObject request = new JSONObject().put("command", "file " + ShellQuote.arg(container))
+                        .put("registry", registry);
                 return receivePreview(result(proot.runPluginManager("inspect " + ShellQuote.arg(request.toString()))));
             } finally {
                 temporary.delete();

@@ -11,6 +11,7 @@ public interface PluginActions {
     void onLinkChanged(String link);
     void onPasteLinkClick();
     void onInstallLinkClick();
+    void onChinaRegistryChanged(boolean enabled);
     void onImportClick(boolean alternative);
     void onExportClick();
     void onSearchQueryChanged(String query);

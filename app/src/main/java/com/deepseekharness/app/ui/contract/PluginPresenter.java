@@ -210,6 +210,11 @@ public class PluginPresenter implements PluginActions {
     }
 
     @Override
+    public void onChinaRegistryChanged(boolean enabled) {
+        repository.setChinaRegistryEnabled(enabled);
+    }
+
+    @Override
     public void onImportClick(boolean alternative) {
         if (repository.isBusy()) {
             ToastHelper.makeText(context, "请等待当前插件操作完成后再导入", Toast.LENGTH_SHORT).show();

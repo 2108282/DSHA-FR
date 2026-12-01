@@ -10,8 +10,8 @@ import com.termux.terminal.TerminalSessionClient;
 /**
  * 容器里的一个真 PTY 会话：把容器运行时 + bash 挂在伪终端上，让 vim / htop / tmux 跑得起来。
  *
- * <p><b>为什么需要它</b>：旧终端是「{@code execRootfsInteractive()} 起 bash，把 stdout 塞进
- * TextView」。没有 PTY 就没有 {@code TERM}、没有行编辑、没有光标定位 —— 任何 TUI 程序要么
+ * <p><b>为什么需要它</b>：普通管道把 bash 的 stdout 显示到 TextView，不能提供真正的终端。
+ * 没有 PTY 就没有终端行规程、没有行编辑、没有光标定位 —— 任何 TUI 程序要么
  * 直接报 not a tty，要么画出一屏乱码。这是用户一上手就会撞到的硬伤。
  *
  * <p><b>PTY 与终端模拟没有自己写</b>：用的是 Termux 官方拆出来的 terminal-emulator /

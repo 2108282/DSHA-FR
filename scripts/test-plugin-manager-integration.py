@@ -66,7 +66,9 @@ class OfficialCliIntegrationTest(unittest.TestCase):
                 life = manager.lifecycle()
                 for path, version in ((first, '1.0.0'), (second, '2.0.0')):
                     archive = manager.store_plugin_archive(str(path))
-                    life.install_package('file:' + archive, name, version, source='https://example.invalid/fixture')
+                    # 本地包仍应接受所选 registry；保持 offline，验证真实 CLI 参数兼容而不访问镜像。
+                    life.install_package('file:' + archive, name, version, source='https://example.invalid/fixture',
+                                         registry='https://registry.npmmirror.com' if version == '2.0.0' else '')
                     actual = Path(manager.resolve_profile_plugin_dir(name))
                     self.assertEqual(version, manager.read_json(actual / 'package.json')['version'])
                     self.assertEqual((path / 'payload.txt').read_bytes(), (actual / 'payload.txt').read_bytes())

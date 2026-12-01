@@ -65,6 +65,8 @@ public class PluginFragment extends Fragment implements PluginPresenter.ViewCall
     private TextView linkHint;
     private TextView btnPluginPaste;
     private TextView btnPluginInstall;
+    private View pluginRegistryRow;
+    private DshaToggle pluginChinaRegistry;
     private TextView btnImport;
     private TextView btnExport;
     private TextView btnImportFallback;
@@ -162,6 +164,11 @@ public class PluginFragment extends Fragment implements PluginPresenter.ViewCall
         linkHint = view.findViewById(R.id.pluginLinkHint);
         btnPluginPaste = view.findViewById(R.id.btnPluginPaste);
         btnPluginInstall = view.findViewById(R.id.btnPluginInstall);
+        pluginRegistryRow = view.findViewById(R.id.pluginRegistryRow);
+        pluginChinaRegistry = view.findViewById(R.id.pluginChinaRegistry);
+        pluginChinaRegistry.setChecked(repository.isChinaRegistryEnabled(), false, false);
+        pluginChinaRegistry.setOnCheckedChangeListener((toggle, checked) -> actions.onChinaRegistryChanged(checked));
+        pluginRegistryRow.setOnClickListener(v -> pluginChinaRegistry.toggle());
         btnImport = view.findViewById(R.id.btnImport);
         btnExport = view.findViewById(R.id.btnExport);
         btnImportFallback = view.findViewById(R.id.btnImportFallback);
@@ -298,6 +305,8 @@ public class PluginFragment extends Fragment implements PluginPresenter.ViewCall
         linkHint = null;
         btnPluginPaste = null;
         btnPluginInstall = null;
+        pluginRegistryRow = null;
+        pluginChinaRegistry = null;
         btnImport = null;
         btnExport = null;
         btnImportFallback = null;
@@ -360,6 +369,11 @@ public class PluginFragment extends Fragment implements PluginPresenter.ViewCall
         if (linkHint != null) linkHint.setText(state.linkHintText);
 
         boolean notBusy = !state.isBusy;
+        if (pluginRegistryRow != null) pluginRegistryRow.setEnabled(notBusy);
+        if (pluginChinaRegistry != null) {
+            pluginChinaRegistry.setEnabled(notBusy);
+            pluginChinaRegistry.setAlpha(notBusy ? 1f : 0.5f);
+        }
         if (btnImport != null) btnImport.setEnabled(notBusy);
         if (btnImportFallback != null) btnImportFallback.setEnabled(notBusy);
         if (btnExport != null) btnExport.setEnabled(notBusy);

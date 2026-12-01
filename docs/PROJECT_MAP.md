@@ -140,7 +140,7 @@ app/src/main/
     └── ui/
         ├── MainActivity.java       # 主窗口，承载加载 127.0.0.1:3080 的 WebView
         ├── LaunchFragment.java     # 启停控制主页面（启动/停止按钮、状态指示灯）
-        ├── TerminalFragment.java   # 嵌入式终端页面，展示命令行交互界面
+        ├── PtyTerminalFragment.java # PTY 终端页面（唯一终端入口，支持交互式 TUI）
         ├── QuickChatSheetActivity.java # 悬浮/半屏快聊面板
         ├── ConfigFragment.java     # 参数配置界面（端口、网络模式、主题）
         └── DiagnosticActivity.java # 诊断日志展示页面

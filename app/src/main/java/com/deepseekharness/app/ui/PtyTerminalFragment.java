@@ -38,9 +38,6 @@ import com.termux.view.TerminalViewClient;
  * 真 PTY 终端页：Termux 拆出的 {@code TerminalView}（Apache 2.0）接在 {@link PtySession} 上，
  * vim / htop / tmux / top 都能跑（旧简易终端没有 TERM / 光标定位，TUI 全是乱码）。
  *
- * <p>两页并存、可随时互切：右上角「简易」退回旧终端页（万一 PTY 在某些机型出问题，
- * 不至于连命令行都没了）。选择记在 {@link #KEY_PTY}，MainActivity 按它决定挂哪一页。
- *
  * <p>会话是 <b>static</b> 的：切到别的页面再回来，历史与正在跑的程序都还在。
  * 真正结束只发生在 {@link #shutdown()}（App 退出时 MainActivity 调）。
  */
@@ -49,8 +46,6 @@ public final class PtyTerminalFragment extends Fragment
 
     private final PtyTerminalActions actions = this;
 
-    /** true = 用这一页，false = 用旧的简易终端。默认 true。 */
-    public static final String KEY_PTY = "term_pty";
     private static final String KEY_FONT_PX = "term_font_px";
     private static final int FONT_MIN_SP = 8;
     private static final int FONT_MAX_SP = 24;
@@ -84,7 +79,7 @@ public final class PtyTerminalFragment extends Fragment
             {"-", "-"},
     };
 
-    /** 会话跨页面存活，所以是静态的（与旧终端的 static shell 同思路）。 */
+    /** 会话跨页面存活，所以是静态的。 */
     private static volatile PtySession session;
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -97,11 +92,6 @@ public final class PtyTerminalFragment extends Fragment
     private boolean altDown;
     private TextView ctrlBtn;
     private TextView altBtn;
-
-    /** 供 MainActivity 决定挂哪一页。 */
-    public static boolean preferred(Context ctx) {
-        return prefs(ctx).getBoolean(KEY_PTY, true);
-    }
 
     private static SharedPreferences prefs(Context ctx) {
         return ctx.getSharedPreferences("deepseekharness", Context.MODE_PRIVATE);
@@ -139,7 +129,6 @@ public final class PtyTerminalFragment extends Fragment
         root.findViewById(R.id.pty_reset).setOnClickListener(v -> actions.onResetSession());
         root.findViewById(R.id.pty_font_dec).setOnClickListener(v -> actions.onBumpFont(-1));
         root.findViewById(R.id.pty_font_inc).setOnClickListener(v -> actions.onBumpFont(+1));
-        root.findViewById(R.id.pty_simple).setOnClickListener(v -> actions.onSwitchToSimple());
 
         if (!c.proot().isEnvironmentReady()) {
             title.setText("未检测到 /data/adb/dsha 原生模块或未授予 Root 权限");
@@ -370,11 +359,6 @@ public final class PtyTerminalFragment extends Fragment
     }
 
     @Override
-    public void onSwitchToSimple() {
-        switchToSimple();
-    }
-
-    @Override
     public void onToggleModifier(String which) {
         toggleModifier(which);
     }
@@ -495,7 +479,7 @@ public final class PtyTerminalFragment extends Fragment
         paintModifiers();
     }
 
-    // ==================== 字号与切换 ====================
+    // ==================== 字号 ====================
 
     private int fontSp() {
         int v = prefs(requireContext()).getInt(KEY_FONT_PX, FONT_DEF_SP);
@@ -513,20 +497,6 @@ public final class PtyTerminalFragment extends Fragment
         // TerminalView.setTextSize 收的是 px；行列数由它自己按字宽重算并同步给 PTY
         view.setTextSize((int) TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_SP, sp, getResources().getDisplayMetrics()));
-    }
-
-    private void switchToSimple() {
-        prefs(requireContext()).edit().putBoolean(KEY_PTY, false).apply();
-        ToastHelper.makeText(requireContext(), "已切到简易终端（PTY 会话仍在后台）", Toast.LENGTH_SHORT).show();
-        try {
-            // 容器 id 动态取，不硬编码 MainActivity 的布局细节
-            int containerId = ((ViewGroup) requireView().getParent()).getId();
-            getParentFragmentManager().beginTransaction()
-                    .replace(containerId, new TerminalFragment())
-                    .commit();
-        } catch (Throwable e) {
-            ToastHelper.makeText(requireContext(), "请退出终端页再进来", Toast.LENGTH_SHORT).show();
-        }
     }
 
     private void showKeyboard() {

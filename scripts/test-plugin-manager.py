@@ -84,8 +84,11 @@ class PluginTestBase(unittest.TestCase):
 
     def fake_command(self, args, **kwargs):
         prefix = ['dsh', 'plugin', '--profile', 'web']
-        if args[:4] != prefix or len(args) != 6 or args[4] not in ('add', 'remove'):
+        if args[:4] != prefix or len(args) not in (6, 7) or args[4] not in ('add', 'remove'):
             raise AssertionError('测试禁止真实外部命令：' + str(args))
+        if len(args) == 7:
+            self.assertEqual('add', args[4])
+            self.assertIn(args[6], ['--registry=' + value for value in self.manager.TRUSTED_REGISTRIES])
         self.assertEqual(str(self.home / 'profiles/web'), kwargs['cwd'])
         self.assertEqual(str(self.home), kwargs['env']['DSH_HOME'])
         doc = self.manager.builtin.read_manifest()
@@ -583,6 +586,224 @@ class PluginLifecycleTest(PluginTestBase):
         with self.assertRaises(ValueError):
             self.manager.register_plugin(self.package(self.root / 'scoped', name='@scope/demo'), '')
         self.assertEqual([], list(outside.iterdir()))
+
+
+class PluginRegistryTest(PluginTestBase):
+    archive = PluginLifecycleTest.archive
+
+    def test_npm_selected_registry_is_fixed_from_query_and_pack_through_confirmation(self):
+        for index, registry in enumerate(self.manager.TRUSTED_REGISTRIES):
+            with self.subTest(registry=registry):
+                name = 'dsh-selected-' + str(index)
+                archive = self.archive(name=name)
+                calls = []
+
+                def npm(args, **kwargs):
+                    calls.append(list(args))
+                    self.assertEqual(['--registry=' + registry], [arg for arg in args if arg.startswith('--registry')])
+                    self.assertNotIn('shell', kwargs)
+                    if args[:2] == ['npm', 'view']:
+                        return subprocess.CompletedProcess(args, 0, json.dumps({'name': name, 'version': '1.0.0'}), '')
+                    self.assertEqual(['npm', 'pack'], args[:2])
+                    self.assertEqual(['--', name + '@1.0.0'], args[-2:])
+                    destination = Path(args[args.index('--pack-destination') + 1]) / 'plugin.tgz'
+                    shutil.copyfile(archive, destination)
+                    return subprocess.CompletedProcess(args, 0, '[{"filename":"plugin.tgz"}]', '')
+
+                request = {'command': 'npm ' + name, 'registry': registry}
+                life = self.manager.lifecycle()
+                with patch.object(self.manager.shutil, 'which', return_value='/usr/bin/npm'), \
+                        patch.object(self.manager.subprocess, 'run', side_effect=npm):
+                    preview = life.inspect(request, False)
+                self.assertEqual(2, len(calls))
+                self.assertEqual(registry, preview['registry'])
+                saved = life.read(os.path.join(life.preview_path(preview['previewId']), 'preview.json'))
+                self.assertEqual(registry, saved['registry'])
+                request['registry'] = ''
+                with patch.dict(os.environ, {'npm_config_registry': 'https://other.invalid'}):
+                    self.assertEqual(0, life.install_preview(preview['previewId']))
+                self.assertEqual(['dsh', 'plugin', '--profile', 'web', 'add', name + '@1.0.0',
+                                  '--registry=' + registry], self.command_calls[-1])
+
+    def test_local_archive_dependencies_use_preview_registry(self):
+        archive = self.archive()
+        # 重新打包含 registry 依赖的本地插件；确认后仍由官方 pnpm writer 处理依赖。
+        root = self.root / 'source-1.0.0'
+        metadata = self.manager.read_json(root / 'package.json')
+        metadata.update(dependencies={'dependency-demo': '^1.0.0'}, optionalDependencies={'optional-demo': '2.0.0'})
+        (root / 'package.json').write_text(json.dumps(metadata))
+        with zipfile.ZipFile(archive, 'w') as output:
+            for file in root.iterdir():
+                output.write(file, 'package/' + file.name)
+        registry = 'https://registry.npmmirror.com'
+        life = self.manager.lifecycle()
+        preview = life.inspect({'command': 'file ' + str(archive), 'registry': registry}, False)
+        self.assertEqual(0, life.install_preview(preview['previewId']))
+        self.assertTrue(self.command_calls[-1][5].startswith('file:'))
+        self.assertEqual('--registry=' + registry, self.command_calls[-1][-1])
+        installed = self.manager.read_json(Path(self.manager.resolve_profile_plugin_dir('dsh-demo')) / 'package.json')
+        self.assertEqual(metadata['dependencies'], installed['dependencies'])
+        self.assertEqual(metadata['optionalDependencies'], installed['optionalDependencies'])
+
+    def test_empty_and_legacy_previews_preserve_default_official_command(self):
+        life = self.manager.lifecycle()
+        for index, explicit in enumerate((False, True)):
+            with self.subTest(explicit=explicit):
+                name = 'dsh-default-' + str(index)
+                archive = self.archive(name=name)
+                request = {'command': 'file ' + str(archive)}
+                if explicit:
+                    request['registry'] = ''
+                preview = life.inspect(request, False)
+                self.assertEqual('', preview['registry'])
+                if not explicit:
+                    preview.pop('registry')
+                    life.write(os.path.join(life.preview_path(preview['previewId']), 'preview.json'), preview)
+                self.assertEqual(0, life.install_preview(preview['previewId']))
+                self.assertEqual(6, len(self.command_calls[-1]))
+
+    def test_empty_registry_keeps_npm_default_arguments(self):
+        archive = self.archive()
+        calls = []
+
+        def npm(args, **kwargs):
+            calls.append(list(args))
+            self.assertFalse(any(arg.startswith('--registry') for arg in args))
+            if args[:2] == ['npm', 'view']:
+                self.assertEqual(['npm', 'view', 'dsh-demo', '--json'], args)
+                return subprocess.CompletedProcess(args, 0, '{"name":"dsh-demo","version":"1.0.0"}', '')
+            target = Path(args[args.index('--pack-destination') + 1]) / 'plugin.tgz'
+            shutil.copyfile(archive, target)
+            return subprocess.CompletedProcess(args, 0, '[{"filename":"plugin.tgz"}]', '')
+
+        with patch.object(self.manager.shutil, 'which', return_value='/usr/bin/npm'), \
+                patch.object(self.manager.subprocess, 'run', side_effect=npm):
+            preview = self.manager.lifecycle().inspect({'command': 'npm dsh-demo', 'registry': ''}, False)
+        self.assertEqual(2, len(calls))
+        self.assertEqual('', preview['registry'])
+
+    def test_registry_rejects_untrusted_urls_and_non_strings_before_network_or_install(self):
+        values = [None, False, 1, [], {}, 'https://evil.invalid', 'http://registry.npmmirror.com',
+                  'https://registry.npmmirror.com.evil.invalid', 'https://user@registry.npmmirror.com',
+                  'https://registry.npmmirror.com/path', 'https://registry.npmmirror.com?registry=evil',
+                  'https://registry.npmmirror.com; touch /tmp/injected', '--global',
+                  'https://registry.npmjs.org\n--ignore-scripts=false']
+        life = self.manager.lifecycle()
+        with patch.object(self.manager.subprocess, 'run') as command, \
+                patch.object(self.manager, 'run_official_command') as official:
+            for registry in values:
+                with self.subTest(registry=registry):
+                    with self.assertRaises(ValueError):
+                        life.inspect({'command': 'npm dsh-demo', 'registry': registry}, False)
+                    with self.assertRaises(ValueError):
+                        self.manager.cmd_npm('dsh-demo', registry=registry)
+                    with self.assertRaises(ValueError):
+                        self.manager.cmd_official_add('dsh-demo@1.0.0', 'dsh-demo', registry=registry)
+                    with self.assertRaises(ValueError):
+                        life.check_updates('', {'registry': registry})
+            command.assert_not_called()
+            official.assert_not_called()
+        self.assertFalse((self.home / 'plugin-transactions').exists())
+
+    def test_npm_inspect_cannot_override_selected_registry_with_package_options(self):
+        life = self.manager.lifecycle()
+        for spec in ('--registry=https://evil.invalid', '--global', 'https://evil.invalid/plugin.tgz'):
+            with self.subTest(spec=spec), patch.object(self.manager.subprocess, 'run') as command:
+                with self.assertRaises(ValueError):
+                    life.inspect({'command': 'npm ' + spec, 'registry': 'https://registry.npmmirror.com'}, False)
+                command.assert_not_called()
+
+    def test_changed_preview_registry_is_revalidated_before_official_install(self):
+        life = self.manager.lifecycle()
+        preview = life.inspect({'command': 'file ' + str(self.archive()),
+                                'registry': 'https://registry.npmmirror.com'}, False)
+        preview['registry'] = 'https://evil.invalid'
+        path = os.path.join(life.preview_path(preview['previewId']), 'preview.json')
+        life.write(path, preview)
+        with self.assertRaisesRegex(ValueError, 'registry'):
+            life.show_preview(preview['previewId'])
+        with self.assertRaisesRegex(ValueError, 'registry'):
+            life.install_preview(preview['previewId'])
+        self.assertEqual([], self.command_calls)
+
+    def test_selected_registry_query_or_pack_failure_never_retries_another_source(self):
+        registry = 'https://registry.npmmirror.com'
+        life = self.manager.lifecycle()
+        failed = subprocess.CompletedProcess([], 1, '', 'selected registry unavailable')
+        with patch.object(self.manager.shutil, 'which', return_value='/usr/bin/npm'), \
+                patch.object(self.manager.subprocess, 'run', return_value=failed) as command:
+            with self.assertRaisesRegex(ValueError, '查询失败'):
+                life.inspect({'command': 'npm dsh-demo', 'registry': registry}, False)
+            self.assertEqual(1, command.call_count)
+            self.assertIn('--registry=' + registry, command.call_args.args[0])
+            command.reset_mock()
+            with self.assertRaisesRegex(ValueError, '下载失败'):
+                self.manager.cmd_npm('dsh-demo', registry=registry)
+            self.assertEqual(1, command.call_count)
+            self.assertIn('--registry=' + registry, command.call_args.args[0])
+        self.assertEqual([], self.command_calls)
+
+    def test_failed_official_install_restores_using_the_same_selected_registry(self):
+        life = self.manager.lifecycle()
+        life.install_package('dsh-demo@1.0.0', 'dsh-demo', '1.0.0')
+        registry = 'https://registry.npmmirror.com'
+        self.command_calls.clear()
+
+        def fail_new(args, **kwargs):
+            outcome = self.fake_command(args, **kwargs)
+            if args[5] == 'dsh-demo@2.0.0':
+                return subprocess.CompletedProcess(args, 1, '', 'selected registry unavailable')
+            return outcome
+
+        with patch.object(self.manager, 'run_official_command', side_effect=fail_new):
+            with self.assertRaisesRegex(ValueError, '已恢复'):
+                life.install_package('dsh-demo@2.0.0', 'dsh-demo', '2.0.0', registry=registry)
+        self.assertEqual(2, len(self.command_calls))
+        self.assertTrue(self.command_calls[1][5].startswith('file:'))
+        for args in self.command_calls:
+            self.assertEqual('--registry=' + registry, args[-1])
+        operation = next((self.home / 'plugin-transactions').glob('*/operation.json'))
+        self.assertEqual(registry, self.manager.read_json(operation)['registry'])
+
+    def test_check_updates_json_options_fixed_in_state_and_preview(self):
+        self.manager.register_plugin(self.package(self.root / 'installed', version='1.0.0'), 'npm:dsh-demo')
+        archive = self.archive(version='2.0.0')
+        registry = 'https://registry.npmmirror.com'
+
+        def npm(args, **kwargs):
+            self.assertIn('--registry=' + registry, args)
+            if args[:2] == ['npm', 'view']:
+                return subprocess.CompletedProcess(args, 0, '{"name":"dsh-demo","version":"2.0.0"}', '')
+            target = Path(args[args.index('--pack-destination') + 1]) / 'plugin.tgz'
+            shutil.copyfile(archive, target)
+            return subprocess.CompletedProcess(args, 0, '[{"filename":"plugin.tgz"}]', '')
+
+        with patch.object(self.manager.shutil, 'which', return_value='/usr/bin/npm'), \
+                patch.object(self.manager.subprocess, 'run', side_effect=npm), \
+                patch.object(self.manager.sys, 'argv', [str(ASSET), 'check-updates', 'dsh-demo',
+                                                       json.dumps({'registry': registry})]):
+            self.assertEqual(0, self.manager.main())
+        state = self.manager.read_json(self.home / 'plugin-updates.json')['dsh-demo']
+        self.assertTrue(state['available'])
+        self.assertEqual(registry, state['registry'])
+        life = self.manager.lifecycle()
+        self.assertEqual(registry, life.read(os.path.join(life.preview_path(state['previewId']), 'preview.json'))['registry'])
+        self.assertEqual(0, life.install_preview(state['previewId']))
+        self.assertEqual('--registry=' + registry, self.command_calls[-1][-1])
+
+    def test_check_updates_old_and_json_argument_dispatch_remain_compatible(self):
+        life = self.manager.lifecycle()
+        cases = [(['check-updates'], ('', None)),
+                 (['check-updates', 'dsh-demo'], ('dsh-demo', None)),
+                 (['check-updates', '', '{"registry":""}'], ('', '{"registry":""}'))]
+        for args, expected in cases:
+            with self.subTest(args=args), patch.object(life, 'check_updates', return_value=0) as check, \
+                    patch.object(self.manager.sys, 'argv', [str(ASSET)] + args):
+                self.assertEqual(0, self.manager.main())
+                check.assert_called_once_with(*expected)
+        for options in ('[]', 'false', '"https://registry.npmmirror.com"'):
+            with self.assertRaises(ValueError):
+                life.check_updates('', options)
 
 
 class PluginSafetyRegressionTest(PluginTestBase):

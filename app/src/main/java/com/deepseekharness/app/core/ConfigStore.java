@@ -78,6 +78,14 @@ public class ConfigStore {
 
     // ================= 行为 =================
 
+    public boolean isPluginChinaRegistryEnabled() {
+        return prefs.getBoolean("plugin_china_registry", false);
+    }
+
+    public void setPluginChinaRegistryEnabled(boolean enabled) {
+        prefs.edit().putBoolean("plugin_china_registry", enabled).apply();
+    }
+
     public boolean isTaskNotificationEnabled() {
         return prefs.getBoolean(Constants.KEY_TASK_NOTIFICATION_ENABLED, true);
     }
