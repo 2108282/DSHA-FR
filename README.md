@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-DSHA--NC--1.0-orange.svg" alt="DSHA Non-Commercial License 1.0"></a>
   <a href="https://github.com/2108282/DSHA/releases/latest"><img src="https://img.shields.io/github/v/release/2108282/DSHA?color=blue" alt="release"></a>
   <img src="https://img.shields.io/badge/Android-11.0%2B-3DDC84?logo=android&logoColor=white" alt="android">
   <img src="https://img.shields.io/badge/Root-KernelSU%20%7C%20APatch%20%7C%20Magisk-red" alt="root">
@@ -66,6 +66,11 @@
 
 ---
 
-## 📄 开源许可证
+## 📄 项目许可
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目中由 DSHA 项目作者拥有的原创代码使用
+[DSHA Non-Commercial License 1.0](LICENSE) 发布：允许个人、学习、研究和非营利使用，
+**不允许商业用途**。该许可是 source-available 许可，不是 OSI 认可的开源许可证。
+
+DSH 官方运行时、Termux 终端组件、内置插件和其他第三方材料不因本文件而重新授权；
+请按 [第三方许可说明](THIRD_PARTY_NOTICES.md) 及各组件随附的许可证使用。

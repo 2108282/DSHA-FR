@@ -49,7 +49,7 @@ public class SettingsPresenter implements SettingsActions {
             version = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
         } catch (Exception ignored) { }
 
-        String versionText = "DSHA-FR v" + version + " · MIT License";
+        String versionText = "DSHA-FR v" + version + " · DSHA Non-Commercial License";
         String updateSubText = "当前 v" + version;
         boolean persistent = configStore.isPersistentNotificationEnabled();
 

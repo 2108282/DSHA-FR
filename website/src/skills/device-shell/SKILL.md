@@ -6,7 +6,7 @@ description: 在 DSHA 1.2.0-rc1.1 中通过应用管理的 ADB Shell 通道读�
 # 手机命令操作
 
 DSHA 1.2.0-rc1.1 适配版，适用于 Ubuntu/proot 环境和 dsh 0.1.2-rc.1。
-基于 DSHA 项目的 device-shell 技能整理，MIT 许可。
+基于 DSHA 项目的 device-shell 技能整理，按仓库根目录的 DSHA Non-Commercial License 许可。
 
 ## 先确认环境
 

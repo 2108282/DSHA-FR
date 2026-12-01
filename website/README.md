@@ -20,7 +20,7 @@ npm run check
 ## 内容维护
 
 - `data/catalog.mjs`：插件目录、测试范围和兼容说明；应用版本由实际 APK 清单注入。
-- `src/skills`：随网站分发的 rc1.1 适配技能，保留 MIT 许可。
+- `src/skills`：随网站分发的 rc1.1 适配技能，按仓库根目录的 DSHA Non-Commercial License 许可。
 - `src`：样式、主题及搜索/复制/投稿增强。
 - `scripts/build.mjs`：生成静态页面、目录 API、APK/技能校验文件和 sitemap。
 - `original`：只在本机保留的原网站备份，不提交或部署。

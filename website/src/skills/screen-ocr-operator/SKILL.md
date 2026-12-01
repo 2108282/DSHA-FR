@@ -6,7 +6,7 @@ description: 在 DSHA 1.2.0-rc1.1 中通过应用管理的 ADB 通道截图，�
 # 屏幕识别与操作
 
 DSHA 1.2.0-rc1.1 适配版，适用于 dsh 0.1.2-rc.1。
-基于 DSHA 项目的 screen-ocr-operator 技能整理，MIT 许可。
+基于 DSHA 项目的 screen-ocr-operator 技能整理，按仓库根目录的 DSHA Non-Commercial License 许可。
 
 ## 前提和数据流
 

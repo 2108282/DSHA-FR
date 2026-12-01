@@ -54,7 +54,7 @@ vim / htop / tmux / top / ncdu 全跑不了。这是用户一上手就会撞到�
 
 **技术路线换了**：原计划自己搭 xterm.js + WebView + `script -qfc`。调研发现 Termux 把终端
 拆成了独立库发在 JitPack 上，而且 `terminal-view` 与 `terminal-emulator` 这两个子模块是
-**Apache 2.0**（termux-app 整体 GPLv3，但这两个不是），与 DSHA 的 MIT 兼容。它们自带
+**Apache 2.0**（termux-app 整体 GPLv3，但这两个不是）；它们自带
 JNI 的 PTY 层（openpty + fork/exec）、完整 xterm 模拟和现成的 `TerminalView` 控件。
 
 ```gradle
@@ -171,7 +171,7 @@ implementation "com.google.guava:listenablefuture:9999.0-empty-to-avoid-conflict
 
 | 不做 | 原因 |
 |---|---|
-| 抄 Operit 的代码 | LGPL-3.0 会传染到 MIT，只看思路 |
+| 抄 Operit 的代码 | LGPL-3.0 会带来额外合规义务，只看思路 |
 | OpenClaw 架构 | Gateway 跑电脑、手机当 companion node，与「手机自给自足」相反；Wear OS 伴侣同理 |
 | HermesApp 的 agent 内核 | dsh 本身就是内核，重写没意义 |
 | `libtermux/libtermux-android` | 12★，自己 README 写着 experimental / not production-ready，而且是 Termux 派 bionic 环境，与 glibc 容器路线冲突 |

@@ -16,7 +16,8 @@ import com.termux.terminal.TerminalSessionClient;
  *
  * <p><b>PTY 与终端模拟没有自己写</b>：用的是 Termux 官方拆出来的 terminal-emulator /
  * terminal-view。这两个子模块是 <b>Apache 2.0</b>（termux-app 整体 GPLv3，但它们不是），
- * 与本项目的 MIT 兼容；aar 里自带 {@code jni/arm64-v8a/libtermux.so}，不需要装 Termux，
+     * 其 Apache 2.0 许可证随组件保留，不因本项目许可证改变；aar 里自带
+     * {@code jni/arm64-v8a/libtermux.so}，不需要装 Termux，
  * 里面就是 openpty + fork + execvp 那一套，省掉自己编 pty-bridge。
  *
  * <p><b>启动参数只有一个来源</b>：{@link ProotBootstrap#ptyArgv} / {@link ProotBootstrap#ptyEnv}
