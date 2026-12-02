@@ -30,7 +30,7 @@
     <color name="err_bg">#F8EAEA</color>
     <color name="btn_danger_bg">#C45A5A</color>
     <color name="btn_danger_text">#FFFFFF</color>
-    <color name="card_glass">#D1FFFFFF</color>
+    <color name="card_glass">#B3FFFFFF</color>
     <color name="line_soft">#8CE5E7EB</color>
     <color name="status_warn_bg">#FBF3E0</color>
     <color name="status_ok_bg">#E6F6EE</color>

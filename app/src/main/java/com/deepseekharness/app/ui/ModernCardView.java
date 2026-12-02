@@ -23,7 +23,7 @@ import com.deepseekharness.app.R;
  * - 纯正 GPU 硬件加速立体微阴影 (彻底根除切图黑斑/黑角，0ms 物理运算，满帧流畅):
  *     box-shadow: 0 4px 16px rgba(26,34,48,.06), 0 1px 3px rgba(26,34,48,.04);
  *     暗色模式: 0 4px 16px rgba(0,0,0,.35), 0 1px 3px rgba(0,0,0,.25);
- * - 卡片主体：var(--card-glass): rgba(255,255,255,.82) (暗色 rgba(22,27,36,.88))
+ * - 卡片主体：var(--card-glass): rgba(255,255,255,.70) (暗色 rgba(22,27,36,.88))
  * - 精细边框：var(--glass-border): 1px solid rgba(229,231,235,.55)
  * - 绝对平滑圆角，卡片间距清爽规整，彻底消除任何黑色方角与悬空裂缝！
  */
@@ -122,7 +122,7 @@ public class ModernCardView extends LinearLayout {
         int w = getWidth();
         int h = getHeight();
         if (w > 0 && h > 0) {
-            // 1. 绘制纯净半透明卡片底色 (100% 还原 CSS --card-glass: rgba(255,255,255,.82))
+            // 1. 绘制纯净半透明卡片底色 (CSS --card-glass: rgba(255,255,255,.70))
             canvas.drawRoundRect(cardRect, radius, radius, bgPaint);
 
             // 2. 绘制 1px 精细玻璃边框 (100% 还原 CSS --glass-border: 1px solid rgba(229,231,235,.55))

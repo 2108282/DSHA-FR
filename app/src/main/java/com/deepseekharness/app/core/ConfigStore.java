@@ -253,47 +253,10 @@ public class ConfigStore {
         com.deepseekharness.app.util.ToastHelper.syncEnabled(enabled);
     }
 
-    // Main theme and quick sheet share the renderer, never the source selection.
-    // Change the mutually exclusive flags in one editor transaction; turning a preset
-    // off deliberately leaves Monet off until the user explicitly enables it again.
-    public boolean isThemePresetEnabled() {
-        return prefs.getBoolean(Constants.KEY_THEME_PRESET_ENABLED, false);
-    }
-
-    public void setThemePresetEnabled(boolean enabled) {
-        SharedPreferences.Editor editor = prefs.edit().putBoolean(Constants.KEY_THEME_PRESET_ENABLED, enabled);
-        if (enabled) editor.putBoolean(Constants.KEY_THEME_MONET_COLOR, false);
-        editor.apply();
-    }
-
-    public boolean isThemeMonetEnabled() {
-        return !isThemePresetEnabled() && prefs.getBoolean(Constants.KEY_THEME_MONET_COLOR, false);
-    }
-
-    public void setThemeMonetEnabled(boolean enabled) {
-        SharedPreferences.Editor editor = prefs.edit().putBoolean(Constants.KEY_THEME_MONET_COLOR, enabled);
-        if (enabled) editor.putBoolean(Constants.KEY_THEME_PRESET_ENABLED, false);
-        editor.apply();
-    }
-
-    public String getThemePresetId() {
-        return FixedColorPresets.get(prefs.getString(Constants.KEY_THEME_PRESET_ID, FixedColorPresets.DEFAULT_ID)).id;
-    }
-
-    public void setThemePresetId(String id) {
-        prefs.edit().putString(Constants.KEY_THEME_PRESET_ID, FixedColorPresets.get(id).id).apply();
-    }
-
-    public boolean isThemePresetReversed() {
-        return prefs.getBoolean(Constants.KEY_THEME_PRESET_REVERSED, false);
-    }
-
-    public void setThemePresetReversed(boolean reversed) {
-        prefs.edit().putBoolean(Constants.KEY_THEME_PRESET_REVERSED, reversed).apply();
-    }
-
     // ================= 快捷抽屉纯净模式与特效开关 =================
 
+    // Keep preset and Monet flags mutually exclusive in one editor transaction.
+    // Turning a preset off leaves Monet off until it is explicitly enabled again.
     public boolean isSheetPresetEnabled() {
         return prefs.getBoolean(Constants.KEY_SHEET_PRESET_ENABLED, false);
     }

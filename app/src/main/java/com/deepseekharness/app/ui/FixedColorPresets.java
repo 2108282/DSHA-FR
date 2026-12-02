@@ -1,6 +1,6 @@
 package com.deepseekharness.app.ui;
 
-/** Shared, immutable colour data. Theme and sheet selections are stored independently. */
+/** Immutable colour presets for the quick-chat sheet. */
 public final class FixedColorPresets {
     public static final String DEFAULT_ID = "cream_lavender";
 

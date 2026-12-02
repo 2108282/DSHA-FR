@@ -316,7 +316,7 @@
                 android:textSize="12sp"
                 android:textStyle="bold" />
 
-            <!-- 卡片组 2: 预设配色、莫奈取色与色彩风格 -->
+            <!-- 卡片组 2 (双行大卡片): 莫奈取色 + 色彩风格 -->
             <com.deepseekharness.app.ui.ModernCardView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -325,193 +325,7 @@
                 android:padding="0dp"
                 app:cardRadius="18dp">
 
-                <!-- 2.1 预设配色总开关 -->
-                <LinearLayout
-                    android:id="@+id/theme_notify_row_preset"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:background="?attr/selectableItemBackground"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingHorizontal="16dp"
-                    android:paddingVertical="15dp">
-
-                    <FrameLayout
-                        android:layout_width="38dp"
-                        android:layout_height="38dp"
-                        android:background="@drawable/bg_settings_icon_box">
-
-                        <ImageView
-                            android:layout_width="20dp"
-                            android:layout_height="20dp"
-                            android:layout_gravity="center"
-                            android:contentDescription="预设配色"
-                            android:src="@drawable/ic_settings_sliders"
-                            app:tint="@color/primary" />
-                    </FrameLayout>
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="12dp"
-                        android:layout_weight="1"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="预设配色"
-                            android:textColor="@color/text"
-                            android:textSize="15sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="1dp"
-                            android:text="使用应用内置双色主题方案"
-                            android:textColor="@color/text_muted"
-                            android:textSize="12sp" />
-                    </LinearLayout>
-
-                    <com.deepseekharness.app.ui.DshaToggle
-                        android:id="@+id/theme_notify_toggle_preset"
-                        android:layout_width="44dp"
-                        android:layout_height="26dp"
-                        android:layout_marginStart="8dp" />
-                </LinearLayout>
-
-                <View
-                    android:id="@+id/theme_notify_preset_divider"
-                    android:layout_width="match_parent"
-                    android:layout_height="1dp"
-                    android:layout_marginStart="16dp"
-                    android:layout_marginEnd="16dp"
-                    android:background="@color/line_soft" />
-
-                <!-- 2.1.1 预设配色方案与渐变预览 -->
-                <LinearLayout
-                    android:id="@+id/theme_notify_row_preset_scheme"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:background="?attr/selectableItemBackground"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingHorizontal="16dp"
-                    android:paddingVertical="15dp"
-                    android:visibility="gone">
-
-                    <TextView
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="配色方案"
-                        android:textColor="@color/text"
-                        android:textSize="15sp"
-                        android:textStyle="bold" />
-
-                    <LinearLayout
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:gravity="end"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:id="@+id/theme_notify_preset_value"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="奶油薰衣草"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="14sp" />
-
-                        <LinearLayout
-                            android:id="@+id/theme_notify_preset_preview"
-                            android:layout_width="48dp"
-                            android:layout_height="16dp"
-                            android:layout_marginTop="5dp"
-                            android:orientation="horizontal" />
-                    </LinearLayout>
-
-                    <ImageView
-                        android:layout_width="16dp"
-                        android:layout_height="16dp"
-                        android:layout_marginStart="8dp"
-                        android:src="@drawable/ic_chevron_expand" />
-                </LinearLayout>
-
-                <View
-                    android:id="@+id/theme_notify_preset_scheme_divider"
-                    android:layout_width="match_parent"
-                    android:layout_height="1dp"
-                    android:layout_marginStart="16dp"
-                    android:layout_marginEnd="16dp"
-                    android:background="@color/line_soft"
-                    android:visibility="gone" />
-
-                <!-- 2.1.2 预设主辅色顺序 -->
-                <LinearLayout
-                    android:id="@+id/theme_notify_row_preset_reversed"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:background="?attr/selectableItemBackground"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingHorizontal="16dp"
-                    android:paddingVertical="15dp"
-                    android:visibility="gone">
-
-                    <FrameLayout
-                        android:layout_width="38dp"
-                        android:layout_height="38dp"
-                        android:background="@drawable/bg_settings_icon_box">
-
-                        <ImageView
-                            android:layout_width="20dp"
-                            android:layout_height="20dp"
-                            android:layout_gravity="center"
-                            android:contentDescription="主辅色对调"
-                            android:src="@drawable/ic_refresh"
-                            app:tint="@color/primary" />
-                    </FrameLayout>
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="12dp"
-                        android:layout_weight="1"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="主辅色对调"
-                            android:textColor="@color/text"
-                            android:textSize="15sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="1dp"
-                            android:text="交换预设配色的主色与辅助色"
-                            android:textColor="@color/text_muted"
-                            android:textSize="12sp" />
-                    </LinearLayout>
-
-                    <com.deepseekharness.app.ui.DshaToggle
-                        android:id="@+id/theme_notify_toggle_preset_reversed"
-                        android:layout_width="44dp"
-                        android:layout_height="26dp"
-                        android:layout_marginStart="8dp" />
-                </LinearLayout>
-
-                <!-- 2.2 莫奈取色 -->
+                <!-- 2.1 莫奈取色 -->
                 <LinearLayout
                     android:id="@+id/theme_notify_row_monet"
                     android:layout_width="match_parent"
@@ -569,7 +383,7 @@
                         android:layout_marginStart="8dp" />
                 </LinearLayout>
 
-                <!-- 莫奈取反行 (与莫奈取色在同一个卡片组内部，莫奈开启时展示) -->
+                <!-- 2.1.1 莫奈取反行 (与莫奈取色在同一个卡片组内部，莫奈开启时展示) -->
                 <View
                     android:id="@+id/theme_notify_monet_invert_divider"
                     android:layout_width="match_parent"
@@ -639,14 +453,13 @@
 
                 <!-- 细分割线 (两端各留白 16dp) -->
                 <View
-                    android:id="@+id/theme_notify_palette_style_divider"
                     android:layout_width="match_parent"
                     android:layout_height="1dp"
                     android:layout_marginStart="16dp"
                     android:layout_marginEnd="16dp"
                     android:background="@color/line_soft" />
 
-                <!-- 色彩风格 (保持原设置行与三色圆圈预览) -->
+                <!-- 2.2 色彩风格 (完全 1:1 对齐快捷对话设置页规范: 左侧无图标, 右侧带 3 色圆圈预览) -->
                 <LinearLayout
                     android:id="@+id/theme_notify_row_palette_style"
                     android:layout_width="match_parent"

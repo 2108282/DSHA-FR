@@ -38,14 +38,8 @@ public final class ThemeController {
 
     public static boolean isMonetEnabled(Context context) {
         if (context == null) return false;
-        return new ConfigStore(context).isThemeMonetEnabled();
-    }
-
-    /** Whether either mutually exclusive source feeds the existing colour channel. */
-    public static boolean isColorPaletteEnabled(Context context) {
-        if (context == null) return false;
-        ConfigStore cfg = new ConfigStore(context);
-        return cfg.isThemePresetEnabled() || cfg.isThemeMonetEnabled();
+        return context.getSharedPreferences(Constants.PREFS, Context.MODE_PRIVATE)
+                .getBoolean("theme_monet_extracted", false);
     }
 
     public static String getMonetPaletteStyle(Context context) {
@@ -61,18 +55,13 @@ public final class ThemeController {
     }
 
     /**
-     * 保留旧入口名称，返回当前来源的主色；壁纸支持三色倒序，固定双色支持主辅对调。
-     * 仅浅色启用主题配色，黑夜模式维持原有冷靛蓝灰黑。
+     * 仅在白天模式且开启莫奈时计算动态取色（支持三色取反倒序）；黑夜模式坚决维持冷靛蓝灰黑不变。
      */
     public static int getMonetPrimaryColor(Context context) {
-        if (context == null || isDark(context) || !isColorPaletteEnabled(context)) {
+        if (context == null || isDark(context) || !isMonetEnabled(context)) {
             return isDark(context) ? 0xFF8AA8D6 : 0xFF47699F;
         }
         try {
-            ConfigStore cfg = new ConfigStore(context);
-            if (cfg.isThemePresetEnabled()) {
-                return FixedColorPresets.resolve(cfg.getThemePresetId(), cfg.isThemePresetReversed()).primaryColor;
-            }
             int seedColor = MonetThemeHelper.getWallpaperSeedColor(context);
             String style = getMonetPaletteStyle(context);
             boolean inverted = isMonetInverted(context);

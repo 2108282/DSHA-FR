@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run JVM regressions against the production fixed-colour and config methods.
+"""Run JVM regressions against production fixed-colour, config and card methods.
 
 The production colour class is compiled as-is. Relevant ConfigStore methods and
-their Constants declarations are extracted verbatim and run with in-memory
-SharedPreferences; this does not build an APK or emulate Android UI behavior.
+the sheet's actual background/corner/dp methods are extracted verbatim and run
+with in-memory SharedPreferences and small recording Drawable/Resources stubs.
+This does not build an APK or emulate Android drawing or measure/layout.
 """
 from pathlib import Path
 import re
@@ -17,12 +18,16 @@ PRESETS = JAVA_ROOT / "com/deepseekharness/app/ui/FixedColorPresets.java"
 CONFIG = JAVA_ROOT / "com/deepseekharness/app/core/ConfigStore.java"
 CONSTANTS = JAVA_ROOT / "com/deepseekharness/app/util/Constants.java"
 FRAGMENT = JAVA_ROOT / "com/deepseekharness/app/ui/ThemeNotifyFragment.java"
+CONTROLLER = JAVA_ROOT / "com/deepseekharness/app/ui/ThemeController.java"
+ENGINE = JAVA_ROOT / "com/deepseekharness/app/ui/MonetEngine.java"
+SHEET = JAVA_ROOT / "com/deepseekharness/app/ui/QuickChatSheetActivity.java"
 LAYOUT = ROOT / "app/src/main/res/layout/fragment_theme_notify.xml"
+RES = ROOT / "app/src/main/res"
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 
 def extract_method(source, name):
-    match = re.search(r"(?:private|protected|public)\s+(?:static\s+)?[\w.<>?]+\s+" +
+    match = re.search(r"(?:private|protected|public)\s+(?:static\s+)?[\w.<>?\[\]]+\s+" +
                       re.escape(name) + r"\s*\([^)]*\)\s*\{", source)
     if not match:
         raise AssertionError(f"production method not found: {name}")
@@ -72,75 +77,82 @@ def extract_constants(source, names):
     return "\n".join(declarations)
 
 
-def extract_block(source, opening_brace):
-    depth, i = 0, opening_brace
-    while i < len(source):
-        if source[i] == "{":
-            depth += 1
-        elif source[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return source[opening_brace:i + 1]
-        i += 1
-    raise AssertionError("unclosed source block")
-
-
-def verify_color_source_controls():
+def verify_main_theme_and_resources(config_source, constants_source):
     source = FRAGMENT.read_text(encoding="utf-8")
-    method = extract_method(source, "refreshColorSourceControls")
+    layout = ET.parse(LAYOUT)
     xml_ids = {
         value.rsplit("/", 1)[-1]
-        for node in ET.parse(LAYOUT).iter()
+        for node in layout.iter()
         if (value := node.get(ANDROID + "id"))
     }
-    referenced_ids = set(re.findall(r"R\.id\.([A-Za-z_][A-Za-z_0-9]*)", method))
+    # The fragment also updates the Activity's app_title; only its own view IDs
+    # belong to this layout and should participate in the XML linkage check.
+    referenced_ids = set(re.findall(r"R\.id\.(theme_notify_[A-Za-z_0-9]+)", source))
     missing = sorted(referenced_ids - xml_ids)
     if missing:
-        raise AssertionError("refreshColorSourceControls references missing XML ids: " + ", ".join(missing))
+        raise AssertionError("main theme references missing XML ids: " + ", ".join(missing))
+    required_ids = {
+        "theme_notify_row_monet", "theme_notify_toggle_monet",
+        "theme_notify_row_monet_invert", "theme_notify_toggle_monet_invert",
+        "theme_notify_monet_invert_divider", "theme_notify_row_palette_style",
+        "theme_notify_palette_style_dots", "theme_notify_palette_style_value",
+    }
+    if not required_ids <= xml_ids:
+        raise AssertionError("original main Monet controls were removed")
+    if any("preset" in node_id.lower() for node_id in xml_ids):
+        raise AssertionError("main theme XML still exposes preset controls")
+    for node in layout.iter():
+        if node.get(ANDROID + "id", "").endswith("/theme_notify_row_monet"):
+            if node.get(ANDROID + "visibility", "visible") != "visible":
+                raise AssertionError("original main Monet entry must remain visible")
 
-    required_rules = (
-        ("R.id.theme_notify_row_monet,\n                presetEnabled ? View.GONE : View.VISIBLE",
-         "preset mode must hide the Monet entry"),
-        ("boolean showMonetOptions = monetEnabled && !presetEnabled;",
-         "Monet-only options must require Monet on and preset off"),
-        ("R.id.theme_notify_row_monet_invert,\n                showMonetOptions ? View.VISIBLE : View.GONE",
-         "preset mode must hide the Monet inversion entry"),
-        ("R.id.theme_notify_monet_invert_divider,\n                showMonetOptions ? View.VISIBLE : View.GONE",
-         "preset mode must hide the Monet inversion divider"),
-        ("R.id.theme_notify_palette_style_divider,\n                presetEnabled ? View.GONE : View.VISIBLE",
-         "preset mode must hide the Monet palette divider"),
-        ("R.id.theme_notify_row_palette_style,\n                presetEnabled ? View.GONE : View.VISIBLE",
-         "preset mode must hide the Monet palette entry"),
-    )
-    for source_text, message in required_rules:
-        if source_text not in method:
-            raise AssertionError(message)
+    if re.search(r"\b(?:is|get|set)Theme(?:Preset\w*|MonetEnabled)\s*\(", config_source):
+        raise AssertionError("removed main theme preset/Monet ConfigStore API returned")
+    if re.search(r"\bKEY_THEME_(?:MONET_COLOR|PRESET_\w+)\b", constants_source):
+        raise AssertionError("removed main theme Constants keys returned")
+    for path in (FRAGMENT, CONTROLLER, ENGINE):
+        theme_source = path.read_text(encoding="utf-8")
+        if re.search(r"FixedColorPresets|PresetColorPicker|ThemePreset|theme_preset_", theme_source):
+            raise AssertionError(f"main theme preset resolver/UI remains in {path.name}")
+    if not re.search(r'PREF_KEY_MONET\s*=\s*"theme_monet_extracted"', source):
+        raise AssertionError("original main Monet preference key changed")
+    for operation in ("getBoolean(PREF_KEY_MONET, false)", "putBoolean(PREF_KEY_MONET, isChecked)"):
+        if operation not in source:
+            raise AssertionError("original main Monet preference read/write compatibility lost")
+    monet_method = extract_method(CONTROLLER.read_text(encoding="utf-8"), "isMonetEnabled")
+    if '.getBoolean("theme_monet_extracted", false)' not in monet_method:
+        raise AssertionError("main theme resolver no longer reads original Monet preference")
+    resolver = extract_method(ENGINE.read_text(encoding="utf-8"), "resolveCurrentPalette")
+    if "ThemeController.isMonetEnabled(context)" not in resolver:
+        raise AssertionError("main theme engine no longer uses original Monet source")
 
-    branch = method.find("if (!presetEnabled) {")
-    wallpaper = method.find("MonetThemeHelper.getWallpaperSeedColor(requireContext())")
-    if branch < 0 or wallpaper < 0:
-        raise AssertionError("preset guard or wallpaper color lookup missing")
-    brace = method.find("{", branch)
-    guarded_code = extract_block(method, brace)
-    if not (branch < wallpaper < brace + len(guarded_code)):
-        raise AssertionError("wallpaper color lookup is not guarded by !presetEnabled")
+    def color_value(folder, name):
+        for node in ET.parse(RES / folder / "colors.xml").getroot():
+            if node.tag == "color" and node.get("name") == name:
+                return (node.text or "").strip().upper()
+        raise AssertionError(f"missing {folder}/{name}")
+
+    if color_value("values", "card_glass") != "#B3FFFFFF":
+        raise AssertionError("light card_glass must be 70% white (#B3FFFFFF)")
+    if color_value("values-night", "card_glass") != "#E0161B24":
+        raise AssertionError("dark card_glass changed")
+    aurora = extract_method(ENGINE.read_text(encoding="utf-8"), "updateAuroraGradient")
+    if not re.search(r"setGradientRadius\(dp\(context,\s*400\)\)", aurora):
+        raise AssertionError("Aurora radius must be 400dp")
 
 
 CONFIG_METHODS = (
-    "isThemePresetEnabled", "setThemePresetEnabled",
-    "isThemeMonetEnabled", "setThemeMonetEnabled",
-    "getThemePresetId", "setThemePresetId",
-    "isThemePresetReversed", "setThemePresetReversed",
     "isSheetPresetEnabled", "setSheetPresetEnabled",
     "getSheetPresetId", "setSheetPresetId",
     "isSheetPresetReversed", "setSheetPresetReversed",
     "isSheetMonetColor", "setSheetMonetColor",
+    "getSheetMarginLeft", "getSheetMarginRight", "isSheetLiquidGlass",
 )
 
 KEYS = (
-    "KEY_THEME_MONET_COLOR", "KEY_THEME_PRESET_ENABLED", "KEY_THEME_PRESET_ID",
-    "KEY_THEME_PRESET_REVERSED", "KEY_SHEET_MONET_COLOR", "KEY_SHEET_PRESET_ENABLED",
-    "KEY_SHEET_PRESET_ID", "KEY_SHEET_PRESET_REVERSED",
+    "KEY_SHEET_MONET_COLOR", "KEY_SHEET_PRESET_ENABLED",
+    "KEY_SHEET_PRESET_ID", "KEY_SHEET_PRESET_REVERSED", "KEY_SHEET_MARGIN_LEFT",
+    "KEY_SHEET_MARGIN_RIGHT", "KEY_SHEET_LIQUID_GLASS",
 )
 
 
@@ -149,6 +161,7 @@ import java.util.Map;
 public interface SharedPreferences {
   boolean getBoolean(String key, boolean fallback);
   String getString(String key, String fallback);
+  int getInt(String key, int fallback);
   Editor edit();
   interface Editor {
     Editor putBoolean(String key, boolean value);
@@ -168,6 +181,7 @@ import java.lang.reflect.Modifier;
 import java.util.*;
 
 public final class ColorPresetRegression {
+  private static final String LEGACY_MAIN_MONET_KEY = "theme_monet_extracted";
   private static final class MemoryPreferences implements SharedPreferences {
     final Map<String,Object> values = new LinkedHashMap<>();
     final List<Map<String,Object>> commits = new ArrayList<>();
@@ -178,6 +192,10 @@ public final class ColorPresetRegression {
     @Override public String getString(String key, String fallback) {
       Object value = values.get(key);
       return value instanceof String ? (String)value : fallback;
+    }
+    @Override public int getInt(String key, int fallback) {
+      Object value = values.get(key);
+      return value instanceof Integer ? (Integer)value : fallback;
     }
     @Override public Editor edit() {
       return new MemoryEditor();
@@ -194,10 +212,54 @@ public final class ColorPresetRegression {
     }
   }
 
-  private static final class ConfigProbe {
+  private static final class ConfigStore {
     final SharedPreferences prefs;
-    ConfigProbe(SharedPreferences prefs) { this.prefs = prefs; }
+    ConfigStore(SharedPreferences prefs) { this.prefs = prefs; }
     /* EXTRACTED_CONFIG_METHODS */
+  }
+
+  // Recording Android API stubs only: all branching/color selection under test
+  // lives in the verbatim production methods inserted into CardProbe below.
+  private static final class Color {
+    static final int WHITE=0xFFFFFFFF;
+    static int alpha(int color){return color>>>24;}
+    static int red(int color){return (color>>>16)&255;}
+    static int green(int color){return (color>>>8)&255;}
+    static int blue(int color){return color&255;}
+    static int argb(int a,int r,int g,int b){return (a<<24)|(r<<16)|(g<<8)|b;}
+  }
+  private static class Drawable {}
+  private static final class GradientDrawable extends Drawable {
+    static final int RECTANGLE=0;
+    enum Orientation { TOP_BOTTOM }
+    int shape=-1, solidColor, strokeWidth=-1, strokeColor;
+    boolean solidColorSet;
+    int[] colors;
+    float[] radii;
+    Orientation orientation;
+    GradientDrawable(){}
+    GradientDrawable(Orientation direction,int[] colors){this.orientation=direction;this.colors=colors.clone();}
+    void setShape(int value){shape=value;}
+    void setCornerRadii(float[] value){radii=value.clone();}
+    void setColor(int value){solidColor=value;solidColorSet=true;}
+    void setStroke(int width,int color){strokeWidth=width;strokeColor=color;}
+  }
+  private static final class MonetThemeHelper {
+    private static final class Palette {
+      final int cardBgColor,borderColor;
+      Palette(int card,int border){cardBgColor=card;borderColor=border;}
+    }
+  }
+  private static final class DisplayMetrics { float density; }
+  private static final class Resources {
+    final DisplayMetrics metrics=new DisplayMetrics();
+    DisplayMetrics getDisplayMetrics(){return metrics;}
+  }
+  private static final class CardProbe {
+    boolean isDarkMode;
+    final Resources resources=new Resources();
+    Resources getResources(){return resources;}
+    /* EXTRACTED_CARD_METHODS */
   }
 
   private static void check(boolean ok, String message) {
@@ -280,49 +342,11 @@ public final class ColorPresetRegression {
       check(Modifier.isFinal(f.getModifiers()),"preset exposes mutable field "+f.getName());
   }
 
-  private static void mainThemeTransactionsAndIsolation() {
-    MemoryPreferences p=new MemoryPreferences(); ConfigProbe c=new ConfigProbe(p);
-    p.values.put(Constants.KEY_SHEET_PRESET_ENABLED,true);
-    p.values.put(Constants.KEY_SHEET_PRESET_ID,"mint_rose");
-    p.values.put(Constants.KEY_SHEET_PRESET_REVERSED,true);
-    p.values.put(Constants.KEY_SHEET_MONET_COLOR,true); // deliberately conflicting legacy/raw source
-    p.values.put(Constants.KEY_THEME_PRESET_ID,"peach_ice");
-    p.values.put(Constants.KEY_THEME_PRESET_REVERSED,true);
-    p.values.put(Constants.KEY_THEME_MONET_COLOR,true);
-    Map<String,Object> before=snapshot(p); int commits=p.commits.size();
-    c.setThemePresetEnabled(true);
-    check(p.commits.size()==commits+1,"enabling main preset must use exactly one write");
-    checkLastCommit(p,Constants.KEY_THEME_PRESET_ENABLED,Constants.KEY_THEME_MONET_COLOR,true,false,"main preset enable");
-    check(c.isThemePresetEnabled(),"main preset did not enable");
-    check(!c.isThemeMonetEnabled(),"main preset did not take precedence over raw Monet=true");
-    check(without(snapshot(p),Constants.KEY_THEME_PRESET_ENABLED,Constants.KEY_THEME_MONET_COLOR)
-        .equals(without(before,Constants.KEY_THEME_PRESET_ENABLED,Constants.KEY_THEME_MONET_COLOR)),"main setting changed sheet or unrelated keys");
-
-    check(c.getThemePresetId().equals("peach_ice") && c.isThemePresetReversed(),"main id/reversal not retained");
-    check(c.getSheetPresetId().equals("mint_rose") && c.isSheetPresetReversed(),"main operations changed sheet preset settings");
-    commits=p.commits.size(); c.setThemePresetEnabled(false);
-    check(p.commits.size()==commits+1,"disabling main preset should write once");
-    check(!c.isThemePresetEnabled() && !c.isThemeMonetEnabled(),"turning preset off unexpectedly restarted Monet");
-    check(!p.getBoolean(Constants.KEY_THEME_MONET_COLOR,true),"turning preset off changed raw Monet source");
-    c.setThemeMonetEnabled(true);
-    check(!c.isThemePresetEnabled() && c.isThemeMonetEnabled(),"explicit Monet enable must disable main preset");
-    checkLastCommit(p,Constants.KEY_THEME_MONET_COLOR,Constants.KEY_THEME_PRESET_ENABLED,true,false,"main Monet enable");
-
-    c.setThemePresetId("lilac_blush"); c.setThemePresetReversed(false);
-    check(c.getThemePresetId().equals("lilac_blush") && !c.isThemePresetReversed(),"main id/reversal save failed");
-    check(c.getSheetPresetId().equals("mint_rose") && c.isSheetPresetReversed(),"main id/reversal leaked into sheet");
-    c.setThemePresetId("unknown");
-    check(c.getThemePresetId().equals(FixedColorPresets.DEFAULT_ID),"unknown main id did not normalize to default");
-    c.setThemePresetId("");
-    check(c.getThemePresetId().equals(FixedColorPresets.DEFAULT_ID),"empty main id did not normalize to default");
-  }
-
   private static void sheetTransactionsAndIsolation() {
-    MemoryPreferences p=new MemoryPreferences(); ConfigProbe c=new ConfigProbe(p);
-    p.values.put(Constants.KEY_THEME_PRESET_ENABLED,true);
-    p.values.put(Constants.KEY_THEME_PRESET_ID,"spring_mist");
-    p.values.put(Constants.KEY_THEME_PRESET_REVERSED,true);
-    p.values.put(Constants.KEY_THEME_MONET_COLOR,true);
+    for(boolean mainMonet:new boolean[]{false,true}) {
+    MemoryPreferences p=new MemoryPreferences(); ConfigStore c=new ConfigStore(p);
+    p.values.put(LEGACY_MAIN_MONET_KEY,mainMonet);
+    p.values.put("unrelated_preference","untouched");
     p.values.put(Constants.KEY_SHEET_PRESET_ID,"cream_sky");
     p.values.put(Constants.KEY_SHEET_PRESET_REVERSED,true);
     p.values.put(Constants.KEY_SHEET_MONET_COLOR,true);
@@ -333,62 +357,169 @@ public final class ColorPresetRegression {
     check(c.isSheetPresetEnabled() && !c.isSheetMonetColor(),"sheet preset did not take precedence over raw Monet=true");
     check(without(snapshot(p),Constants.KEY_SHEET_PRESET_ENABLED,Constants.KEY_SHEET_MONET_COLOR)
         .equals(without(before,Constants.KEY_SHEET_PRESET_ENABLED,Constants.KEY_SHEET_MONET_COLOR)),"sheet setting changed main or unrelated keys");
-    check(c.getThemePresetId().equals("spring_mist") && c.isThemePresetReversed(),"sheet operations changed main preset settings");
     check(c.getSheetPresetId().equals("cream_sky") && c.isSheetPresetReversed(),"sheet id/reversal not retained");
 
     commits=p.commits.size(); c.setSheetPresetEnabled(false);
     check(p.commits.size()==commits+1,"disabling sheet preset should write once");
+    check(p.commits.get(p.commits.size()-1).equals(Collections.singletonMap(Constants.KEY_SHEET_PRESET_ENABLED,false)),
+        "disabling sheet preset changed another preference");
     check(!c.isSheetPresetEnabled() && !c.isSheetMonetColor(),"turning sheet preset off unexpectedly restarted Monet");
     check(!p.getBoolean(Constants.KEY_SHEET_MONET_COLOR,true),"turning sheet preset off changed raw Monet source");
-    c.setSheetMonetColor(true);
+    commits=p.commits.size(); c.setSheetMonetColor(true);
+    check(p.commits.size()==commits+1,"enabling sheet Monet must use exactly one write");
     check(!c.isSheetPresetEnabled() && c.isSheetMonetColor(),"explicit sheet Monet enable must disable preset");
     checkLastCommit(p,Constants.KEY_SHEET_MONET_COLOR,Constants.KEY_SHEET_PRESET_ENABLED,true,false,"sheet Monet enable");
 
     c.setSheetPresetId("lime_lilac"); c.setSheetPresetReversed(false);
     check(c.getSheetPresetId().equals("lime_lilac") && !c.isSheetPresetReversed(),"sheet id/reversal save failed");
-    check(c.getThemePresetId().equals("spring_mist") && c.isThemePresetReversed(),"sheet id/reversal leaked into main");
-    c.setSheetPresetId("unknown");
-    check(c.getSheetPresetId().equals(FixedColorPresets.DEFAULT_ID),"unknown sheet id did not normalize to default");
-    c.setSheetPresetId("");
-    check(c.getSheetPresetId().equals(FixedColorPresets.DEFAULT_ID),"empty sheet id did not normalize to default");
+    for(String id:new String[]{"unknown","",null}) {
+      c.setSheetPresetId(id);
+      check(c.getSheetPresetId().equals(FixedColorPresets.DEFAULT_ID),"invalid sheet id did not normalize to default: "+id);
+      check(FixedColorPresets.DEFAULT_ID.equals(p.values.get(Constants.KEY_SHEET_PRESET_ID)),"invalid sheet id was stored raw");
+    }
+    // Turning sheet Monet off must not enable a preset or touch other sources.
+    commits=p.commits.size(); c.setSheetMonetColor(false);
+    check(p.commits.size()==commits+1,"disabling sheet Monet should write once");
+    check(p.commits.get(p.commits.size()-1).equals(Collections.singletonMap(Constants.KEY_SHEET_MONET_COLOR,false)),
+        "disabling sheet Monet changed another preference");
+    check(!c.isSheetPresetEnabled() && !c.isSheetMonetColor(),"disabling sheet Monet unexpectedly enabled another source");
+    check(without(snapshot(p),Constants.KEY_SHEET_PRESET_ENABLED,Constants.KEY_SHEET_MONET_COLOR,
+        Constants.KEY_SHEET_PRESET_ID,Constants.KEY_SHEET_PRESET_REVERSED)
+        .equals(without(before,Constants.KEY_SHEET_PRESET_ENABLED,Constants.KEY_SHEET_MONET_COLOR,
+        Constants.KEY_SHEET_PRESET_ID,Constants.KEY_SHEET_PRESET_REVERSED)),"sheet edits changed original main Monet or unrelated preferences");
+    for(Map<String,Object> commit:p.commits)
+      check(!commit.containsKey(LEGACY_MAIN_MONET_KEY),"sheet transaction wrote the original main Monet preference");
+    }
   }
 
   private static void legacyDefaultsAndRawConflict() {
-    MemoryPreferences p=new MemoryPreferences(); ConfigProbe c=new ConfigProbe(p);
-    p.values.put(Constants.KEY_THEME_MONET_COLOR,true);
+    MemoryPreferences p=new MemoryPreferences(); ConfigStore c=new ConfigStore(p);
+    check(!c.isSheetPresetEnabled() && c.getSheetPresetId().equals(FixedColorPresets.DEFAULT_ID)
+        && !c.isSheetPresetReversed() && !c.isSheetMonetColor(),"empty preferences changed original color defaults");
+    check(c.isSheetLiquidGlass() && c.getSheetMarginLeft()==0 && c.getSheetMarginRight()==0,
+        "original sheet material or margin defaults changed");
+    p.values.put(LEGACY_MAIN_MONET_KEY,true);
     p.values.put(Constants.KEY_SHEET_MONET_COLOR,true);
-    check(!c.isThemePresetEnabled() && c.getThemePresetId().equals(FixedColorPresets.DEFAULT_ID)
-        && !c.isThemePresetReversed(),"missing main preset keys changed legacy defaults");
-    check(c.isThemeMonetEnabled(),"legacy main Monet preference was not preserved");
     check(!c.isSheetPresetEnabled() && c.getSheetPresetId().equals(FixedColorPresets.DEFAULT_ID)
         && !c.isSheetPresetReversed(),"missing sheet preset keys changed legacy defaults");
     check(c.isSheetMonetColor(),"legacy sheet Monet preference was not preserved");
 
-    p.values.put(Constants.KEY_THEME_PRESET_ENABLED,true);
     p.values.put(Constants.KEY_SHEET_PRESET_ENABLED,true);
-    check(!c.isThemeMonetEnabled() && !c.isSheetMonetColor(),"enabled presets must win when stored raw Monet flags conflict");
+    check(!c.isSheetMonetColor(),"enabled sheet preset must win when stored raw Monet flags conflict");
+    check(p.getBoolean(LEGACY_MAIN_MONET_KEY,false),"sheet source conflict changed original main Monet preference");
+    p.values.put(Constants.KEY_SHEET_PRESET_ID,"unknown-legacy-id");
+    check(c.getSheetPresetId().equals(FixedColorPresets.DEFAULT_ID),"unknown stored sheet id must fall back to default");
+    check(p.commits.isEmpty(),"reading defaults/legacy sources unexpectedly wrote preferences");
+  }
+
+  private static void cardBackgroundCase(String id,boolean reversed,boolean presetEnabled,
+      boolean dark,boolean liquid,int alpha,int rgb,int left,int right,float density) {
+    MemoryPreferences p=new MemoryPreferences(); ConfigStore cfg=new ConfigStore(p);
+    p.values.put(Constants.KEY_SHEET_PRESET_ID,id);
+    p.values.put(Constants.KEY_SHEET_PRESET_REVERSED,reversed);
+    p.values.put(Constants.KEY_SHEET_PRESET_ENABLED,presetEnabled);
+    p.values.put(Constants.KEY_SHEET_LIQUID_GLASS,liquid);
+    p.values.put(Constants.KEY_SHEET_MARGIN_LEFT,left);
+    p.values.put(Constants.KEY_SHEET_MARGIN_RIGHT,right);
+    p.values.put(LEGACY_MAIN_MONET_KEY,true);
+    Map<String,Object> before=snapshot(p);
+    CardProbe probe=new CardProbe(); probe.isDarkMode=dark;
+    probe.resources.metrics.density=density;
+    int cardColor=(alpha<<24)|(rgb&0xFFFFFF), borderColor=0x6E91A4B7;
+    MonetThemeHelper.Palette palette=new MonetThemeHelper.Palette(cardColor,borderColor);
+    String label=id+" reversed="+reversed+" preset="+presetEnabled+" dark="+dark
+        +" liquid="+liquid+" alpha="+alpha+" rgb="+Integer.toHexString(rgb)
+        +" margins="+left+","+right+" density="+density;
+    Drawable result=probe.buildCardBackground(cfg,palette);
+    check(result instanceof GradientDrawable,label+" drawable type changed");
+    GradientDrawable drawable=(GradientDrawable)result;
+    check(drawable.shape==GradientDrawable.RECTANGLE,label+" shape changed");
+    equal(drawable.strokeColor,borderColor,label+" border color/alpha changed");
+    check(drawable.strokeWidth==(int)(density+0.5f),label+" 1dp stroke width changed");
+    float top=(int)(24*density+0.5f), bottomLeft=left>0?top:0f, bottomRight=right>0?top:0f;
+    check(Arrays.equals(drawable.radii,new float[]{top,top,top,top,bottomRight,bottomRight,bottomLeft,bottomLeft}),
+        label+" 24dp/top and margin-dependent bottom corners changed");
+    if (!liquid) {
+      check(drawable.colors==null && drawable.orientation==null && drawable.solidColorSet,
+          label+" classic card must remain a solid fill");
+      equal(drawable.solidColor,cardColor,label+" classic card background/alpha changed");
+    } else {
+      check(!drawable.solidColorSet && drawable.orientation==GradientDrawable.Orientation.TOP_BOTTOM,
+          label+" liquid card orientation/fill changed");
+      check(drawable.colors!=null && drawable.colors.length==3,label+" gradient stop count changed");
+      equal(drawable.colors[1],cardColor,label+" middle gradient stop/alpha changed");
+      int r=(rgb>>>16)&255, g=(rgb>>>8)&255, b=rgb&255;
+      if (dark) {
+        equal(drawable.colors[0],Color.argb(Math.min(255,(int)(alpha*1.18f)),
+            Math.min(255,r+45),Math.min(255,g+52),Math.min(255,b+75)),label+" old dark highlight formula changed");
+        equal(drawable.colors[2],Color.argb((int)(alpha*0.90f),Math.max(0,r-4),
+            Math.max(0,g-4),Math.max(0,b-4)),label+" old dark bottom formula changed");
+      } else {
+        FixedColorPresets.Preset preset=FixedColorPresets.get(id);
+        int secondPreviewColor=reversed?preset.startColor:preset.endColor;
+        int highlightRgb=presetEnabled?secondPreviewColor:0xFFFFFFFF;
+        equal(drawable.colors[0]&0xFFFFFF,highlightRgb&0xFFFFFF,
+            label+(presetEnabled?" top RGB must equal preview second endpoint":" non-preset top must stay white"));
+        equal(drawable.colors[0]>>>24,Math.min(255,(int)(alpha*1.10f)),label+" original light top alpha changed");
+        equal(drawable.colors[2],Color.argb((int)(alpha*0.88f),Math.max(0,r-8),
+            Math.max(0,g-8),Math.max(0,b-6)),label+" original light bottom formula changed");
+      }
+    }
+    equal(palette.cardBgColor,cardColor,label+" palette card color changed");
+    equal(palette.borderColor,borderColor,label+" palette border color changed");
+    check(p.commits.isEmpty() && snapshot(p).equals(before),label+" background construction wrote preferences");
+  }
+
+  private static int productionCardBackgrounds() {
+    int cases=0;
+    // Include low/high channels to exercise clamp boundaries, plus actual preset
+    // card surfaces; inspect recorded calls rather than duplicating the renderer.
+    for(FixedColorPresets.Preset preset:FixedColorPresets.all())
+      for(boolean reversed:new boolean[]{false,true})
+        for(boolean enabled:new boolean[]{false,true})
+          for(boolean dark:new boolean[]{false,true})
+            for(boolean liquid:new boolean[]{false,true})
+              for(int alpha:new int[]{0,1,128,231,255})
+                for(int rgb:new int[]{0x03405A,0xF4FBFE,FixedColorPresets.resolve(preset.id,reversed).cardColor&0xFFFFFF})
+                  for(int[] margins:new int[][]{{0,0},{6,0},{0,8},{6,8}})
+                    for(float density:new float[]{1f,2.625f}) {
+                      cardBackgroundCase(preset.id,reversed,enabled,dark,liquid,alpha,rgb,margins[0],margins[1],density);
+                      cases++;
+                    }
+    for(boolean reversed:new boolean[]{false,true}) {
+      cardBackgroundCase("unknown-legacy-id",reversed,true,false,true,128,0xEBF4FF,0,0,1f);
+      cases++;
+    }
+    check(cases==13442,"card matrix lost coverage: "+cases);
+    return cases;
   }
 
   public static void main(String[] args) throws Exception {
     palettesAndCache();
-    mainThemeTransactionsAndIsolation();
     sheetTransactionsAndIsolation();
     legacyDefaultsAndRawConflict();
-    System.out.println("Color preset regression tests passed (production Java methods + XML visibility/ID checks; JVM only).");
+    int cardCases=productionCardBackgrounds();
+    System.out.println("Color preset regressions passed: 7 production palettes / 14 contrast directions; "
+        +"sheet atomic config, legacy defaults/main Monet isolation; "+cardCases+" production card method cases; "
+        +"main Monet XML/API removal + 70% light glass / unchanged dark glass / 400dp Aurora checks (JVM only, no Android rendering).");
   }
 }
 '''
 
 
 def main():
-    verify_color_source_controls()
     presets_source = PRESETS.read_text(encoding="utf-8")
     config_source = CONFIG.read_text(encoding="utf-8")
     constants_source = CONSTANTS.read_text(encoding="utf-8")
+    verify_main_theme_and_resources(config_source, constants_source)
     methods = "\n".join(extract_method(config_source, name) for name in CONFIG_METHODS)
+    sheet_source = SHEET.read_text(encoding="utf-8")
+    card_methods = "\n".join(extract_method(sheet_source, name) for name in
+                             ("buildCardBackground", "calculateCardCornerRadii", "dpToPx"))
     constants_class = ("package com.deepseekharness.app.util;\npublic final class Constants {\n" +
                        extract_constants(constants_source, KEYS) + "\n}\n")
     java_test = JAVA_TEST.replace("/* EXTRACTED_CONFIG_METHODS */", methods)
+    java_test = java_test.replace("/* EXTRACTED_CARD_METHODS */", card_methods)
 
     with tempfile.TemporaryDirectory(prefix="dsha-color-presets-") as tmp:
         base = Path(tmp)

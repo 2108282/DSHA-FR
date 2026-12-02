@@ -87,7 +87,7 @@ public class ModernSegmentedView extends View {
 
         // 莫奈取色自适应跟随
         try {
-            if (!ThemeController.isDark(getContext()) && ThemeController.isColorPaletteEnabled(getContext())) {
+            if (!ThemeController.isDark(getContext()) && ThemeController.isMonetEnabled(getContext())) {
                 colorPrimary = MonetEngine.resolveCurrentPalette(getContext()).primaryColor;
             }
         } catch (Throwable ignored) {}

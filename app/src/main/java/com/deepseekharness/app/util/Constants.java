@@ -121,11 +121,6 @@ public final class Constants {
     public static final String KEY_PERSISTENT_NOTIFICATION = "persistent_notification";
     /** Toast 弹窗通知开关。 */
     public static final String KEY_TOAST_NOTIFICATION = "toast_notification";
-    /** Main application colour sources; keep the historical Monet key for upgrades. */
-    public static final String KEY_THEME_MONET_COLOR = "theme_monet_extracted";
-    public static final String KEY_THEME_PRESET_ENABLED = "theme_preset_enabled";
-    public static final String KEY_THEME_PRESET_ID = "theme_preset_id";
-    public static final String KEY_THEME_PRESET_REVERSED = "theme_preset_reversed";
     /** 快捷抽屉纯净模式开关（标准实体浏览器窗口，无毛玻璃与透明变色特效）。 */
     public static final String KEY_SHEET_PURE_MODE = "sheet_pure_mode";
     /** 快捷抽屉反色开关（独立深色反色，与主应用黑夜白天按钮完全分离）。 */
