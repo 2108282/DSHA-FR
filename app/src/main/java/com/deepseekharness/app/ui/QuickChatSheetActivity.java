@@ -684,6 +684,12 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[] { topHighlightColor, cardBgColor, bottomClearColor }
         );
+        if (!isDarkMode && cfg.isSheetPresetEnabled()) {
+            // 沿用极光的右上角径向扩散，保留核心、过渡、外围三个色阶及原透明度。
+            liquidBody.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+            liquidBody.setGradientCenter(1.0f, 0.0f);
+            liquidBody.setGradientRadius(dpToPx(400));
+        }
         liquidBody.setShape(GradientDrawable.RECTANGLE);
         liquidBody.setCornerRadii(radii);
         liquidBody.setStroke(dpToPx(1), borderColor);

@@ -265,8 +265,12 @@ public final class ColorPresetRegression {
   private static class Drawable {}
   private static final class GradientDrawable extends Drawable {
     static final int RECTANGLE=0;
+    static final int LINEAR_GRADIENT=0, RADIAL_GRADIENT=1;
     enum Orientation { TOP_BOTTOM }
     int shape=-1, solidColor, strokeWidth=-1, strokeColor;
+    int gradientType=LINEAR_GRADIENT;
+    float centerX,centerY,gradientRadius;
+    boolean centerSet,radiusSet;
     boolean solidColorSet;
     int[] colors;
     float[] radii;
@@ -277,6 +281,9 @@ public final class ColorPresetRegression {
     void setCornerRadii(float[] value){radii=value.clone();}
     void setColor(int value){solidColor=value;solidColorSet=true;}
     void setStroke(int width,int color){strokeWidth=width;strokeColor=color;}
+    void setGradientType(int value){gradientType=value;}
+    void setGradientCenter(float x,float y){centerX=x;centerY=y;centerSet=true;}
+    void setGradientRadius(float value){gradientRadius=value;radiusSet=true;}
   }
   private static final class MonetThemeHelper {
     private static final class Palette {
@@ -550,6 +557,15 @@ public final class ColorPresetRegression {
     float top=(int)(24*density+0.5f), bottomLeft=left>0?top:0f, bottomRight=right>0?top:0f;
     check(Arrays.equals(drawable.radii,new float[]{top,top,top,top,bottomRight,bottomRight,bottomLeft,bottomLeft}),
         label+" 24dp/top and margin-dependent bottom corners changed");
+    boolean aurora=presetEnabled && !dark && liquid;
+    equal(drawable.gradientType,aurora?GradientDrawable.RADIAL_GRADIENT:GradientDrawable.LINEAR_GRADIENT,
+        label+" only light preset material may use radial Aurora");
+    check(drawable.centerSet==aurora && drawable.radiusSet==aurora,
+        label+" Aurora geometry leaked into dark/non-preset/classic mode");
+    if(aurora) {
+      check(drawable.centerX==1f && drawable.centerY==0f,label+" Aurora must radiate from the upper-right corner");
+      check(drawable.gradientRadius==(int)(400*density+0.5f),label+" Aurora radius must remain 400dp");
+    }
     if (!liquid) {
       check(drawable.colors==null && drawable.orientation==null && drawable.solidColorSet,
           label+" classic card must remain a solid fill");
@@ -611,6 +627,7 @@ public final class ColorPresetRegression {
     System.out.println("Color preset regressions passed: 15 production palettes / 30 contrast directions / 60 material caches; "
         +"sheet atomic config, legacy defaults/main Monet isolation; "+cardCases+" production card method cases; "
         +"first/second source separation + guarded dark endpoints + full RGB gradient contrast; "
+        +"three-stop upper-right 400dp preset Aurora / unchanged classic, dark and non-preset materials; "
         +"main Monet XML/API removal + 70% light glass / unchanged dark glass / 400dp Aurora checks (JVM only, no Android rendering).");
   }
 }
