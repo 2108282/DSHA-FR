@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 
 import com.deepseekharness.app.data.KeyVault;
 import com.deepseekharness.app.util.Constants;
+import com.deepseekharness.app.ui.FixedColorPresets;
 
 /**
  * 配置的唯一读写入口：SharedPreferences + Keystore 加密的 API key。
@@ -252,7 +253,72 @@ public class ConfigStore {
         com.deepseekharness.app.util.ToastHelper.syncEnabled(enabled);
     }
 
+    // Main theme and quick sheet share the renderer, never the source selection.
+    // Change the mutually exclusive flags in one editor transaction; turning a preset
+    // off deliberately leaves Monet off until the user explicitly enables it again.
+    public boolean isThemePresetEnabled() {
+        return prefs.getBoolean(Constants.KEY_THEME_PRESET_ENABLED, false);
+    }
+
+    public void setThemePresetEnabled(boolean enabled) {
+        SharedPreferences.Editor editor = prefs.edit().putBoolean(Constants.KEY_THEME_PRESET_ENABLED, enabled);
+        if (enabled) editor.putBoolean(Constants.KEY_THEME_MONET_COLOR, false);
+        editor.apply();
+    }
+
+    public boolean isThemeMonetEnabled() {
+        return !isThemePresetEnabled() && prefs.getBoolean(Constants.KEY_THEME_MONET_COLOR, false);
+    }
+
+    public void setThemeMonetEnabled(boolean enabled) {
+        SharedPreferences.Editor editor = prefs.edit().putBoolean(Constants.KEY_THEME_MONET_COLOR, enabled);
+        if (enabled) editor.putBoolean(Constants.KEY_THEME_PRESET_ENABLED, false);
+        editor.apply();
+    }
+
+    public String getThemePresetId() {
+        return FixedColorPresets.get(prefs.getString(Constants.KEY_THEME_PRESET_ID, FixedColorPresets.DEFAULT_ID)).id;
+    }
+
+    public void setThemePresetId(String id) {
+        prefs.edit().putString(Constants.KEY_THEME_PRESET_ID, FixedColorPresets.get(id).id).apply();
+    }
+
+    public boolean isThemePresetReversed() {
+        return prefs.getBoolean(Constants.KEY_THEME_PRESET_REVERSED, false);
+    }
+
+    public void setThemePresetReversed(boolean reversed) {
+        prefs.edit().putBoolean(Constants.KEY_THEME_PRESET_REVERSED, reversed).apply();
+    }
+
     // ================= 快捷抽屉纯净模式与特效开关 =================
+
+    public boolean isSheetPresetEnabled() {
+        return prefs.getBoolean(Constants.KEY_SHEET_PRESET_ENABLED, false);
+    }
+
+    public void setSheetPresetEnabled(boolean enabled) {
+        SharedPreferences.Editor editor = prefs.edit().putBoolean(Constants.KEY_SHEET_PRESET_ENABLED, enabled);
+        if (enabled) editor.putBoolean(Constants.KEY_SHEET_MONET_COLOR, false);
+        editor.apply();
+    }
+
+    public String getSheetPresetId() {
+        return FixedColorPresets.get(prefs.getString(Constants.KEY_SHEET_PRESET_ID, FixedColorPresets.DEFAULT_ID)).id;
+    }
+
+    public void setSheetPresetId(String id) {
+        prefs.edit().putString(Constants.KEY_SHEET_PRESET_ID, FixedColorPresets.get(id).id).apply();
+    }
+
+    public boolean isSheetPresetReversed() {
+        return prefs.getBoolean(Constants.KEY_SHEET_PRESET_REVERSED, false);
+    }
+
+    public void setSheetPresetReversed(boolean reversed) {
+        prefs.edit().putBoolean(Constants.KEY_SHEET_PRESET_REVERSED, reversed).apply();
+    }
 
     public boolean isSheetPureMode() {
         return prefs.getBoolean(Constants.KEY_SHEET_PURE_MODE, false);
@@ -271,11 +337,13 @@ public class ConfigStore {
     }
 
     public boolean isSheetMonetColor() {
-        return prefs.getBoolean(Constants.KEY_SHEET_MONET_COLOR, false);
+        return !isSheetPresetEnabled() && prefs.getBoolean(Constants.KEY_SHEET_MONET_COLOR, false);
     }
 
     public void setSheetMonetColor(boolean enabled) {
-        prefs.edit().putBoolean(Constants.KEY_SHEET_MONET_COLOR, enabled).apply();
+        SharedPreferences.Editor editor = prefs.edit().putBoolean(Constants.KEY_SHEET_MONET_COLOR, enabled);
+        if (enabled) editor.putBoolean(Constants.KEY_SHEET_PRESET_ENABLED, false);
+        editor.apply();
     }
 
     public boolean isSheetMonetInvert() {

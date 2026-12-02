@@ -91,7 +91,7 @@ public class SheetSettingsFragment extends Fragment {
             pureModeToggle.setChecked(isPureMode, false, false);
             pureModeToggle.setOnCheckedChangeListener((toggle, isChecked) -> {
                 cfg.setSheetPureMode(isChecked);
-                updatePureModeStates(v, isChecked, cfg);
+                syncAppearanceStates(v, cfg);
                 com.deepseekharness.app.util.ToastHelper.show(requireContext(),
                         isChecked ? "已启用纯净模式（标准浏览器窗口样式）" : "已恢复特效模式（毛玻璃与动态材质）");
             });
@@ -116,10 +116,51 @@ public class SheetSettingsFragment extends Fragment {
             }
         }
 
-        // 2. 莫奈取色开关（DshaToggle 纯 Skia 自绘）
+        // 2. 预设配色与莫奈取色（两者由 ConfigStore 原子互斥）
+        DshaToggle presetToggle = v.findViewById(R.id.sheet_settings_preset_toggle);
+        View presetRow = v.findViewById(R.id.sheet_settings_preset_row);
+        View presetSelectionRow = v.findViewById(R.id.sheet_settings_preset_selection_row);
+        View presetInvertRow = v.findViewById(R.id.sheet_settings_preset_invert_row);
+        DshaToggle presetInvertToggle = v.findViewById(R.id.sheet_settings_preset_invert_toggle);
+
+        if (presetToggle != null) {
+            presetToggle.setChecked(cfg.isSheetPresetEnabled(), false, false);
+            presetToggle.setOnCheckedChangeListener((toggle, isChecked) -> {
+                cfg.setSheetPresetEnabled(isChecked);
+                syncAppearanceStates(v, cfg);
+                QuickChatSheetActivity.refreshThemeFromConfig(requireContext());
+                com.deepseekharness.app.util.ToastHelper.show(requireContext(),
+                        isChecked ? "预设配色已开启" : "预设配色已关闭（莫奈取色保持关闭）");
+            });
+            if (presetRow != null) {
+                presetRow.setOnClickListener(x -> presetToggle.toggle());
+            }
+        }
+
+        if (presetSelectionRow != null) {
+            presetSelectionRow.setOnClickListener(anchor -> PresetColorPicker.show(
+                    requireContext(), anchor, cfg.getSheetPresetId(), cfg.isSheetPresetReversed(), selectedId -> {
+                        cfg.setSheetPresetId(selectedId);
+                        updatePresetPreview(v, cfg);
+                        QuickChatSheetActivity.refreshThemeFromConfig(requireContext());
+                    }));
+        }
+
+        if (presetInvertToggle != null) {
+            presetInvertToggle.setChecked(cfg.isSheetPresetReversed(), false, false);
+            presetInvertToggle.setOnCheckedChangeListener((toggle, isChecked) -> {
+                cfg.setSheetPresetReversed(isChecked);
+                updatePresetPreview(v, cfg);
+                QuickChatSheetActivity.refreshThemeFromConfig(requireContext());
+            });
+            if (presetInvertRow != null) {
+                presetInvertRow.setOnClickListener(x -> presetInvertToggle.toggle());
+            }
+        }
+        updatePresetPreview(v, cfg);
+
+        // 2.1 莫奈取色开关（DshaToggle 纯 Skia 自绘）
         DshaToggle monetToggle = v.findViewById(R.id.sheet_settings_monet_toggle);
-        View monetOptionsContainer = v.findViewById(R.id.sheet_settings_monet_options_container);
-        View monetOptionsLabel = v.findViewById(R.id.sheet_settings_monet_options_label);
         View monetInvertRow = v.findViewById(R.id.sheet_settings_monet_invert_row);
         View monetInvertDivider = v.findViewById(R.id.sheet_settings_monet_invert_divider);
         DshaToggle monetInvertToggle = v.findViewById(R.id.sheet_settings_monet_invert_toggle);
@@ -128,22 +169,9 @@ public class SheetSettingsFragment extends Fragment {
         specValue = v.findViewById(R.id.sheet_settings_color_spec_value);
 
         boolean monetEnabled = cfg.isSheetMonetColor();
-        if (monetOptionsContainer != null) {
-            monetOptionsContainer.setVisibility(monetEnabled ? View.VISIBLE : View.GONE);
-        }
-        if (monetOptionsLabel != null) {
-            monetOptionsLabel.setVisibility(monetEnabled ? View.VISIBLE : View.GONE);
-        }
-        if (monetInvertRow != null) {
-            monetInvertRow.setVisibility(monetEnabled ? View.VISIBLE : View.GONE);
-        }
-        if (monetInvertDivider != null) {
-            monetInvertDivider.setVisibility(monetEnabled ? View.VISIBLE : View.GONE);
-        }
-
-        int seedColor = MonetThemeHelper.getWallpaperSeedColor(requireContext());
-        if (styleDots != null) {
-            updatePaletteStyleDots(styleDots, cfg.getSheetPaletteStyle(), seedColor);
+        if (styleDots != null && monetEnabled && !cfg.isSheetPureMode()) {
+            updatePaletteStyleDots(styleDots, cfg.getSheetPaletteStyle(),
+                    MonetThemeHelper.getWallpaperSeedColor(requireContext()));
         }
 
         if (styleValue != null) {
@@ -157,20 +185,14 @@ public class SheetSettingsFragment extends Fragment {
             monetToggle.setChecked(monetEnabled, false, false);
             monetToggle.setOnCheckedChangeListener((toggle, isChecked) -> {
                 cfg.setSheetMonetColor(isChecked);
-                if (monetOptionsContainer != null) {
-                    monetOptionsContainer.setVisibility(isChecked ? View.VISIBLE : View.GONE);
-                }
-                if (monetOptionsLabel != null) {
-                    monetOptionsLabel.setVisibility(isChecked ? View.VISIBLE : View.GONE);
-                }
-                if (monetInvertRow != null) {
-                    monetInvertRow.setVisibility(isChecked ? View.VISIBLE : View.GONE);
-                }
-                if (monetInvertDivider != null) {
-                    monetInvertDivider.setVisibility(isChecked ? View.VISIBLE : View.GONE);
-                }
+                syncAppearanceStates(v, cfg);
                 MonetThemeHelper.clearCache(requireContext());
                 QuickChatSheetActivity.refreshThemeFromConfig(requireContext());
+                if (isChecked && styleDots != null && !cfg.isSheetPureMode()) {
+                    // 清除旧缓存后再更新预览，与抽屉读取同一壁纸种子；预设路径不读取壁纸。
+                    updatePaletteStyleDots(styleDots, cfg.getSheetPaletteStyle(),
+                            MonetThemeHelper.getWallpaperSeedColor(requireContext()));
+                }
                 MonetEngine.applyToViewTree(v, MonetEngine.resolveCurrentPalette(requireContext()));
                 com.deepseekharness.app.util.ToastHelper.show(requireContext(),
                         isChecked ? "莫奈取色已开启（跟随系统壁纸调色，仅浅色生效）" : "莫奈取色已关闭（恢复经典浅色）");
@@ -186,8 +208,9 @@ public class SheetSettingsFragment extends Fragment {
             monetInvertToggle.setChecked(cfg.isSheetMonetInvert(), false, false);
             monetInvertToggle.setOnCheckedChangeListener((toggle, isChecked) -> {
                 cfg.setSheetMonetInvert(isChecked);
-                if (styleDots != null) {
-                    updatePaletteStyleDots(styleDots, cfg.getSheetPaletteStyle(), seedColor);
+                if (styleDots != null && cfg.isSheetMonetColor() && !cfg.isSheetPureMode()) {
+                    updatePaletteStyleDots(styleDots, cfg.getSheetPaletteStyle(),
+                            MonetThemeHelper.getWallpaperSeedColor(requireContext()));
                 }
                 MonetThemeHelper.clearCache(requireContext());
                 QuickChatSheetActivity.refreshThemeFromConfig(requireContext());
@@ -374,18 +397,36 @@ public class SheetSettingsFragment extends Fragment {
         MonetEngine.PaletteInfo palette = MonetEngine.resolveCurrentPalette(requireContext());
         MonetEngine.applyToViewTree(v, palette);
 
-        // 初始化纯净模式下的置灰禁用状态
-        updatePureModeStates(v, isPureMode, cfg);
+        // 初始化纯净模式、预设配色与莫奈取色的整组可见性
+        syncAppearanceStates(v, cfg);
 
         return v;
     }
 
     /**
-     * 纯净模式联动控制：开启纯净模式时，反色、莫奈、渐变材质、背景压暗与不透明度等设置项直接完全折叠收起（View.GONE）
+     * 统一同步抽屉外观分组可见性：纯净模式、预设配色与莫奈取色保持互斥且不留空分隔线。
      */
-    private void updatePureModeStates(View v, boolean isPureMode, ConfigStore cfg) {
+    private void syncAppearanceStates(View v, ConfigStore cfg) {
         if (v == null) return;
+        boolean isPureMode = cfg.isSheetPureMode();
+        boolean presetEnabled = cfg.isSheetPresetEnabled();
+        boolean monetEnabled = !presetEnabled && cfg.isSheetMonetColor();
         int visibility = isPureMode ? View.GONE : View.VISIBLE;
+
+        DshaToggle pureToggle = v.findViewById(R.id.sheet_settings_pure_mode_toggle);
+        if (pureToggle != null) pureToggle.setChecked(isPureMode, false, false);
+        DshaToggle presetToggle = v.findViewById(R.id.sheet_settings_preset_toggle);
+        if (presetToggle != null) presetToggle.setChecked(presetEnabled, false, false);
+        DshaToggle monetToggle = v.findViewById(R.id.sheet_settings_monet_toggle);
+        if (monetToggle != null) monetToggle.setChecked(monetEnabled, false, false);
+        DshaToggle presetInvertToggle = v.findViewById(R.id.sheet_settings_preset_invert_toggle);
+        if (presetInvertToggle != null) {
+            presetInvertToggle.setChecked(cfg.isSheetPresetReversed(), false, false);
+        }
+        DshaToggle monetInvertToggle = v.findViewById(R.id.sheet_settings_monet_invert_toggle);
+        if (monetInvertToggle != null) {
+            monetInvertToggle.setChecked(cfg.isSheetMonetInvert(), false, false);
+        }
 
         // 主题样式整组折叠，避免留下空卡片、标题或分割线。
         View themeStyleContainer = v.findViewById(R.id.sheet_settings_theme_style_container);
@@ -393,18 +434,41 @@ public class SheetSettingsFragment extends Fragment {
         if (themeStyleContainer != null) themeStyleContainer.setVisibility(visibility);
         if (themeStyleLabel != null) themeStyleLabel.setVisibility(visibility);
 
+        // 预设配色入口始终与主题样式卡片同组；开启后显示自己的双色与取反卡片。
+        View presetOptionsContainer = v.findViewById(R.id.sheet_settings_preset_options_container);
+        View presetOptionsLabel = v.findViewById(R.id.sheet_settings_preset_options_label);
+        View presetInvertDivider = v.findViewById(R.id.sheet_settings_preset_invert_divider);
+        if (presetOptionsContainer != null) {
+            presetOptionsContainer.setVisibility(!isPureMode && presetEnabled ? View.VISIBLE : View.GONE);
+        }
+        if (presetOptionsLabel != null) {
+            presetOptionsLabel.setVisibility(!isPureMode && presetEnabled ? View.VISIBLE : View.GONE);
+        }
+        if (presetInvertDivider != null) {
+            presetInvertDivider.setVisibility(!isPureMode && presetEnabled ? View.VISIBLE : View.GONE);
+        }
+
+        // 预设开启时隐藏整个莫奈入口，关闭预设后只恢复入口本身，不自动打开莫奈。
+        View presetRow = v.findViewById(R.id.sheet_settings_preset_row);
+        View presetDivider = v.findViewById(R.id.sheet_settings_preset_divider);
+        View monetRow = v.findViewById(R.id.sheet_settings_monet_row);
+        View monetDivider = v.findViewById(R.id.sheet_settings_monet_divider);
+        if (presetRow != null) presetRow.setVisibility(visibility);
+        if (presetDivider != null) presetDivider.setVisibility(visibility);
+        if (monetRow != null) monetRow.setVisibility(!isPureMode && !presetEnabled ? View.VISIBLE : View.GONE);
+        if (monetDivider != null) monetDivider.setVisibility(!isPureMode && !presetEnabled ? View.VISIBLE : View.GONE);
+
         // 莫奈二级选项卡片与标签
         View monetOptionsContainer = v.findViewById(R.id.sheet_settings_monet_options_container);
         View monetOptionsLabel = v.findViewById(R.id.sheet_settings_monet_options_label);
         View monetInvertRow = v.findViewById(R.id.sheet_settings_monet_invert_row);
         View monetInvertDivider = v.findViewById(R.id.sheet_settings_monet_invert_divider);
-        if (isPureMode) {
+        if (isPureMode || presetEnabled) {
             if (monetOptionsContainer != null) monetOptionsContainer.setVisibility(View.GONE);
             if (monetOptionsLabel != null) monetOptionsLabel.setVisibility(View.GONE);
             if (monetInvertRow != null) monetInvertRow.setVisibility(View.GONE);
             if (monetInvertDivider != null) monetInvertDivider.setVisibility(View.GONE);
         } else {
-            boolean monetEnabled = cfg.isSheetMonetColor();
             if (monetOptionsContainer != null) monetOptionsContainer.setVisibility(monetEnabled ? View.VISIBLE : View.GONE);
             if (monetOptionsLabel != null) monetOptionsLabel.setVisibility(monetEnabled ? View.VISIBLE : View.GONE);
             if (monetInvertRow != null) monetInvertRow.setVisibility(monetEnabled ? View.VISIBLE : View.GONE);
@@ -422,6 +486,23 @@ public class SheetSettingsFragment extends Fragment {
         View opacityContainer = v.findViewById(R.id.sheet_settings_opacity_container);
         if (opacityLabel != null) opacityLabel.setVisibility(visibility);
         if (opacityContainer != null) opacityContainer.setVisibility(visibility);
+
+        View presetInvertOptionsRow = v.findViewById(R.id.sheet_settings_preset_invert_row);
+        if (presetInvertOptionsRow != null) {
+            presetInvertOptionsRow.setVisibility(!isPureMode && presetEnabled ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void updatePresetPreview(View v, ConfigStore cfg) {
+        if (v == null || cfg == null) return;
+        TextView presetValue = v.findViewById(R.id.sheet_settings_preset_value);
+        if (presetValue != null) {
+            presetValue.setText(FixedColorPresets.get(cfg.getSheetPresetId()).name);
+        }
+        LinearLayout presetPreview = v.findViewById(R.id.sheet_settings_preset_preview);
+        if (presetPreview != null) {
+            PresetColorPicker.updatePreview(presetPreview, cfg.getSheetPresetId(), cfg.isSheetPresetReversed());
+        }
     }
 
     @Override
@@ -436,6 +517,9 @@ public class SheetSettingsFragment extends Fragment {
             chromiumFlagsToggle.setChecked(enabled, false, false);
         }
         if (getView() != null) {
+            ConfigStore cfg = new ConfigStore(requireContext());
+            syncAppearanceStates(getView(), cfg);
+            updatePresetPreview(getView(), cfg);
             MonetEngine.applyToViewTree(getView(), MonetEngine.resolveCurrentPalette(requireContext()));
         }
     }

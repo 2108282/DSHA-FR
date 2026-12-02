@@ -20,8 +20,8 @@ import com.deepseekharness.app.ui.MonetThemeHelper;
 import com.google.android.material.bottomnavigation.BottomNavigationView;
 
 /**
- * 莫奈全景取色与极光动态演色引擎:
- * 1. 严格约束: 仅在白天模式 (!isDark) 且开启莫奈取色时生效; 黑夜模式坚决维持冷靛深蓝灰黑不变。
+ * 莫奈与固定双色共用的取色、极光动态演色引擎:
+ * 1. 严格约束: 仅在白天模式 (!isDark) 且启用一种配色来源时生效; 黑夜模式维持冷靛深蓝灰黑不变。
  * 2. 覆盖范围: 完整采纳莫奈 3 色体系，全面覆盖所有深色主按钮、浅色次级胶囊、图标前景与极光漫射背景。
  * 3. 闭环支持: 关闭时 100% 彻底还原默认原色; 切页面/切 Tab 全程生命周期自动跟随，永不失效。
  */
@@ -38,6 +38,7 @@ public final class MonetEngine {
     private MonetEngine() { }
 
     public static final class PaletteInfo {
+        // Compatibility flag for existing consumers: active for Monet OR fixed presets.
         public final boolean isMonetActive;
         public final int primaryColor;       // 色彩 1: 深色主强调色
         public final int containerColor;     // 色彩 2: 浅色容器色
@@ -62,6 +63,13 @@ public final class MonetEngine {
         if (dark) {
             // 黑夜模式坚决维持原有深色原色，不进行莫奈取色
             return new PaletteInfo(false, DEFAULT_PRIMARY_NIGHT, 0xFF243049, 0xFF7DA7F4, 0xFF10141B);
+        }
+
+        com.deepseekharness.app.core.ConfigStore cfg = new com.deepseekharness.app.core.ConfigStore(context);
+        if (cfg.isThemePresetEnabled()) {
+            FixedColorPresets.Colors colors = FixedColorPresets.resolve(cfg.getThemePresetId(), cfg.isThemePresetReversed());
+            return new PaletteInfo(true, colors.primaryColor, colors.containerColor, colors.primaryColor,
+                    ColorUtils.blendARGB(DEFAULT_SURFACE_DAY, colors.primaryColor, 0.02f));
         }
 
         boolean monetEnabled = ThemeController.isMonetEnabled(context);

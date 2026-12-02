@@ -274,6 +274,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
     private boolean isDarkMode = false;
     private boolean isMonetColor = false;
     private boolean isMonetInvert = false;
+    private String appliedPresetKey = "";
     private static volatile QuickChatSheetActivity sCurrentInstance;
 
     private float initialTouchY = 0f;
@@ -710,6 +711,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         com.deepseekharness.app.core.ConfigStore cfg = new com.deepseekharness.app.core.ConfigStore(this);
         int opacity = isDarkMode ? cfg.getSheetOpacityNight() : cfg.getSheetOpacityDay();
         MonetThemeHelper.Palette palette = MonetThemeHelper.resolve(this, isDarkMode, cfg.isSheetMonetColor(), opacity);
+        appliedPresetKey = sheetPresetKey(cfg);
         int cardBgColor = palette.cardBgColor;
         int textColor = palette.textColor;
         int lineColor = palette.lineColor;
@@ -2287,7 +2289,12 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         }
     }
 
-    /** 设置页「抽屉反色开关」与「莫奈取色开关」变动时即时刷新活动中的抽屉及缓存的 WebView */
+    private static String sheetPresetKey(ConfigStore cfg) {
+        return cfg.isSheetPresetEnabled()
+                ? cfg.getSheetPresetId() + ":" + cfg.isSheetPresetReversed() : "none";
+    }
+
+    /** 设置页的反色、莫奈或预设变动时，复用同一通道刷新原生抽屉及缓存 WebView。 */
     public static void refreshThemeFromConfig(Context context) {
         if (context == null) return;
         MonetThemeHelper.clearCache(context);
@@ -3315,10 +3322,12 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                 animateIn();
             }
         }
-        boolean dark = new ConfigStore(this).isSheetInvertColor();
-        boolean monet = new ConfigStore(this).isSheetMonetColor();
-        boolean monetInvert = new ConfigStore(this).isSheetMonetInvert();
-        if (dark != isDarkMode || monet != isMonetColor || monetInvert != isMonetInvert) {
+        ConfigStore appearance = new ConfigStore(this);
+        boolean dark = appearance.isSheetInvertColor();
+        boolean monet = appearance.isSheetMonetColor();
+        boolean monetInvert = appearance.isSheetMonetInvert();
+        if (dark != isDarkMode || monet != isMonetColor || monetInvert != isMonetInvert
+                || !sheetPresetKey(appearance).equals(appliedPresetKey)) {
             isDarkMode = dark;
             isMonetColor = monet;
             isMonetInvert = monetInvert;

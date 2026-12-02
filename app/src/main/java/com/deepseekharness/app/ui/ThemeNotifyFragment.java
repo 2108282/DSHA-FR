@@ -33,12 +33,13 @@ import java.util.Map;
 
 public final class ThemeNotifyFragment extends Fragment {
 
-    private static final String PREF_KEY_MONET = "theme_monet_extracted";
     private static final String PREF_KEY_MONET_INVERT = "theme_monet_inverted";
     private static final String PREF_KEY_PALETTE_STYLE = "theme_palette_style_selected";
 
     private TextView paletteStyleValueText;
     private LinearLayout paletteStyleDotsContainer;
+    private TextView presetColorValueText;
+    private LinearLayout presetColorPreview;
 
     @Nullable
     @Override
@@ -118,34 +119,61 @@ public final class ThemeNotifyFragment extends Fragment {
             styleRow.setOnClickListener(anchor -> showNotificationStyleDropdown(anchor, cfg, styleText));
         }
 
-        // ==================== 2. 莫奈取色开关（保存偏好并刷新当前 Activity 配色） ====================
+        // ==================== 2. 主题配色来源（预设与莫奈互斥） ====================
+        DshaToggle presetToggle = v.findViewById(R.id.theme_notify_toggle_preset);
+        View presetRow = v.findViewById(R.id.theme_notify_row_preset);
+        View presetSchemeRow = v.findViewById(R.id.theme_notify_row_preset_scheme);
+        DshaToggle presetReversedToggle = v.findViewById(R.id.theme_notify_toggle_preset_reversed);
+        View presetReversedRow = v.findViewById(R.id.theme_notify_row_preset_reversed);
+
+        presetColorValueText = v.findViewById(R.id.theme_notify_preset_value);
+        presetColorPreview = v.findViewById(R.id.theme_notify_preset_preview);
+
+        if (presetToggle != null) {
+            presetToggle.setOnCheckedChangeListener((btn, isChecked) -> {
+                // ConfigStore 负责原子互斥：启用 preset 时同时停用主应用莫奈。
+                cfg.setThemePresetEnabled(isChecked);
+                com.deepseekharness.app.util.ToastHelper.show(requireContext(),
+                        isChecked ? "已启用预设配色" : "已停用预设配色");
+                refreshColorSourceControls(v, cfg);
+                if (getActivity() != null) MonetEngine.applyToActivity(requireActivity());
+            });
+            if (presetRow != null) presetRow.setOnClickListener(x -> presetToggle.toggle());
+        }
+
+        if (presetSchemeRow != null) {
+            presetSchemeRow.setOnClickListener(anchor -> PresetColorPicker.show(
+                    requireContext(), anchor, cfg.getThemePresetId(), cfg.isThemePresetReversed(), id -> {
+                        cfg.setThemePresetId(id);
+                        refreshColorSourceControls(v, cfg);
+                        if (getActivity() != null) MonetEngine.applyToActivity(requireActivity());
+                    }));
+        }
+
+        if (presetReversedToggle != null) {
+            presetReversedToggle.setOnCheckedChangeListener((btn, isChecked) -> {
+                cfg.setThemePresetReversed(isChecked);
+                updatePresetPreview(cfg);
+                if (getActivity() != null) MonetEngine.applyToActivity(requireActivity());
+            });
+            if (presetReversedRow != null) {
+                presetReversedRow.setOnClickListener(x -> presetReversedToggle.toggle());
+            }
+        }
+
+        // ==================== 2.1 莫奈取色开关（保存偏好并刷新当前 Activity 配色） ====================
         DshaToggle monetToggle = v.findViewById(R.id.theme_notify_toggle_monet);
         View monetInvertRow = v.findViewById(R.id.theme_notify_row_monet_invert);
         View monetInvertDivider = v.findViewById(R.id.theme_notify_monet_invert_divider);
         DshaToggle monetInvertToggle = v.findViewById(R.id.theme_notify_toggle_monet_invert);
 
-        boolean monetEnabled = requireContext().getSharedPreferences(Constants.PREFS, Context.MODE_PRIVATE)
-                .getBoolean(PREF_KEY_MONET, false);
-        if (monetInvertRow != null) {
-            monetInvertRow.setVisibility(monetEnabled ? View.VISIBLE : View.GONE);
-        }
-        if (monetInvertDivider != null) {
-            monetInvertDivider.setVisibility(monetEnabled ? View.VISIBLE : View.GONE);
-        }
-
         if (monetToggle != null) {
-            monetToggle.setChecked(monetEnabled, false, false);
             monetToggle.setOnCheckedChangeListener((btn, isChecked) -> {
-                requireContext().getSharedPreferences(Constants.PREFS, Context.MODE_PRIVATE).edit()
-                        .putBoolean(PREF_KEY_MONET, isChecked).apply();
-                if (monetInvertRow != null) {
-                    monetInvertRow.setVisibility(isChecked ? View.VISIBLE : View.GONE);
-                }
-                if (monetInvertDivider != null) {
-                    monetInvertDivider.setVisibility(isChecked ? View.VISIBLE : View.GONE);
-                }
+                // ConfigStore 保证与预设配色互斥；不要直接写莫奈旧布尔键。
+                cfg.setThemeMonetEnabled(isChecked);
                 com.deepseekharness.app.util.ToastHelper.show(requireContext(),
                         isChecked ? "已启用莫奈动态取色" : "已停用莫奈动态取色");
+                refreshColorSourceControls(v, cfg);
                 if (getActivity() != null) {
                     MonetEngine.applyToActivity(requireActivity());
                 }
@@ -158,16 +186,15 @@ public final class ThemeNotifyFragment extends Fragment {
 
         // ==================== 2.5 莫奈取反独立卡片开关 ====================
         if (monetInvertToggle != null) {
-            boolean inverted = requireContext().getSharedPreferences(Constants.PREFS, Context.MODE_PRIVATE)
-                    .getBoolean(PREF_KEY_MONET_INVERT, false);
-            monetInvertToggle.setChecked(inverted, false, false);
             monetInvertToggle.setOnCheckedChangeListener((btn, isChecked) -> {
                 requireContext().getSharedPreferences(Constants.PREFS, Context.MODE_PRIVATE).edit()
                         .putBoolean(PREF_KEY_MONET_INVERT, isChecked).apply();
                 String saved = requireContext().getSharedPreferences(Constants.PREFS, Context.MODE_PRIVATE)
                         .getString(PREF_KEY_PALETTE_STYLE, "tonal_spot");
-                int seed = MonetThemeHelper.getWallpaperSeedColor(requireContext());
-                updateDots(paletteStyleDotsContainer, saved, seed);
+                if (!cfg.isThemePresetEnabled()) {
+                    int seed = MonetThemeHelper.getWallpaperSeedColor(requireContext());
+                    updateDots(paletteStyleDotsContainer, saved, seed);
+                }
                 com.deepseekharness.app.util.ToastHelper.show(requireContext(),
                         isChecked ? "已启用莫奈三色倒序" : "已恢复莫奈三色正常顺序");
                 if (getActivity() != null) {
@@ -183,19 +210,12 @@ public final class ThemeNotifyFragment extends Fragment {
         paletteStyleValueText = v.findViewById(R.id.theme_notify_palette_style_value);
         paletteStyleDotsContainer = v.findViewById(R.id.theme_notify_palette_style_dots);
 
-        String savedStyle = requireContext().getSharedPreferences(Constants.PREFS, Context.MODE_PRIVATE)
-                .getString(PREF_KEY_PALETTE_STYLE, "tonal_spot");
-        int seedColor = MonetThemeHelper.getWallpaperSeedColor(requireContext());
-
-        if (paletteStyleValueText != null) {
-            paletteStyleValueText.setText(getStyleDisplayName(savedStyle));
-        }
-        updateDots(paletteStyleDotsContainer, savedStyle, seedColor);
-
         View paletteStyleRow = v.findViewById(R.id.theme_notify_row_palette_style);
         if (paletteStyleRow != null) {
             paletteStyleRow.setOnClickListener(anchor -> showPaletteStyleDropdown(anchor));
         }
+
+        refreshColorSourceControls(v, cfg);
 
         // ==================== 4. 启用悬浮栏开关 ====================
         DshaToggle floatingToggle = v.findViewById(R.id.theme_notify_toggle_floating);
@@ -219,6 +239,72 @@ public final class ThemeNotifyFragment extends Fragment {
         View floatingSettingsRow = v.findViewById(R.id.theme_notify_row_floating_settings);
         if (floatingSettingsRow != null) {
             floatingSettingsRow.setOnClickListener(x -> OverlayStyleDialog.show(requireActivity()));
+        }
+    }
+
+    /** 同步主题来源控件，preset 激活时不访问壁纸色并隐藏整套莫奈控件。 */
+    private void refreshColorSourceControls(@NonNull View root, @NonNull ConfigStore cfg) {
+        boolean presetEnabled = cfg.isThemePresetEnabled();
+        boolean monetEnabled = cfg.isThemeMonetEnabled();
+
+        DshaToggle presetToggle = root.findViewById(R.id.theme_notify_toggle_preset);
+        DshaToggle monetToggle = root.findViewById(R.id.theme_notify_toggle_monet);
+        DshaToggle monetInvertToggle = root.findViewById(R.id.theme_notify_toggle_monet_invert);
+        DshaToggle presetReversedToggle = root.findViewById(R.id.theme_notify_toggle_preset_reversed);
+        if (presetToggle != null) presetToggle.setChecked(presetEnabled, false, false);
+        if (monetToggle != null) monetToggle.setChecked(monetEnabled, false, false);
+        if (monetInvertToggle != null) {
+            boolean inverted = requireContext().getSharedPreferences(Constants.PREFS, Context.MODE_PRIVATE)
+                    .getBoolean(PREF_KEY_MONET_INVERT, false);
+            monetInvertToggle.setChecked(inverted, false, false);
+        }
+        if (presetReversedToggle != null) {
+            presetReversedToggle.setChecked(cfg.isThemePresetReversed(), false, false);
+        }
+
+        setVisibility(root, R.id.theme_notify_preset_divider, View.VISIBLE);
+        setVisibility(root, R.id.theme_notify_row_preset_scheme,
+                presetEnabled ? View.VISIBLE : View.GONE);
+        setVisibility(root, R.id.theme_notify_preset_scheme_divider,
+                presetEnabled ? View.VISIBLE : View.GONE);
+        setVisibility(root, R.id.theme_notify_row_preset_reversed,
+                presetEnabled ? View.VISIBLE : View.GONE);
+
+        setVisibility(root, R.id.theme_notify_row_monet,
+                presetEnabled ? View.GONE : View.VISIBLE);
+        boolean showMonetOptions = monetEnabled && !presetEnabled;
+        setVisibility(root, R.id.theme_notify_row_monet_invert,
+                showMonetOptions ? View.VISIBLE : View.GONE);
+        setVisibility(root, R.id.theme_notify_monet_invert_divider,
+                showMonetOptions ? View.VISIBLE : View.GONE);
+        setVisibility(root, R.id.theme_notify_palette_style_divider,
+                presetEnabled ? View.GONE : View.VISIBLE);
+        setVisibility(root, R.id.theme_notify_row_palette_style,
+                presetEnabled ? View.GONE : View.VISIBLE);
+
+        updatePresetPreview(cfg);
+        if (!presetEnabled) {
+            String savedStyle = requireContext().getSharedPreferences(Constants.PREFS, Context.MODE_PRIVATE)
+                    .getString(PREF_KEY_PALETTE_STYLE, "tonal_spot");
+            if (paletteStyleValueText != null) {
+                paletteStyleValueText.setText(getStyleDisplayName(savedStyle));
+            }
+            int seedColor = MonetThemeHelper.getWallpaperSeedColor(requireContext());
+            updateDots(paletteStyleDotsContainer, savedStyle, seedColor);
+        }
+    }
+
+    private void setVisibility(@NonNull View root, int viewId, int visibility) {
+        View view = root.findViewById(viewId);
+        if (view != null) view.setVisibility(visibility);
+    }
+
+    private void updatePresetPreview(@NonNull ConfigStore cfg) {
+        String presetId = cfg.getThemePresetId();
+        FixedColorPresets.Preset preset = FixedColorPresets.get(presetId);
+        if (presetColorValueText != null) presetColorValueText.setText(preset.name);
+        if (presetColorPreview != null) {
+            PresetColorPicker.updatePreview(presetColorPreview, presetId, cfg.isThemePresetReversed());
         }
     }
 
@@ -423,6 +509,11 @@ public final class ThemeNotifyFragment extends Fragment {
     @Override
     public void onResume() {
         super.onResume();
+        View root = getView();
+        if (root != null && isAdded()) {
+            refreshColorSourceControls(root, ConfigStore.get(requireContext()));
+            if (getActivity() != null) MonetEngine.applyToActivity(requireActivity());
+        }
         syncActivityTitle(true);
     }
 
@@ -431,6 +522,8 @@ public final class ThemeNotifyFragment extends Fragment {
         syncActivityTitle(false);
         paletteStyleValueText = null;
         paletteStyleDotsContainer = null;
+        presetColorValueText = null;
+        presetColorPreview = null;
         super.onDestroyView();
     }
 

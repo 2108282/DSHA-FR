@@ -284,6 +284,29 @@ public final class MonetThemeHelper {
         }
         int alpha = (int) Math.round(opacity * 255.0 / 100.0);
 
+        // Preserve the dark-mode boundary and feed the exact same existing Palette fields.
+        // Resolve before the wallpaper branch: a preset must not read or inherit wallpaper colours.
+        if (!isDarkMode && ctx != null) {
+            com.deepseekharness.app.core.ConfigStore cfg = new com.deepseekharness.app.core.ConfigStore(ctx);
+            if (cfg.isSheetPresetEnabled()) {
+                FixedColorPresets.Colors colors = FixedColorPresets.resolve(cfg.getSheetPresetId(), cfg.isSheetPresetReversed());
+                return new Palette(
+                        ColorUtils.setAlphaComponent(colors.cardColor, alpha),
+                        colors.textColor, colors.textSecondaryColor,
+                        ColorUtils.setAlphaComponent(colors.outlineColor, 0x40), colors.handleColor,
+                        ColorUtils.setAlphaComponent(colors.outlineColor, 0x45),
+                        toRgbaString(colors.inputColor, 0.75f),
+                        toRgbaString(colors.outlineColor, 0.35f),
+                        toRgbaString(colors.cardColor, 0.97f),
+                        toRgbaString(colors.menuColor, 0.98f),
+                        toRgbaString(colors.menuColor, 0.98f),
+                        toRgbaString(colors.cardColor, 0.96f),
+                        toRgbaString(colors.outlineColor, 0.35f),
+                        toHexString(colors.textColor), toHexString(colors.textSecondaryColor),
+                        toHexString(colors.primaryColor), toHexString(colors.cardColor));
+            }
+        }
+
         // 打开反色之后坚决不使用莫奈取色（或未开启莫奈）→ 严格使用经典方案
         if (isDarkMode || !isMonet || ctx == null) {
             if (isDarkMode) {
