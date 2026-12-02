@@ -666,12 +666,12 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             int botAlpha = Math.max(0, (int) (alpha * 0.90f));
             bottomClearColor = Color.argb(botAlpha, botR, botG, botB);
         } else {
-            // 清水液态水晶：预设用预览第二色替换顶部白色高光，保留原透明度与底部画法。
+            // 清水液态水晶：高光来自预览第二色；深色端点仅作必要的可读性提亮。
             int topAlpha = Math.min(255, (int) (alpha * 1.10f));
             int highlightColor = Color.WHITE;
             if (cfg.isSheetPresetEnabled()) {
-                FixedColorPresets.Preset preset = FixedColorPresets.get(cfg.getSheetPresetId());
-                highlightColor = cfg.isSheetPresetReversed() ? preset.startColor : preset.endColor;
+                highlightColor = FixedColorPresets.resolve(
+                        cfg.getSheetPresetId(), cfg.isSheetPresetReversed(), true).highlightColor;
             }
             topHighlightColor = Color.argb(topAlpha, Color.red(highlightColor),
                     Color.green(highlightColor), Color.blue(highlightColor));

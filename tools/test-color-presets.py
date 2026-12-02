@@ -21,6 +21,8 @@ FRAGMENT = JAVA_ROOT / "com/deepseekharness/app/ui/ThemeNotifyFragment.java"
 CONTROLLER = JAVA_ROOT / "com/deepseekharness/app/ui/ThemeController.java"
 ENGINE = JAVA_ROOT / "com/deepseekharness/app/ui/MonetEngine.java"
 SHEET = JAVA_ROOT / "com/deepseekharness/app/ui/QuickChatSheetActivity.java"
+HELPER = JAVA_ROOT / "com/deepseekharness/app/ui/MonetThemeHelper.java"
+PICKER = JAVA_ROOT / "com/deepseekharness/app/ui/PresetColorPicker.java"
 LAYOUT = ROOT / "app/src/main/res/layout/fragment_theme_notify.xml"
 RES = ROOT / "app/src/main/res"
 ANDROID = "{http://schemas.android.com/apk/res/android}"
@@ -139,6 +141,38 @@ def verify_main_theme_and_resources(config_source, constants_source):
     aurora = extract_method(ENGINE.read_text(encoding="utf-8"), "updateAuroraGradient")
     if not re.search(r"setGradientRadius\(dp\(context,\s*400\)\)", aurora):
         raise AssertionError("Aurora radius must be 400dp")
+
+
+def verify_preset_consumers():
+    helper = HELPER.read_text(encoding="utf-8")
+    start = helper.index("if (!isDarkMode && ctx != null) {")
+    end = helper.index("// 打开反色", start)
+    branch = helper[start:end]
+    # Lock the production call site too: testing Colors alone missed the old
+    # accent/companion vs preview-order mismatch in the rendered sheet.
+    if not re.search(
+        r"FixedColorPresets\.resolve\(\s*cfg\.getSheetPresetId\(\),\s*"
+        r"cfg\.isSheetPresetReversed\(\),\s*cfg\.isSheetLiquidGlass\(\)\)", branch
+    ):
+        raise AssertionError("sheet resolver must select the cache for the current material")
+    for mapping in (
+        "ColorUtils.setAlphaComponent(colors.cardColor, alpha)",
+        "colors.textColor, colors.textSecondaryColor",
+        "toHexString(colors.textColor), toHexString(colors.textSecondaryColor)",
+        "toHexString(colors.primaryColor), toHexString(colors.cardColor)",
+    ):
+        if mapping not in branch:
+            raise AssertionError("preset Palette channel changed: " + mapping)
+    if "getWallpaperSeedColor" in branch or start > helper.index("int seed = getWallpaperSeedColor(ctx)"):
+        raise AssertionError("preset path must resolve before wallpaper extraction")
+    picker = PICKER.read_text(encoding="utf-8")
+    for statement in (
+        "for (FixedColorPresets.Preset preset : FixedColorPresets.all())",
+        "start = reversed ? preset.endColor : preset.startColor;",
+        "end = reversed ? preset.startColor : preset.endColor;",
+    ):
+        if statement not in picker:
+            raise AssertionError("picker lost complete preset list or preview ordering")
 
 
 CONFIG_METHODS = (
@@ -285,15 +319,59 @@ public final class ColorPresetRegression {
   private static void equal(int actual,int expected,String label) {
     check(actual==expected,label+" expected 0x"+Integer.toHexString(expected)+" got 0x"+Integer.toHexString(actual));
   }
+  private static int mix(int a,int b,double ratio) {
+    int result=0xFF000000;
+    for(int shift:new int[]{16,8,0})
+      result|=((int)Math.round(((a>>>shift)&255)*(1-ratio)+((b>>>shift)&255)*ratio))<<shift;
+    return result;
+  }
+  private static void glassEndpoints(String id,boolean reversed,FixedColorPresets.Colors c) {
+    FixedColorPresets.Preset p=FixedColorPresets.get(id);
+    int first=reversed?p.endColor:p.startColor, second=reversed?p.startColor:p.endColor;
+    equal(c.cardColor,mix(0xFFFFFFFF,first,0.32),id+" glass base must derive from preview first");
+    check(c.cardColor!=mix(0xFFFFFFFF,second,0.32),id+" glass base and highlight share the second source");
+    if(contrast(c.textColor,second)>=5.0) {
+      equal(c.highlightColor,second,id+" readable original endpoint must remain exact");
+    } else {
+      check(c.highlightColor!=second && c.highlightColor!=0xFFFFFFFF,id+" dark endpoint was not minimally protected");
+      contrastAtLeast(c.textColor,c.highlightColor,5.0,id+" dark highlight guard");
+      int firstSafe=0;
+      for(int step=1;step<=4096;step++) {
+        firstSafe=mix(second,0xFFFFFFFF,step/4096.0);
+        if(contrast(c.textColor,firstSafe)>=5.0)break;
+      }
+      for(int shift:new int[]{16,8,0})
+        check(Math.abs(((c.highlightColor>>>shift)&255)-((firstSafe>>>shift)&255))<=1,
+            id+" guard exceeds necessary white lift or changes hue");
+    }
+    contrastAtLeast(c.handleColor,c.highlightColor,3.0,id+" drag handle/top");
+    MemoryPreferences prefs=new MemoryPreferences();
+    prefs.values.put(Constants.KEY_SHEET_PRESET_ID,id);
+    prefs.values.put(Constants.KEY_SHEET_PRESET_REVERSED,reversed);
+    prefs.values.put(Constants.KEY_SHEET_PRESET_ENABLED,true);
+    prefs.values.put(Constants.KEY_SHEET_LIQUID_GLASS,true);
+    CardProbe probe=new CardProbe(); probe.resources.metrics.density=1f;
+    GradientDrawable drawn=(GradientDrawable)probe.buildCardBackground(
+        new ConfigStore(prefs),new MonetThemeHelper.Palette(c.cardColor,0x40303030));
+    equal(drawn.colors[0],c.highlightColor,id+" production top must consume protected second");
+    equal(drawn.colors[1],mix(0xFFFFFFFF,first,0.32),id+" production middle must consume first");
+    // Nominal RGB contrast only. Existing user alpha and unknown content behind
+    // the transparent sheet are deliberately not changed or claimed as measured.
+    for(int segment=0;segment<2;segment++)for(int step=0;step<=256;step++) {
+      int surface=mix(drawn.colors[segment],drawn.colors[segment+1],step/256.0);
+      for(int foreground:new int[]{c.textColor,c.textSecondaryColor,c.primaryColor})
+        contrastAtLeast(foreground,surface,4.5,id+" transparent Web/native gradient text reversed="+reversed);
+    }
+  }
   private static void verifyPalette(String id,String name,int start,int end) {
     FixedColorPresets.Preset p=FixedColorPresets.get(id);
     check(p.id.equals(id),id+" id"); check(p.name.equals(name),id+" name");
     equal(p.startColor,start,id+" start endpoint"); equal(p.endColor,end,id+" end endpoint");
     check((p.startColor>>>24)==255 && (p.endColor>>>24)==255,id+" endpoint alpha is not opaque");
-    for(boolean reversed:new boolean[]{false,true}) {
-      FixedColorPresets.Colors c=FixedColorPresets.resolve(id,reversed);
+    for(boolean reversed:new boolean[]{false,true})for(boolean liquid:new boolean[]{false,true}) {
+      FixedColorPresets.Colors c=FixedColorPresets.resolve(id,reversed,liquid);
       int[] roleColors={c.primaryColor,c.containerColor,c.cardColor,c.textColor,
-          c.textSecondaryColor,c.inputColor,c.menuColor,c.outlineColor,c.handleColor};
+          c.textSecondaryColor,c.inputColor,c.menuColor,c.outlineColor,c.handleColor,c.highlightColor};
       for(int color:roleColors) check((color>>>24)==255,id+" reversed="+reversed+" has translucent output");
       contrastAtLeast(c.primaryColor,c.containerColor,5.0,id+" primary/container reversed="+reversed);
       for(int surface:new int[]{c.cardColor,c.inputColor,c.menuColor}) {
@@ -301,6 +379,7 @@ public final class ColorPresetRegression {
         contrastAtLeast(c.textSecondaryColor,surface,4.5,id+" secondary text reversed="+reversed);
       }
       contrastAtLeast(0xFFFFFFFF,c.primaryColor,4.5,id+" white/primary reversed="+reversed);
+      if(liquid)glassEndpoints(id,reversed,c);
     }
   }
   private static Map<String,Object> snapshot(MemoryPreferences p) { return new LinkedHashMap<>(p.values); }
@@ -321,9 +400,22 @@ public final class ColorPresetRegression {
     verifyPalette("mint_rose","薄荷玫瑰",argb("FFACFFF1"),argb("FFFFDCDC"));
     verifyPalette("cream_sky","奶油晴空",argb("FFFFFFD0"),argb("FFD8EFFF"));
     verifyPalette("cream_lavender","奶油薰衣草",argb("FFFFFFD0"),argb("FFD2CDFF"));
+    verifyPalette("orange_navy","橙蓝撞色",argb("FFFF770F"),argb("FF01013E"));
+    verifyPalette("mars_rose","马尔斯玫瑰",argb("FF01847F"),argb("FFF9D2E4"));
+    verifyPalette("tuoyan_ivory","酡颜牙色",argb("FFED9874"),argb("FFE9EEB9"));
+    verifyPalette("forest_spring","幽绿春辰",argb("FF56765E"),argb("FFCBDA99"));
+    verifyPalette("royal_sky","皇家碧落",argb("FF28517F"),argb("FFC7E1FA"));
+    verifyPalette("slate_lotus","黛蓝藕粉",argb("FF425066"),argb("FFE4C6D0"));
+    verifyPalette("indigo_apricot","靛蓝赤香",argb("FF0C567D"),argb("FFEDB79C"));
+    verifyPalette("verdigris_cream","铜绿蒸栗",argb("FF549688"),argb("FFF4EAC5"));
 
     FixedColorPresets.Preset[] first=FixedColorPresets.all();
-    check(first.length==7,"preset count must remain seven");
+    check(first.length==15,"preset count must be fifteen");
+    String[] ids={"lime_lilac","peach_ice","spring_mist","lilac_blush","mint_rose","cream_sky",
+        "cream_lavender","orange_navy","mars_rose","tuoyan_ivory","forest_spring","royal_sky",
+        "slate_lotus","indigo_apricot","verdigris_cream"};
+    for(int i=0;i<ids.length;i++)check(first[i].id.equals(ids[i]),"preset order or legacy id changed at "+i);
+    check(FixedColorPresets.DEFAULT_ID.equals("cream_lavender"),"legacy default changed");
     FixedColorPresets.Preset[] expected=first.clone();
     first[0]=null;
     FixedColorPresets.Preset[] second=FixedColorPresets.all();
@@ -331,10 +423,25 @@ public final class ColorPresetRegression {
     check(FixedColorPresets.get(null).id.equals(FixedColorPresets.DEFAULT_ID),"null id must fall back to default");
     check(FixedColorPresets.get("").id.equals(FixedColorPresets.DEFAULT_ID),"empty id must fall back to default");
     check(FixedColorPresets.get("not-a-preset").id.equals(FixedColorPresets.DEFAULT_ID),"unknown id must fall back to default");
+    Set<FixedColorPresets.Colors> cached=Collections.newSetFromMap(new IdentityHashMap<>());
     for(FixedColorPresets.Preset p:second) {
       check(FixedColorPresets.resolve(p.id,false)==FixedColorPresets.resolve(p.id,false),p.id+" forward result not cached");
       check(FixedColorPresets.resolve(p.id,true)==FixedColorPresets.resolve(p.id,true),p.id+" reverse result not cached");
       check(FixedColorPresets.resolve(p.id,false)!=FixedColorPresets.resolve(p.id,true),p.id+" orientations share mutable result");
+      for(boolean reversed:new boolean[]{false,true})for(boolean liquid:new boolean[]{false,true}) {
+        FixedColorPresets.Colors c=FixedColorPresets.resolve(p.id,reversed,liquid);
+        check(c==FixedColorPresets.resolve(p.id,reversed,liquid),p.id+" material result not cached");
+        check(cached.add(c),p.id+" material/direction cache unexpectedly shared");
+        if(!liquid)check(c==FixedColorPresets.resolve(p.id,reversed),p.id+" classic API compatibility lost");
+        check(FixedColorPresets.resolve("unknown",reversed,liquid)==
+            FixedColorPresets.resolve(FixedColorPresets.DEFAULT_ID,reversed,liquid),"unknown material fallback changed");
+      }
+    }
+    check(cached.size()==60,"expected sixty immutable material/direction cache entries");
+    for(int i=0;i<7;i++)for(boolean reversed:new boolean[]{false,true}) {
+      FixedColorPresets.Preset p=second[i];
+      equal(FixedColorPresets.resolve(p.id,reversed,true).highlightColor,
+          reversed?p.startColor:p.endColor,p.id+" old seven top endpoints changed");
     }
     for(Field f:FixedColorPresets.Colors.class.getFields())
       check(Modifier.isFinal(f.getModifiers()),"color cache exposes mutable field "+f.getName());
@@ -372,6 +479,10 @@ public final class ColorPresetRegression {
 
     c.setSheetPresetId("lime_lilac"); c.setSheetPresetReversed(false);
     check(c.getSheetPresetId().equals("lime_lilac") && !c.isSheetPresetReversed(),"sheet id/reversal save failed");
+    for(FixedColorPresets.Preset preset:FixedColorPresets.all()) {
+      c.setSheetPresetId(preset.id);
+      check(c.getSheetPresetId().equals(preset.id),"preset id failed to round-trip: "+preset.id);
+    }
     for(String id:new String[]{"unknown","",null}) {
       c.setSheetPresetId(id);
       check(c.getSheetPresetId().equals(FixedColorPresets.DEFAULT_ID),"invalid sheet id did not normalize to default: "+id);
@@ -455,11 +566,9 @@ public final class ColorPresetRegression {
         equal(drawable.colors[2],Color.argb((int)(alpha*0.90f),Math.max(0,r-4),
             Math.max(0,g-4),Math.max(0,b-4)),label+" old dark bottom formula changed");
       } else {
-        FixedColorPresets.Preset preset=FixedColorPresets.get(id);
-        int secondPreviewColor=reversed?preset.startColor:preset.endColor;
-        int highlightRgb=presetEnabled?secondPreviewColor:0xFFFFFFFF;
+        int highlightRgb=presetEnabled?FixedColorPresets.resolve(id,reversed,true).highlightColor:0xFFFFFFFF;
         equal(drawable.colors[0]&0xFFFFFF,highlightRgb&0xFFFFFF,
-            label+(presetEnabled?" top RGB must equal preview second endpoint":" non-preset top must stay white"));
+            label+(presetEnabled?" top RGB must consume protected preview second":" non-preset top must stay white"));
         equal(drawable.colors[0]>>>24,Math.min(255,(int)(alpha*1.10f)),label+" original light top alpha changed");
         equal(drawable.colors[2],Color.argb((int)(alpha*0.88f),Math.max(0,r-8),
             Math.max(0,g-8),Math.max(0,b-6)),label+" original light bottom formula changed");
@@ -480,7 +589,7 @@ public final class ColorPresetRegression {
           for(boolean dark:new boolean[]{false,true})
             for(boolean liquid:new boolean[]{false,true})
               for(int alpha:new int[]{0,1,128,231,255})
-                for(int rgb:new int[]{0x03405A,0xF4FBFE,FixedColorPresets.resolve(preset.id,reversed).cardColor&0xFFFFFF})
+                for(int rgb:new int[]{0x03405A,0xF4FBFE,FixedColorPresets.resolve(preset.id,reversed,liquid).cardColor&0xFFFFFF})
                   for(int[] margins:new int[][]{{0,0},{6,0},{0,8},{6,8}})
                     for(float density:new float[]{1f,2.625f}) {
                       cardBackgroundCase(preset.id,reversed,enabled,dark,liquid,alpha,rgb,margins[0],margins[1],density);
@@ -490,7 +599,7 @@ public final class ColorPresetRegression {
       cardBackgroundCase("unknown-legacy-id",reversed,true,false,true,128,0xEBF4FF,0,0,1f);
       cases++;
     }
-    check(cases==13442,"card matrix lost coverage: "+cases);
+    check(cases==28802,"card matrix lost coverage: "+cases);
     return cases;
   }
 
@@ -499,8 +608,9 @@ public final class ColorPresetRegression {
     sheetTransactionsAndIsolation();
     legacyDefaultsAndRawConflict();
     int cardCases=productionCardBackgrounds();
-    System.out.println("Color preset regressions passed: 7 production palettes / 14 contrast directions; "
+    System.out.println("Color preset regressions passed: 15 production palettes / 30 contrast directions / 60 material caches; "
         +"sheet atomic config, legacy defaults/main Monet isolation; "+cardCases+" production card method cases; "
+        +"first/second source separation + guarded dark endpoints + full RGB gradient contrast; "
         +"main Monet XML/API removal + 70% light glass / unchanged dark glass / 400dp Aurora checks (JVM only, no Android rendering).");
   }
 }
@@ -512,6 +622,7 @@ def main():
     config_source = CONFIG.read_text(encoding="utf-8")
     constants_source = CONSTANTS.read_text(encoding="utf-8")
     verify_main_theme_and_resources(config_source, constants_source)
+    verify_preset_consumers()
     methods = "\n".join(extract_method(config_source, name) for name in CONFIG_METHODS)
     sheet_source = SHEET.read_text(encoding="utf-8")
     card_methods = "\n".join(extract_method(sheet_source, name) for name in

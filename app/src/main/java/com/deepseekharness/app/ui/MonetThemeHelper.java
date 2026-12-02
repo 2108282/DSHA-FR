@@ -289,7 +289,8 @@ public final class MonetThemeHelper {
         if (!isDarkMode && ctx != null) {
             com.deepseekharness.app.core.ConfigStore cfg = new com.deepseekharness.app.core.ConfigStore(ctx);
             if (cfg.isSheetPresetEnabled()) {
-                FixedColorPresets.Colors colors = FixedColorPresets.resolve(cfg.getSheetPresetId(), cfg.isSheetPresetReversed());
+                FixedColorPresets.Colors colors = FixedColorPresets.resolve(
+                        cfg.getSheetPresetId(), cfg.isSheetPresetReversed(), cfg.isSheetLiquidGlass());
                 return new Palette(
                         ColorUtils.setAlphaComponent(colors.cardColor, alpha),
                         colors.textColor, colors.textSecondaryColor,
