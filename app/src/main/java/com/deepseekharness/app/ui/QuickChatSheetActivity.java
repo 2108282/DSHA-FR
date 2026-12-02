@@ -688,7 +688,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             // 沿用极光的右上角径向扩散，保留核心、过渡、外围三个色阶及原透明度。
             liquidBody.setGradientType(GradientDrawable.RADIAL_GRADIENT);
             liquidBody.setGradientCenter(1.0f, 0.0f);
-            liquidBody.setGradientRadius(dpToPx(400));
+            liquidBody.setGradientRadius(dpToPx(700));
         }
         liquidBody.setShape(GradientDrawable.RECTANGLE);
         liquidBody.setCornerRadii(radii);

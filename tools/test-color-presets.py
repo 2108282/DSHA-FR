@@ -564,7 +564,7 @@ public final class ColorPresetRegression {
         label+" Aurora geometry leaked into dark/non-preset/classic mode");
     if(aurora) {
       check(drawable.centerX==1f && drawable.centerY==0f,label+" Aurora must radiate from the upper-right corner");
-      check(drawable.gradientRadius==(int)(400*density+0.5f),label+" Aurora radius must remain 400dp");
+      check(drawable.gradientRadius==(int)(700*density+0.5f),label+" preset Aurora radius must be 700dp");
     }
     if (!liquid) {
       check(drawable.colors==null && drawable.orientation==null && drawable.solidColorSet,
@@ -627,7 +627,7 @@ public final class ColorPresetRegression {
     System.out.println("Color preset regressions passed: 15 production palettes / 30 contrast directions / 60 material caches; "
         +"sheet atomic config, legacy defaults/main Monet isolation; "+cardCases+" production card method cases; "
         +"first/second source separation + guarded dark endpoints + full RGB gradient contrast; "
-        +"three-stop upper-right 400dp preset Aurora / unchanged classic, dark and non-preset materials; "
+        +"three-stop upper-right 700dp preset Aurora / unchanged classic, dark and non-preset materials; "
         +"main Monet XML/API removal + 70% light glass / unchanged dark glass / 400dp Aurora checks (JVM only, no Android rendering).");
   }
 }
