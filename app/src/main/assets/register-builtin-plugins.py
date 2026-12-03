@@ -266,13 +266,13 @@ def ensure_global_plugin_links():
 
 
 @contextmanager
-def operation_lock():
+def operation_lock(blocking=True):
     """所有 DSHA 插件清单写入共用锁；进程退出由系统释放。"""
     os.makedirs(local(DSH_HOME), exist_ok=True)
     with open(local(os.path.join(DSH_HOME, ".plugins.lock")), "a") as lock:
         if os.name != "nt":
             import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         try:
             yield
         finally:
@@ -280,15 +280,16 @@ def operation_lock():
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def assert_no_pending_plugin_transactions():
-    """持有 operation_lock 时调用；未确认的官方子进程可能仍在改同一 profile。"""
+def pending_plugin_transactions():
+    """只读取事务索引；无异常时不读取备份或插件文件。"""
     root = local(os.path.join(DSH_HOME, "plugin-transactions"))
     if not os.path.lexists(root):
-        return
+        return []
     home = os.path.realpath(local(DSH_HOME))
     if os.path.islink(root) or not os.path.isdir(root) or os.path.commonpath([home, os.path.realpath(root)]) != home:
         raise RuntimeError("插件事务目录类型异常，需先检查：" + root)
     safe_phases = {"preparing", "prepared", "snapshot-failed", "restored", "committed"}
+    pending = []
     for key in sorted(os.listdir(root)):
         if not re.fullmatch("[a-f0-9]{32}", key):
             continue
@@ -304,10 +305,21 @@ def assert_no_pending_plugin_transactions():
                 raise ValueError("诊断记录类型异常")
             with open(record, encoding="utf-8") as stream:
                 operation = json.load(stream)
-            if not isinstance(operation, dict) or operation.get("phase") not in safe_phases:
-                raise ValueError("阶段：" + str(operation.get("phase", "未知") if isinstance(operation, dict) else "未知"))
+            if not isinstance(operation, dict) or not isinstance(operation.get("phase"), str):
+                raise ValueError("事务阶段格式异常")
+            if operation["phase"] not in safe_phases:
+                pending.append(key)
         except Exception as error:
             raise RuntimeError("存在未完成或状态不确定的插件事务，需先回查后再修改插件：" + work + "；" + str(error)) from error
+    return pending
+
+
+def assert_no_pending_plugin_transactions():
+    """持有 operation_lock 时调用；未确认的官方子进程可能仍在改同一 profile。"""
+    pending = pending_plugin_transactions()
+    if pending:
+        raise RuntimeError("存在未完成或状态不确定的插件事务，需先回查后再修改插件：" +
+                           local(os.path.join(DSH_HOME, "plugin-transactions", pending[0])))
 
 
 def entity_dir(name):

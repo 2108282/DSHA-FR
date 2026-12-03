@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """插件安装预览、更新发现、单版本回退与安全启动；由 plugin-manager 注入既有安装器。"""
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import stat
@@ -153,7 +155,7 @@ class Lifecycle:
         package = os.path.join(path, 'package', 'package.json')
         return state if os.path.isfile(package) else {}
 
-    def _snapshot_archive(self, state, verify_digest=True):
+    def _snapshot_archive(self, state, verify_digest=True, deadline=None):
         """历史只引用稳定归档区，不能把事务目录或任意外部文件当作恢复包。"""
         archive = state.get('archive', '')
         root = os.path.realpath(self.path('plugin-archives'))
@@ -165,7 +167,7 @@ class Lifecycle:
             raise ValueError('插件恢复归档为空或超过容量限制：' + archive)
         digest = state.get('sha256', '')
         if not isinstance(digest, str) or not re.fullmatch('[a-fA-F0-9]{64}', digest) \
-                or (verify_digest and self.digest(archive).lower() != digest.lower()):
+                or (verify_digest and self.digest(archive, deadline).lower() != digest.lower()):
             raise ValueError('插件恢复归档校验失败，已停止操作：' + archive)
         return archive
 
@@ -334,6 +336,8 @@ class Lifecycle:
         except OSError as error:
             raise ValueError('无法完整检查 /proc，不能确认 writer 已退出：' + str(error)) from error
         lock = self.local(os.path.join(self.builtin.PROFILE, 'package.json.lock'))
+        if owned_lock is not None and not os.path.lexists(lock):
+            raise ValueError('官方锁已丢失，不能确认恢复')
         if os.path.lexists(lock):
             if os.path.realpath(lock) != os.path.abspath(lock) or not os.path.isfile(lock):
                 raise ValueError('官方锁路径类型异常，不能确认恢复')
@@ -342,26 +346,41 @@ class Lifecycle:
             if not re.fullmatch(r'[1-9][0-9]*\n?', content):
                 raise ValueError('官方锁 PID 格式异常，不能确认恢复')
             pid = int(content.strip())
+            if owned_lock is not None:
+                held = os.stat(lock, follow_symlinks=False)
+                if owned_lock != (held.st_dev, held.st_ino, pid):
+                    raise ValueError('官方锁 PID 或文件身份发生变化，不能确认恢复')
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
-                pass  # 只证明锁主人已退出；不删除锁，留给官方 dead-lock takeover。
+                if owned_lock is not None:
+                    raise ValueError('官方锁所有者已退出，不能确认恢复')
+                # 只证明锁主人已退出；不删除锁，留给官方 dead-lock takeover。
             except OSError as error:
                 raise ValueError('无法证明官方锁 PID 已退出') from error
             else:
-                held = os.stat(lock, follow_symlinks=False)
-                if pid != os.getpid() or owned_lock != (held.st_dev, held.st_ino):
+                if owned_lock is None:
                     raise ValueError('官方锁 PID 仍存活，不能确认恢复：' + str(pid))
+                with open('/proc/' + str(pid) + '/stat', encoding='ascii') as stream:
+                    if stream.read().rsplit(') ', 1)[1].split()[0] in ('Z', 'X'):
+                        raise ValueError('官方锁所有者已退出，不能确认恢复')
 
-    def _compare_archive(self, directory, state):
-        archive = self._snapshot_archive(state)
+    @staticmethod
+    def _check_recovery_deadline(deadline):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ValueError('自动回查超过 5 秒预算，保留事务和备份；请手动回查')
+
+    def _compare_archive(self, directory, state, deadline=None):
+        archive = self._snapshot_archive(state, deadline=deadline)
         if os.path.realpath(archive) != os.path.abspath(archive):
             raise ValueError('备份归档路径经过软链接')
         excluded = {'node_modules', '.git', '.cache', '__pycache__', '.pnpm-store'}
         actual = {}
         for base, dirs, files in os.walk(directory, topdown=True, followlinks=False):
+            self._check_recovery_deadline(deadline)
             dirs[:] = sorted(item for item in dirs if item not in excluded)
             for item in list(dirs) + sorted(files):
+                self._check_recovery_deadline(deadline)
                 if item in excluded:
                     continue
                 path = os.path.join(base, item)
@@ -374,12 +393,13 @@ class Lifecycle:
                 elif stat.S_ISDIR(info.st_mode):
                     actual[relative] = ('dir', stat.S_IMODE(info.st_mode), '')
                 elif stat.S_ISREG(info.st_mode):
-                    actual[relative] = ('file', stat.S_IMODE(info.st_mode), self.digest(path))
+                    actual[relative] = ('file', stat.S_IMODE(info.st_mode), self.digest(path, deadline))
                 else:
                     raise ValueError('实际插件包含无法比较的文件类型：' + relative)
         expected = {}
         with tarfile.open(archive, 'r:gz') as package:
             for member in package:
+                self._check_recovery_deadline(deadline)
                 if member.name.rstrip('/') == 'package':
                     if not member.isdir() or stat.S_IMODE(os.stat(directory).st_mode) != member.mode & 0o7777:
                         raise ValueError('插件根目录类型或权限与备份不一致')
@@ -393,6 +413,7 @@ class Lifecycle:
                     with package.extractfile(member) as stream:
                         digest = hashlib.sha256()
                         for chunk in iter(lambda: stream.read(65536), b''):
+                            self._check_recovery_deadline(deadline)
                             digest.update(chunk)
                     value = ('file', member.mode & 0o7777, digest.hexdigest())
                 elif member.isdir():
@@ -406,7 +427,7 @@ class Lifecycle:
             raise ValueError('实际插件文件、内容、类型或权限与备份不一致，保持事务阻断')
         return len(expected)
 
-    def _reconcile_check(self, key, owned_lock=None):
+    def _reconcile_check(self, key, owned_lock=None, deadline=None):
         if not isinstance(key, str) or not re.fullmatch('[a-f0-9]{32}', key):
             raise ValueError('回查需要精确的 32 位事务 ID')
         work = self.path('plugin-transactions/' + key)
@@ -458,8 +479,9 @@ class Lifecycle:
             with open(marker, 'rb') as stream:
                 if base64.b64encode(stream.read()).decode('ascii') != state['disabledMarkerContent']:
                     raise ValueError('插件禁用标记内容与备份不一致')
-        count = self._compare_archive(directory, state)
+        count = self._compare_archive(directory, state, deadline)
         self._reconcile_processes(owned_lock)
+        self._check_recovery_deadline(deadline)
         return work, operation, {'name': name, 'version': state['version'], 'filesCompared': count,
                 'legacySnapshot': True, 'scope': '目标插件归档、依赖、启用、来源和禁用标记；不证明无关 profile 字段'}
 
@@ -478,7 +500,7 @@ class Lifecycle:
                 except FileExistsError as error:
                     raise ValueError('官方锁仍存在；仅可只读回查，请交由官方安全接管死锁后再显式确认') from error
                 owned = os.fstat(descriptor)
-                identity = (owned.st_dev, owned.st_ino)
+                identity = (owned.st_dev, owned.st_ino, os.getpid())
                 try:
                     os.write(descriptor, (str(os.getpid()) + '\n').encode('ascii'))
                     os.fsync(descriptor)
@@ -488,7 +510,7 @@ class Lifecycle:
                     os.close(descriptor)
                     try:
                         current = os.stat(lock, follow_symlinks=False)
-                        if (current.st_dev, current.st_ino) == identity and not os.path.islink(lock):
+                        if (current.st_dev, current.st_ino) == identity[:2] and not os.path.islink(lock):
                             with open(lock, encoding='ascii') as stream:
                                 own_content = stream.read(64)
                             if own_content == str(os.getpid()) + '\n':
@@ -500,6 +522,82 @@ class Lifecycle:
         self.g['result']('ok', '已确认备份旧态并解除该事务阻断；快照保留' if commit else
                          '备份旧态一致；只读回查通过，显式 --restore-confirmed 才解除阻断',
                          transaction=key, restored=commit, evidence=evidence)
+        return 0
+
+    @contextmanager
+    def _official_recovery_lock(self):
+        """由当前 dsh 安装中的 withFileLock 持锁；Python 不自行删除或接管官方锁。"""
+        profile = self.local(self.builtin.PROFILE)
+        lock = os.path.join(profile, 'package.json.lock')
+        if os.path.realpath(profile) != os.path.abspath(profile) or os.path.islink(lock):
+            raise ValueError('profile 或官方锁路径经过软链接，不能自动恢复')
+        node, dsh = shutil.which('node'), shutil.which('dsh')
+        if not node or not dsh:
+            raise ValueError('找不到官方 dsh/node，保留事务等待手动回查')
+        script = """
+import { realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+const require = createRequire(realpathSync(process.argv[1]));
+const { withFileLock } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-atomic-write')));
+await withFileLock(process.argv[2], async () => {
+    process.stdout.write('LOCKED\\n');
+    for await (const chunk of process.stdin) { /* EOF 释放官方锁，父进程退出也会关闭管道。 */ }
+}, { waitMs: 1000 });
+"""
+        process = subprocess.Popen([node, '--input-type=module', '-e', script, dsh,
+                                    os.path.join(profile, 'package.json')],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, close_fds=True)
+        body_failed = True
+        try:
+            if not select.select([process.stdout], [], [], 4)[0]:
+                raise ValueError('官方锁接管未及时完成，保留事务')
+            if process.stdout.readline() != 'LOCKED\n':
+                raise ValueError('官方锁接管失败，保留事务等待重新检查')
+            held = os.stat(lock, follow_symlinks=False)
+            with open(lock, encoding='ascii') as stream:
+                if not stat.S_ISREG(held.st_mode) or stream.read(64) != str(process.pid) + '\n':
+                    raise ValueError('官方锁所有者发生变化，停止自动恢复')
+            yield (held.st_dev, held.st_ino, process.pid)
+            body_failed = False
+        finally:
+            # 仅关闭本次 helper 的管道；不向安装进程或 DSH 服务发送信号。
+            try:
+                process.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                process.communicate(timeout=2)
+            if process.returncode and not body_failed:
+                raise ValueError('官方锁助手未正常退出，保留诊断记录并请重新检查')
+
+    def recover_pending(self):
+        """刷新时仅确认完整旧态；不联网、不重装、不恢复不一致的文件。"""
+        recovered = []
+        try:
+            pending = self.builtin.pending_plugin_transactions()
+            if pending:
+                # 刷新不得排队等待正在安装的 DSHA writer。
+                with self.builtin.operation_lock(blocking=False):
+                    pending = self.builtin.pending_plugin_transactions()
+                    if len(pending) > 1:
+                        raise ValueError('存在多条未完成事务，需手动回查，未自动修改')
+                    if pending:
+                        self._reconcile_processes()
+                        with self._official_recovery_lock() as identity:
+                            work, operation, evidence = self._reconcile_check(
+                                pending[0], owned_lock=identity, deadline=time.monotonic() + 5)
+                            self._record_operation(work, operation, 'restored', reconciled=evidence)
+                            recovered.append(evidence)
+        except Exception as error:
+            detail = '其他插件操作仍在进行，请稍后刷新' if isinstance(error, BlockingIOError) else str(error)
+            message = ('原版本完整、事务已确认；官方锁释放仍需重新检查：' if recovered else
+                       '自动回查未完成；插件变更仍受保护：') + detail
+            self.g['result']('partial' if recovered else 'blocked', message,
+                             recovered=recovered)
+            return 0
+        message = '上次插件操作未完成，已确认原版本完整并解除阻塞，可以重试；备份保留' if recovered else ''
+        self.g['result']('ok', message, recovered=recovered)
         return 0
 
     def _record_operation(self, work, operation, phase, strict=True, **details):
@@ -693,10 +791,11 @@ class Lifecycle:
                 'repository': self.g['repository_url'](pkg)}
 
     @staticmethod
-    def digest(path):
+    def digest(path, deadline=None):
         digest = hashlib.sha256()
         with open(path, 'rb') as stream:
             for chunk in iter(lambda: stream.read(65536), b''):
+                Lifecycle._check_recovery_deadline(deadline)
                 digest.update(chunk)
         return digest.hexdigest()
 

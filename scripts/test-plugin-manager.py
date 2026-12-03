@@ -1558,6 +1558,143 @@ class OfficialInstallTransactionTest(PluginTestBase):
         work = next((self.home / 'plugin-transactions').iterdir())
         return life, work
 
+    @contextlib.contextmanager
+    def recovery_lock_fixture(self):
+        # 单元测试不启动 Node；真实 withFileLock 接管由独立离线集成测试覆盖。
+        lock = self.home / 'profiles/web/package.json.lock'
+        with lock.open('x') as stream:
+            stream.write(str(os.getpid()) + '\n')
+            stream.flush()
+            held = os.fstat(stream.fileno())
+            try:
+                yield held.st_dev, held.st_ino, os.getpid()
+            finally:
+                if lock.exists():
+                    lock.unlink()
+
+    def recovery_result(self):
+        return json.loads(self.out.getvalue().split('PLUGIN_RESULT: ')[-1])
+
+    def test_recover_fast_path_is_read_only_and_skips_completed_transactions(self):
+        life = self.manager.lifecycle()
+        with patch.object(life, '_official_recovery_lock', side_effect=AssertionError('不应启动锁助手')), \
+                patch.object(life, '_reconcile_check', side_effect=AssertionError('不应读取插件文件')):
+            before = self.tree_state(self.home)
+            self.assertEqual(0, life.recover_pending())
+            self.assertEqual(before, self.tree_state(self.home))
+            life, work = self.pending_fixture()
+            operation = json.loads((work / 'operation.json').read_text())
+            operation['phase'] = 'restored'
+            (work / 'operation.json').write_text(json.dumps(operation))
+            before = self.tree_state(self.home)
+            self.assertEqual(0, life.recover_pending())
+            self.assertEqual(before, self.tree_state(self.home))
+        self.assertEqual('', self.recovery_result()['message'])
+        self.assertEqual([], self.command_calls)
+
+    def test_recover_confirms_old_state_under_lock_and_preserves_backup(self):
+        life, work = self.pending_fixture()
+        backup = self.tree_state(work / 'backup')
+        profile = self.tree_state(self.home / 'profiles')
+        with patch.object(life, '_official_recovery_lock', self.recovery_lock_fixture):
+            self.assertEqual(0, life.recover_pending())
+        self.assertEqual('ok', self.recovery_result()['status'])
+        self.assertEqual('1.0.0', self.recovery_result()['recovered'][0]['version'])
+        self.assertEqual('restored', json.loads((work / 'operation.json').read_text())['phase'])
+        self.assertEqual(backup, self.tree_state(work / 'backup'))
+        self.assertEqual(profile, self.tree_state(self.home / 'profiles'))
+        self.manager.builtin.assert_no_pending_plugin_transactions()
+        self.assertEqual([], self.command_calls)
+
+    def test_recover_does_not_wait_for_active_dsha_operation(self):
+        life, work = self.pending_fixture()
+        with self.manager.builtin.operation_lock(), \
+                patch.object(life, '_official_recovery_lock', side_effect=AssertionError('操作仍在运行')):
+            before = self.tree_state(self.home)
+            started = time.monotonic()
+            self.assertEqual(0, life.recover_pending())
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertEqual(before, self.tree_state(self.home))
+        self.assertEqual('blocked', self.recovery_result()['status'])
+
+    def test_recover_preserves_live_or_invalid_official_lock(self):
+        life, work = self.pending_fixture()
+        lock = self.home / 'profiles/web/package.json.lock'
+        for content in (str(os.getpid()) + '\n', '0', '-1', 'bad'):
+            with self.subTest(content=content), \
+                    patch.object(life, '_official_recovery_lock', side_effect=AssertionError('不可接管活锁或坏锁')):
+                lock.write_text(content)
+                before = self.tree_state(self.home)
+                self.assertEqual(0, life.recover_pending())
+                self.assertEqual('blocked', self.recovery_result()['status'])
+                self.assertEqual(before, self.tree_state(self.home))
+
+    def test_recover_rejects_changed_files_and_deadline_without_installing(self):
+        life, work = self.pending_fixture()
+        payload = self.home / 'plugin-src/dsh-demo/index.js'
+        original = payload.read_bytes()
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                payload.write_bytes(original if expired else b'changed same version')
+                before = self.tree_state(self.home)
+                budget = patch.object(life, '_check_recovery_deadline', side_effect=ValueError('超过 5 秒预算')) \
+                    if expired else contextlib.nullcontext()
+                with patch.object(life, '_official_recovery_lock', self.recovery_lock_fixture), budget:
+                    self.assertEqual(0, life.recover_pending())
+                self.assertEqual('blocked', self.recovery_result()['status'])
+                self.assertEqual(before, self.tree_state(self.home))
+                self.assertEqual('uncertain', json.loads((work / 'operation.json').read_text())['phase'])
+        self.assertEqual([], self.command_calls)
+
+    def test_recover_refuses_multiple_or_corrupt_transactions(self):
+        life, work = self.pending_fixture()
+        second = work.with_name('f' * 32)
+        shutil.copytree(work, second)
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt):
+                if corrupt:
+                    (second / 'operation.json').write_text('{')
+                before = self.tree_state(self.home)
+                with patch.object(life, '_official_recovery_lock', side_effect=AssertionError('不可修改')):
+                    self.assertEqual(0, life.recover_pending())
+                self.assertEqual('blocked', self.recovery_result()['status'])
+                self.assertEqual(before, self.tree_state(self.home))
+
+    def test_recover_retains_block_when_official_helper_is_unavailable(self):
+        life, work = self.pending_fixture()
+        before = self.tree_state(self.home)
+        with patch.object(life, '_official_recovery_lock', side_effect=ValueError('官方能力不可用')):
+            self.assertEqual(0, life.recover_pending())
+        self.assertEqual('blocked', self.recovery_result()['status'])
+        self.assertEqual(before, self.tree_state(self.home))
+
+    def test_recover_reports_lock_release_failure_after_state_was_confirmed(self):
+        life, work = self.pending_fixture()
+        @contextlib.contextmanager
+        def fail_release():
+            with self.recovery_lock_fixture() as identity:
+                yield identity
+            raise ValueError('helper cleanup failed')
+        with patch.object(life, '_official_recovery_lock', fail_release):
+            self.assertEqual(0, life.recover_pending())
+        result = self.recovery_result()
+        self.assertEqual('partial', result['status'])
+        self.assertNotIn('仍受保护', result['message'])
+        self.assertEqual('restored', json.loads((work / 'operation.json').read_text())['phase'])
+        self.assertTrue((work / 'backup/state.json').exists())
+
+    def test_reconcile_rejects_lost_or_replaced_owned_lock(self):
+        life, work = self.pending_fixture()
+        lock = self.home / 'profiles/web/package.json.lock'
+        with self.recovery_lock_fixture() as identity:
+            lock.unlink()
+            with self.assertRaisesRegex(ValueError, '锁已丢失'):
+                life._reconcile_check(work.name, owned_lock=identity)
+            # 持有原 inode，避免文件系统复用 inode 影响 fixture。
+            lock.write_text(str(os.getpid()) + '\n')
+            with self.assertRaisesRegex(ValueError, '文件身份发生变化'):
+                life._reconcile_check(work.name, owned_lock=identity)
+
     def test_reconcile_read_only_then_explicit_commit_preserves_backup(self):
         life, work = self.pending_fixture()
         lock = self.home / 'profiles/web/package.json.lock'

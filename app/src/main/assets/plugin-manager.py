@@ -1236,7 +1236,7 @@ def cmd_npm(package, *, consume=None, registry=""):
 
 def main():
     args = sys.argv[1:]
-    if args and args[0] not in ('list', 'reconcile'):
+    if args and args[0] not in ('list', 'reconcile', 'recover'):
         os.makedirs(local(DSH_HOME), exist_ok=True)
     try:
         if args[0] == "inspect" and len(args) == 2:
@@ -1275,6 +1275,8 @@ def main():
             if len(args) == 3 and args[2] != '--restore-confirmed':
                 raise ValueError('回查只支持事务ID及可选 --restore-confirmed')
             return lifecycle().reconcile(args[1], commit=len(args) == 3)
+        if args == ['recover']:
+            return lifecycle().recover_pending()
         if args[0] == "list":
             return cmd_list()
         raise ValueError("不支持的插件操作")

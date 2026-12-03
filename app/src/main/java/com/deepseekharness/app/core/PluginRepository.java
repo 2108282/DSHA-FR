@@ -164,6 +164,15 @@ public final class PluginRepository extends AndroidViewModel {
             }
             // 操作结果单独保存；刷新不能把错误/部分成功覆盖成「同步完成」。
             try {
+                if (proot.isEnvironmentReady()) {
+                    JSONObject recovery = result(proot.runPluginManager("recover"));
+                    String detail = recovery.getString("message");
+                    if (!detail.isEmpty()) message += "\n" + detail;
+                }
+            } catch (Exception error) {
+                message += "\n恢复检查未完成：" + SensitiveData.redact(String.valueOf(error.getMessage()));
+            }
+            try {
                 if (proot.isEnvironmentReady()) items = loadItems(proot);
             } catch (Exception error) {
                 message += "\n列表未能同步：" + SensitiveData.redact(String.valueOf(error.getMessage()));
@@ -180,9 +189,8 @@ public final class PluginRepository extends AndroidViewModel {
     }
 
     public void refresh() {
-        // submit 完成时统一调用 loadItems；刷新列表不注册或修复插件。
-        // 未完成安装事务只应限制变更，仍需允许读取现状以便回查。
-        submit("正在读取插件状态…", proot ->
+        // submit 中先保守回查上次事务，再纯读取列表；不重装插件或修改启用状态。
+        submit("正在检查并读取插件状态…", proot ->
                 "插件状态已同步；启用、禁用或安装后请到启动页重启 Web");
     }
 

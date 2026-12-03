@@ -8,6 +8,7 @@ import org.junit.Test;
 public class PluginCommandPolicyTest {
     @Test public void listAndPreviewUseShortReadBudget() {
         assertEquals(30_000L, PluginCommandPolicy.timeoutMs("list"));
+        assertEquals(30_000L, PluginCommandPolicy.timeoutMs("recover"));
         assertEquals(30_000L, PluginCommandPolicy.timeoutMs("  list  "));
         assertEquals(30_000L, PluginCommandPolicy.timeoutMs("show-preview 'abc'"));
     }

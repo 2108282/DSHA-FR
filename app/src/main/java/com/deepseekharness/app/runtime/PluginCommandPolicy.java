@@ -9,6 +9,7 @@ final class PluginCommandPolicy {
         String command = value.isEmpty() ? "" : value.split("\\s+", 2)[0];
         switch (command) {
             case "list":
+            case "recover":
             case "show-preview":
                 return 30_000L;
             case "install-preview":

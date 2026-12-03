@@ -5,6 +5,8 @@
 运行：PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-plugin-manager-integration.py
 """
 import importlib.util
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -23,6 +25,56 @@ if not ASSET.exists():
 
 @unittest.skipUnless(shutil.which('dsh') and shutil.which('pnpm'), '需要本机已安装的 dsh 和 pnpm')
 class OfficialCliIntegrationTest(unittest.TestCase):
+    def test_real_official_lock_recovery_preserves_plugin_and_releases_dead_lock(self):
+        with tempfile.TemporaryDirectory(prefix='dsha-recovery-integration-') as temporary:
+            root = Path(temporary)
+            home = root / 'root/.dsh'
+            profile = home / 'profiles/web'
+            profile.mkdir(parents=True)
+            with patch.dict(os.environ, {'DSHA_TEST_ROOT': str(root), 'DSH_HOME': str(home)}):
+                spec = importlib.util.spec_from_file_location('recovery_manager', ASSET)
+                manager = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(manager)
+                name = 'dsha-transaction-offline-fixture'
+                package = self.package(profile, '1.0.0', b'old payload\x00')
+                manager.builtin.write_manifest({'dependencies': {name: 'link:' + str(package)},
+                                              'dsh': {'profile': {'bundles': [name]}}})
+                os.symlink(package, profile / 'node_modules-link')  # 无关用户链接须保持不变。
+                modules = profile / 'node_modules'
+                modules.mkdir()
+                os.symlink(package, modules / name)
+                life = manager.lifecycle()
+                work = home / 'plugin-transactions' / ('a' * 32)
+                (work / 'backup').mkdir(parents=True)
+                state = life._capture_state(name, str(package), manager.builtin.read_manifest())
+                life.write(str(work / 'backup/state.json'), state)
+                operation = {'name': name, 'version': '2.0.0', 'phase': 'uncertain'}
+                life.write(str(work / 'operation.json'), operation)
+                lock = profile / 'package.json.lock'
+                lock.write_text('1073741824\n', encoding='ascii')
+                manifest = (profile / 'package.json').read_bytes()
+                archive = Path(state['archive']).read_bytes()
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(0, life.recover_pending())
+                result = json.loads(output.getvalue().split('PLUGIN_RESULT: ')[-1])
+                self.assertEqual('ok', result['status'], result)
+                self.assertEqual('restored', manager.read_json(work / 'operation.json')['phase'])
+                self.assertFalse(lock.exists())
+                self.assertEqual(manifest, (profile / 'package.json').read_bytes())
+                self.assertEqual(archive, Path(state['archive']).read_bytes())
+                self.assertEqual(b'old payload\x00', (package / 'payload.txt').read_bytes())
+                self.assertTrue((profile / 'node_modules-link').is_symlink())
+                # 官方锁活着时不能被第二个官方助手接管。
+                with life._official_recovery_lock() as identity:
+                    owner = lock.read_bytes()
+                    with self.assertRaises(ValueError):
+                        with life._official_recovery_lock():
+                            self.fail('不应取得另一个助手持有的锁')
+                    self.assertEqual(owner, lock.read_bytes())
+                    self.assertEqual(identity[:2], (lock.stat().st_dev, lock.stat().st_ino))
+                self.assertFalse(lock.exists())
+
     def package(self, parent, version, sentinel):
         directory = parent / ('fixture-' + version)
         directory.mkdir()
