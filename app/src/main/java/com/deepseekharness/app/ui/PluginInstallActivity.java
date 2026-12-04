@@ -35,8 +35,12 @@ public final class PluginInstallActivity extends AppCompatActivity {
         repository.state().observe(this, state -> {
             status.setText(state.message); install.setEnabled(!state.busy);
             renderPreview();
+            if (!state.busy) PluginInstalledDialog.showIfPending(this, repository);
         });
         repository.preview().observe(this, ignored -> renderPreview());
+        repository.pendingActivation().observe(this, installed -> {
+            if (installed != null) PluginInstalledDialog.showIfPending(this, repository);
+        });
         install.setOnClickListener(v -> {
             if (!HarnessController.get(this).isEnvironmentReady()) {
                 getSharedPreferences("dsha-install-link", 0).edit().putString("pending", getIntent().getDataString()).apply();
@@ -47,6 +51,10 @@ public final class PluginInstallActivity extends AppCompatActivity {
         if (!HarnessController.get(this).isEnvironmentReady()) {
             status.setText("请先完成 DSHA 首次初始化，完成后会返回插件安装确认页"); install.setText("初始化 DSHA");
         } else if (saved == null) inspect();
+    }
+    @Override protected void onPostResume() {
+        super.onPostResume();
+        if (repository != null) PluginInstalledDialog.showIfPending(this, repository);
     }
     private void inspect() { repository.inspect(PluginSource.parse(request.url), request.sha256, request.name, request.version); }
     private void renderPreview() {

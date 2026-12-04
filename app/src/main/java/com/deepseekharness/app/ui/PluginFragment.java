@@ -254,9 +254,13 @@ public class PluginFragment extends Fragment implements PluginPresenter.ViewCall
         repository.state().observe(getViewLifecycleOwner(), state -> {
             presenter.updateRepoState(state);
             checkShowInstallPreview();
+            if (!state.busy) PluginInstalledDialog.showIfPending(requireActivity(), repository);
         });
         repository.preview().observe(getViewLifecycleOwner(), preview -> {
             if (preview != null) checkShowInstallPreview();
+        });
+        repository.pendingActivation().observe(getViewLifecycleOwner(), installed -> {
+            if (installed != null) PluginInstalledDialog.showIfPending(requireActivity(), repository);
         });
 
         if (!repository.isBusy() && ((saved == null && getArguments() != null && getArguments().getBoolean("show_installed", false))
@@ -267,6 +271,12 @@ public class PluginFragment extends Fragment implements PluginPresenter.ViewCall
 
         presenter.recalculateState();
         MonetEngine.applyToViewTree(view, MonetEngine.resolveCurrentPalette(requireContext()));
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        if (repository != null) PluginInstalledDialog.showIfPending(requireActivity(), repository);
     }
 
     boolean selectAdjacentPluginTab(int offset) {

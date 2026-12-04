@@ -43,6 +43,16 @@ public final class PluginRepository extends AndroidViewModel {
     private volatile boolean installationSucceeded;
     private String installedDescription = "";
     private final MutableLiveData<Preview> preview = new MutableLiveData<>();
+    private final MutableLiveData<Installed> pendingActivation = new MutableLiveData<>();
+
+    /** 只记录本次安装成功的包；保留到用户选择或关闭安装完成弹窗。 */
+    public static final class Installed {
+        public final String id = UUID.randomUUID().toString();
+        public final List<String> names;
+        Installed(List<String> names) {
+            this.names = Collections.unmodifiableList(new ArrayList<>(names));
+        }
+    }
 
     public static final class Item {
         public final String name, description, version, source, installPath;
@@ -112,6 +122,35 @@ public final class PluginRepository extends AndroidViewModel {
     public boolean installationSucceeded() { return installationSucceeded; }
     public String installedDescription() { return installedDescription; }
     public LiveData<Preview> preview() { return preview; }
+    public LiveData<Installed> pendingActivation() { return pendingActivation; }
+
+    public boolean dismissActivation(String id) {
+        Installed installed = pendingActivation.getValue();
+        if (installed == null || !installed.id.equals(id)) return false;
+        pendingActivation.setValue(null);
+        return true;
+    }
+
+    public void activateInstalled(Installed installed) {
+        if (working.get() || !dismissActivation(installed.id)) return;
+        submit("正在立即启用已安装插件…", proot -> PluginActivationClient.activate(
+                HarnessController.get(getApplication()), installed.names));
+    }
+
+    public void restartAfterInstall(String id) {
+        if (working.get() || !dismissActivation(id)) return;
+        HarnessController controller = HarnessController.get(getApplication());
+        state.setValue(new State(items, false, "正在重启 DSH…"));
+        android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+        boolean accepted = controller.restartWeb(message -> main.post(() -> {
+            if (!working.get()) state.setValue(new State(items, false, SensitiveData.redact(message)));
+            if (!controller.getWebAuthUrl().isEmpty()
+                    && com.deepseekharness.app.HarnessService.currentInstance != null) {
+                com.deepseekharness.app.HarnessService.currentInstance.refreshNotification();
+            }
+        }));
+        if (!accepted) state.setValue(new State(items, false, "DSH 重启未能排队，请到启动页查看状态"));
+    }
 
     public boolean isChinaRegistryEnabled() {
         return ConfigStore.get(getApplication()).isPluginChinaRegistryEnabled();
@@ -224,10 +263,20 @@ public final class PluginRepository extends AndroidViewModel {
         installationSucceeded = false;
         installedDescription = selected.description;
         preview.setValue(null);
+        final List<String> installedNames = new ArrayList<>();
         submit("正在安装已确认的插件包…", proot -> {
             JSONObject output = result(proot.runPluginManager("install-preview " + ShellQuote.arg(selected.id)));
             installationSucceeded = "ok".equals(output.optString("status"));
+            if (installationSucceeded) {
+                JSONArray installed = output.optJSONArray("installed");
+                if (installed != null) for (int i = 0; i < installed.length(); i++) {
+                    String name = installed.getString(i);
+                    if (!name.isEmpty() && !installedNames.contains(name)) installedNames.add(name);
+                }
+            }
             return operationMessage(output);
+        }, () -> {
+            if (!installedNames.isEmpty()) pendingActivation.setValue(new Installed(installedNames));
         });
     }
 
