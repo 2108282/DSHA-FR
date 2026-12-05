@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """插件安装预览、更新发现、单版本回退与安全启动；由 plugin-manager 注入既有安装器。"""
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -525,9 +525,9 @@ class Lifecycle:
         return 0
 
     @contextmanager
-    def _official_recovery_lock(self):
+    def _official_recovery_lock(self, profile=None):
         """由当前 dsh 安装中的 withFileLock 持锁；Python 不自行删除或接管官方锁。"""
-        profile = self.local(self.builtin.PROFILE)
+        profile = self.local(self.builtin.PROFILE) if profile is None else profile
         lock = os.path.join(profile, 'package.json.lock')
         if os.path.realpath(profile) != os.path.abspath(profile) or os.path.islink(lock):
             raise ValueError('profile 或官方锁路径经过软链接，不能自动恢复')
@@ -570,6 +570,404 @@ await withFileLock(process.argv[2], async () => {
                 process.communicate(timeout=2)
             if process.returncode and not body_failed:
                 raise ValueError('官方锁助手未正常退出，保留诊断记录并请重新检查')
+
+    @staticmethod
+    def _cleanup_identity(path):
+        """不跟随链接；删除前用文件身份和时间戳回查规划时的完整输入。"""
+        if os.path.realpath(path) != os.path.abspath(path):
+            raise ValueError('清理路径经过软链接，保留全部文件：' + path)
+        info = os.lstat(path)
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise ValueError('清理路径类型无法确认：' + path)
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+
+    def _cleanup_profiles(self):
+        root = self.path('profiles')
+        if not os.path.lexists(root):
+            return []
+        if not stat.S_ISDIR(self._cleanup_identity(root)[2]):
+            raise ValueError('profiles 根路径不是目录，未清理：' + root)
+        profiles = []
+        for name in sorted(os.listdir(root)):
+            # pnpm 的共享存储不是 profile，绝不能递归扫描其 package.json。
+            if name == 'node_modules':
+                continue
+            path = os.path.join(root, name)
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name) \
+                    or not stat.S_ISDIR(self._cleanup_identity(path)[2]):
+                raise ValueError('无法确认 profile 目录，未清理：' + path)
+            manifest = os.path.join(path, 'package.json')
+            if not os.path.lexists(manifest) or not stat.S_ISREG(self._cleanup_identity(manifest)[2]):
+                raise ValueError('profile 清单缺失或类型异常，无法确认引用，未清理：' + path)
+            profiles.append(path)
+        return profiles
+
+    @staticmethod
+    def _cleanup_json(text):
+        def pairs(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ValueError('JSON 记录包含重复字段')
+                result[key] = value
+            return result
+        return json.loads(text, object_pairs_hook=pairs)
+
+    def _cleanup_yaml(self, text):
+        """安全解析锁文件；没有 Python YAML 时复用官方安装随附的 yaml。"""
+        try:
+            import yaml
+        except ImportError:
+            node, dsh = shutil.which('node'), shutil.which('dsh')
+            if not node or not dsh:
+                raise ValueError('缺少 pnpm 锁文件解析器，保留全部归档')
+            script = """
+import { realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
+const require = createRequire(realpathSync(process.argv[1]));
+const { parseDocument } = require('yaml');
+let text = '';
+for await (const chunk of process.stdin) text += chunk;
+const doc = parseDocument(text, { uniqueKeys: true });
+if (doc.errors.length) throw doc.errors[0];
+process.stdout.write(JSON.stringify(doc.toJS({ maxAliasCount: 100 })));
+"""
+            process = subprocess.run([node, '--input-type=module', '-e', script, dsh], input=text,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+            if process.returncode:
+                raise ValueError('pnpm 锁文件无法安全解析，保留全部归档')
+            return self._cleanup_json(process.stdout)
+        class Loader(yaml.SafeLoader):
+            pass
+        def mapping(loader, node, deep=False):
+            result = {}
+            for key_node, value_node in node.value:
+                key = loader.construct_object(key_node, deep=deep)
+                if not isinstance(key, (str, int, float, bool)) or key in result:
+                    raise ValueError('pnpm 锁文件含重复或复杂键')
+                result[key] = loader.construct_object(value_node, deep=deep)
+            return result
+        Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+        return yaml.load(text, Loader=Loader)
+
+    def _cleanup_writers(self, locks):
+        web = self.local(self.builtin.PROFILE)
+        self._reconcile_processes(locks.get(web))
+        for profile, identity in locks.items():
+            lock = os.path.join(profile, 'package.json.lock')
+            held = os.lstat(lock)
+            if not stat.S_ISREG(held.st_mode) or os.path.realpath(lock) != os.path.abspath(lock):
+                raise ValueError('官方锁类型发生变化，未清理')
+            with open(lock, encoding='ascii') as stream:
+                record = stream.read(64)
+            if (held.st_dev, held.st_ino, int(record.strip())) != identity or record != str(identity[2]) + '\n':
+                raise ValueError('官方锁身份发生变化，未清理')
+            os.kill(identity[2], 0)
+            with open('/proc/' + str(identity[2]) + '/stat', encoding='ascii') as stream:
+                if stream.read().rsplit(') ', 1)[1].split()[0] in ('Z', 'X'):
+                    raise ValueError('官方锁助手已退出，未清理')
+        # 下载/预览不一定持 DSHA 锁；不能与另一条管理器命令并行清理临时包。
+        for pid in os.listdir('/proc'):
+            if not pid.isdigit() or int(pid) == os.getpid():
+                continue
+            try:
+                with open('/proc/' + pid + '/cmdline', 'rb') as stream:
+                    args = [part.decode('utf-8', 'replace') for part in stream.read().split(b'\0') if part]
+                if any(os.path.basename(arg) == 'plugin-manager.py' for arg in args[:3]):
+                    raise ValueError('其他插件管理命令仍在运行，未清理：PID ' + pid)
+                if any(re.fullmatch(r'(?:npm(?:\.c?js)?|yarn(?:\.c?js)?|corepack)', os.path.basename(arg))
+                       for arg in args[:3]):
+                    raise ValueError('其他包管理器仍在运行，未清理：PID ' + pid)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+
+    def _cleanup_plan(self, profiles):
+        watched, references, candidates = {}, set(), []
+        kept = {'archives': 0, 'histories': 0, 'previews': 0, 'retired': 0}
+        maximum = self.g.get('MAX_FILES', 20000)
+
+        def watch(path):
+            identity = self._cleanup_identity(path)
+            previous = watched.setdefault(path, identity)
+            if previous != identity:
+                raise ValueError('规划期间文件发生变化：' + path)
+            return identity
+
+        def text_file(path):
+            identity = watch(path)
+            if not stat.S_ISREG(identity[2]) or identity[3] > 16 * 1024 * 1024:
+                raise ValueError('清理记录不是普通文件或过大：' + path)
+            with open(path, encoding='utf-8') as stream:
+                return stream.read()
+
+        def document(path):
+            value = self._cleanup_json(text_file(path))
+            if not isinstance(value, dict):
+                raise ValueError('清理记录不是对象：' + path)
+            return value
+
+        def directory(path):
+            if not os.path.lexists(path):
+                return []
+            if not stat.S_ISDIR(watch(path)[2]):
+                raise ValueError('插件管理目录类型异常：' + path)
+            return sorted(os.listdir(path))
+
+        def strings(value, active=None, seen=None):
+            active = set() if active is None else active
+            seen = set() if seen is None else seen
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, (dict, list)):
+                if id(value) in active:
+                    raise ValueError('锁文件包含循环引用')
+                if id(value) in seen:
+                    return
+                if len(active) > 100 or len(seen) > 100000:
+                    raise ValueError('锁文件结构过大或嵌套过深')
+                active.add(id(value))
+                seen.add(id(value))
+                for item in (list(value) + list(value.values()) if isinstance(value, dict) else value):
+                    yield from strings(item, active, seen)
+                active.remove(id(value))
+            elif value is not None and not isinstance(value, (int, float, bool)):
+                raise ValueError('锁文件包含未知数据类型')
+
+        def collect(value, base, target=references):
+            for item in strings(value):
+                # pnpm 的 key/version 会附加 peer 后缀，文件名出现即保留，宁可多留。
+                target.update(os.path.join(self.path('plugin-archives'), filename.lower()) for filename in
+                              re.findall(r'[a-fA-F0-9]{64}\.tgz', urllib.parse.unquote(item)))
+                sources = [match[1] for match in re.finditer(r'(?:file|link):([^\r\n]+)', item)]
+                if item.startswith(('/', './', '../', '~/')):
+                    sources.append(item)
+                for source in sources:
+                    source = urllib.parse.unquote(source.split('(', 1)[0])
+                    if not source or '\x00' in source or '\\' in source:
+                        raise ValueError('本地依赖路径无法确认')
+                    if source.startswith('//'):
+                        source = source[2:]
+                        if not source.startswith('/'):
+                            raise ValueError('本地依赖包含远端主机，无法确认')
+                    # npm 本地规格和 URI 对 ?/# 的解释可能不同；两种解释一并保留。
+                    for interpretation in {source, re.split(r'[?#]', source, maxsplit=1)[0]}:
+                        if not interpretation:
+                            raise ValueError('本地依赖 URI 路径无法确认')
+                        interpretation = os.path.expanduser(interpretation)
+                        path = self.local(interpretation) if os.path.isabs(interpretation) else os.path.join(base, interpretation)
+                        # 同时保护词法路径和解析目标，任何一端命中都不能删除。
+                        target.update((os.path.abspath(path), os.path.realpath(path)))
+
+        def manifest(path, target=references):
+            doc = document(path)
+            for section in ('dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'):
+                group = doc.get(section, {})
+                if not isinstance(group, dict) or any(not isinstance(spec, str) for spec in group.values()):
+                    raise ValueError('profile 依赖格式异常：' + path)
+                collect(group, os.path.dirname(path), target)
+            return doc
+
+        def state(path, expected=None, target=references):
+            doc = document(path)
+            name = doc.get('name')
+            if not self.builtin.valid_name(name) or (expected is not None and name != expected):
+                raise ValueError('历史或事务备份的插件名异常：' + path)
+            if doc.get('schema') == 2:
+                if not doc.get('archive') and doc.get('existed') is False:
+                    if doc.get('archive') != '' or doc.get('sha256') != '':
+                        raise ValueError('空快照记录不完整：' + path)
+                    return doc
+                archive = self.local(doc.get('archive', '')) if isinstance(doc.get('archive'), str) else ''
+                digest = doc.get('sha256', '')
+                root = self.path('plugin-archives')
+                if not archive or not os.path.isabs(archive) or os.path.dirname(archive) != root \
+                        or not re.fullmatch(r'[a-f0-9]{64}\.tgz', os.path.basename(archive)) \
+                        or not isinstance(digest, str) or digest.lower() != os.path.basename(archive)[:-4]:
+                    raise ValueError('恢复归档记录无法确认：' + path)
+                identity = watch(archive)
+                if not stat.S_ISREG(identity[2]) or identity[3] <= 0:
+                    raise ValueError('恢复归档不是非空普通文件：' + path)
+                target.add(archive)
+            elif doc.get('schema') not in (None, 1):
+                raise ValueError('未知历史版本，保留全部文件：' + path)
+            else:
+                package = os.path.join(os.path.dirname(path), 'package', 'package.json')
+                pkg = manifest(package, target)
+                if pkg.get('name') != name or str(pkg.get('version', '')) != str(doc.get('version', '')):
+                    raise ValueError('旧版历史包与记录不一致：' + path)
+            collect(doc, os.path.dirname(path), target)
+            return doc
+
+        def tree(path):
+            total, entries = 0, 0
+            pending = [path]
+            while pending:
+                current = pending.pop()
+                identity = watch(current)
+                entries += 1
+                if entries > maximum:
+                    raise ValueError('候选目录超过清理扫描上限，保留：' + path)
+                if stat.S_ISDIR(identity[2]):
+                    pending.extend(os.path.join(current, name) for name in directory(current))
+                else:
+                    total += identity[3]
+            return total
+
+        for profile in profiles:
+            watch(profile)
+            package = os.path.join(profile, 'package.json')
+            lock = os.path.join(profile, 'pnpm-lock.yaml')
+            if os.path.lexists(package):
+                manifest(package)
+            if os.path.lexists(lock):
+                text = text_file(lock)
+                doc = self._cleanup_yaml(text)
+                if not isinstance(doc, dict) or not isinstance(doc.get('lockfileVersion'), (str, int, float)):
+                    raise ValueError('pnpm 锁文件版本或结构无法确认：' + lock)
+                collect(doc, profile)
+
+        histories = self.path('plugin-history')
+        for key in directory(histories):
+            path = os.path.join(histories, key)
+            if not re.fullmatch(r'[a-f0-9]{32}', key):
+                raise ValueError('未知历史记录，保留全部文件：' + path)
+            directory(path)
+            doc = state(os.path.join(path, 'state.json'))
+            if hashlib.sha256(doc['name'].encode()).hexdigest()[:32] != key:
+                raise ValueError('插件历史目录与插件名不匹配：' + path)
+            kept['histories'] += 1
+
+        transactions = self.path('plugin-transactions')
+        for key in directory(transactions):
+            path = os.path.join(transactions, key)
+            children = directory(path)
+            if not re.fullmatch(r'[a-f0-9]{32}', key):
+                raise ValueError('未知插件事务，保留全部文件：' + path)
+            operation = document(os.path.join(path, 'operation.json'))
+            if operation.get('phase') not in ('restored', 'committed') \
+                    or not self.builtin.valid_name(operation.get('name')):
+                raise ValueError('存在未结束或未知插件事务，未清理：' + path)
+            if set(children) - {'operation.json', 'writer.json', 'backup', 'previous-history'}:
+                raise ValueError('事务包含未知记录，未清理：' + path)
+            held_refs = set()
+            for child in ('backup', 'previous-history'):
+                if child in children:
+                    if child == 'previous-history' and operation['phase'] == 'restored':
+                        raise ValueError('恢复事务仍保存待归位历史，未清理：' + path)
+                    state(os.path.join(path, child, 'state.json'), operation['name'], held_refs)
+            if 'writer.json' in children:
+                writer = document(os.path.join(path, 'writer.json'))
+                pid = writer.get('pid')
+                if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+                    raise ValueError('事务 writer 身份无法确认：' + path)
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    raise ValueError('事务 writer PID 仍存在，未清理：' + str(pid))
+            candidates.append({'path': path, 'kind': 'transaction', 'bytes': tree(path), '_references': held_refs})
+
+        previews = self.path('plugin-previews')
+        for key in directory(previews):
+            path = os.path.join(previews, key)
+            children = directory(path)
+            if not re.fullmatch(r'[a-f0-9]{32}', key) or set(children) != {'preview.json', 'archive'}:
+                raise ValueError('预览未完成或包含未知记录，未清理：' + path)
+            preview = document(os.path.join(path, 'preview.json'))
+            created = preview.get('createdAt')
+            digest = preview.get('sha256', '')
+            if preview.get('previewId') != key or not isinstance(created, (int, float)) \
+                    or isinstance(created, bool) or not 0 < created <= time.time() \
+                    or not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest) \
+                    or not isinstance(preview.get('items'), list) or not preview['items'] \
+                    or any(not isinstance(item, dict) or not self.builtin.valid_name(item.get('name'))
+                           for item in preview['items']):
+                raise ValueError('预览记录无法确认，未清理：' + path)
+            size = tree(path)
+            if self.digest(os.path.join(path, 'archive')) != digest:
+                raise ValueError('预览归档校验失败，未清理：' + path)
+            if time.time() - created > 7200 and time.time() - os.path.getmtime(path) > 7200:
+                candidates.append({'path': path, 'kind': 'preview', 'bytes': size, '_references': set()})
+            else:
+                references.add(path)
+                collect(preview, path)
+                kept['previews'] += 1
+
+        # retired 可能含本地依赖或全局链接；本轮只保留，不递归读取或删除。
+        retired = self.path('plugin-retired')
+        kept['retired'] = len(directory(retired))
+        archives = self.path('plugin-archives')
+        for filename in directory(archives):
+            path = os.path.join(archives, filename)
+            identity = watch(path)
+            if not re.fullmatch(r'[a-f0-9]{64}\.tgz', filename) or not stat.S_ISREG(identity[2]) \
+                    or identity[3] <= 0 or self.digest(path) != filename[:-4]:
+                raise ValueError('归档名称、类型或内容无法确认，未清理：' + path)
+            candidates.append({'path': path, 'kind': 'archive', 'bytes': identity[3], '_references': set()})
+
+        def referenced(item):
+            path = item['path']
+            return any(os.path.commonpath([path, ref]) in (path, ref) for ref in references)
+
+        # 若一个已结束事务仍被本地依赖引用，连同其中恢复归档一并保留。
+        changed = True
+        while changed:
+            changed = False
+            for item in list(candidates):
+                if referenced(item):
+                    references.update(item['_references'])
+                    candidates.remove(item)
+                    kept[item['kind'] + 's'] = kept.get(item['kind'] + 's', 0) + 1
+                    changed = True
+        for item in candidates:
+            item.pop('_references')
+        return candidates, kept, watched
+
+    def cleanup_archives(self, commit=False):
+        """无定时的按引用 GC；默认仅规划，任一未知输入均在删除前失败关闭。"""
+        result = {'status': 'skipped', 'message': '', 'bytesFreed': 0, 'bytesReclaimable': 0,
+                  'candidates': [], 'deleted': [], 'candidateCount': 0, 'deletedCount': 0,
+                  'kept': {}, 'retiredPolicy': '保留全部退役目录，尚未证明全局链接和本地依赖均已解除'}
+        deleting = None
+        try:
+            with self.builtin.operation_lock(blocking=False), ExitStack() as stack:
+                self._cleanup_identity(self.home)
+                profiles = self._cleanup_profiles()
+                locks = {profile: stack.enter_context(self._official_recovery_lock(profile)) for profile in profiles}
+                self._cleanup_writers(locks)
+                candidates, kept, watched = self._cleanup_plan(profiles)
+                if profiles != self._cleanup_profiles():
+                    raise ValueError('规划期间 profile 列表发生变化，未清理')
+                self._cleanup_writers(locks)
+                for path, identity in watched.items():
+                    if self._cleanup_identity(path) != identity:
+                        raise ValueError('规划后文件发生变化，未清理：' + path)
+                result.update(candidates=candidates, candidateCount=len(candidates), kept=kept,
+                              bytesReclaimable=sum(item['bytes'] for item in candidates))
+                if commit:
+                    # 先删除终结事务，再删无引用归档；出错即停，不继续扩大部分清理。
+                    for item in sorted(candidates, key=lambda item: item['kind'] == 'archive'):
+                        if self._cleanup_identity(item['path']) != watched[item['path']]:
+                            raise ValueError('删除前候选发生变化，停止清理：' + item['path'])
+                        deleting = item['path']
+                        if item['kind'] == 'archive':
+                            os.unlink(item['path'])
+                        else:
+                            shutil.rmtree(item['path'])
+                        result['deleted'].append(item)
+                        result['bytesFreed'] += item['bytes']
+                        result['deletedCount'] += 1
+                        deleting = None
+                result.update(status='ok', message=('已清理 %d 项无引用插件文件' % result['deletedCount'])
+                              if commit else ('仅规划：%d 项无引用插件文件可清理' % len(candidates)))
+        except Exception as error:
+            result.update(status='partial' if result['deleted'] or deleting is not None else 'skipped',
+                          message='插件空间清理已保守停止：' + str(error))
+            if deleting is not None:
+                result.update(failedPath=deleting, bytesFreedIsLowerBound=True)
+        return result
 
     def recover_pending(self):
         """刷新时仅确认完整旧态；不联网、不重装、不恢复不一致的文件。"""

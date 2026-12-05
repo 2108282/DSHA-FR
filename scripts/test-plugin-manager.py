@@ -1811,5 +1811,276 @@ else:
             self.assertEqual('Z', state, '超时后的子孙进程不得仍运行')
 
 
+class ArchiveCleanupSafetyTest(PluginTestBase):
+    tree_state = OfficialInstallTransactionTest.tree_state
+
+    def setUp(self):
+        super().setUp()
+        self.life = self.manager.lifecycle()
+        self.profile('web')
+        self.locked_profiles = []
+        self.locks = patch.object(self.life, '_official_recovery_lock', self.official_lock_fixture)
+        self.processes = patch.object(self.life, '_reconcile_processes', return_value=None)
+        self.locks.start()
+        self.processes.start()
+
+    def tearDown(self):
+        self.processes.stop()
+        self.locks.stop()
+        super().tearDown()
+
+    def profile(self, name, **groups):
+        directory = self.home / 'profiles' / name
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'package.json').write_text(json.dumps({
+            'name': 'isolated-' + name, 'private': True,
+            'dependencies': {}, 'dsh': {'profile': {'bundles': []}}, **groups}))
+        return directory
+
+    def archive(self, label):
+        source = self.package(self.root / ('gc-' + label), 'dsh-' + label, '1.0.0')
+        return Path(self.manager.store_plugin_archive(str(source)))
+
+    def terminal(self, key='a', phase='committed'):
+        work = self.home / 'plugin-transactions' / (key * 32)
+        work.mkdir(parents=True)
+        (work / 'operation.json').write_text(json.dumps({'name': 'dsh-demo', 'phase': phase}))
+        return work
+
+    @contextlib.contextmanager
+    def official_lock_fixture(self, profile=None):
+        directory = Path(profile) if profile is not None else self.home / 'profiles/web'
+        lock = directory / 'package.json.lock'
+        self.locked_profiles.append(directory.name)
+        with lock.open('x') as stream:
+            stream.write(str(os.getpid()) + '\n')
+            stream.flush()
+            held = os.fstat(stream.fileno())
+            try:
+                yield held.st_dev, held.st_ino, os.getpid()
+            finally:
+                lock.unlink()
+
+    def protected_state(self):
+        return {name: self.tree_state(self.home / name) for name in (
+            'plugin-archives', 'plugin-transactions', 'plugin-history', 'plugin-retired', 'profiles')}
+
+    def assert_skips_without_deletion(self):
+        before = self.protected_state()
+        outcome = self.life.cleanup_archives(commit=True)
+        self.assertEqual('skipped', outcome['status'], outcome)
+        self.assertEqual([], outcome['deleted'], outcome)
+        self.assertEqual(0, outcome['bytesFreed'], outcome)
+        self.assertEqual(before, self.protected_state())
+        return outcome
+
+    def test_dry_run_then_commit_deletes_only_unreferenced_archives_and_terminal_transactions(self):
+        retained = self.archive('retained')
+        garbage = self.archive('garbage')
+        self.profile('web', dependencies={'dsh-retained': 'file:' + self.manager.container_path(str(retained))})
+        committed = self.terminal('a', 'committed')
+        restored = self.terminal('b', 'restored')
+        retired = self.home / 'plugin-retired' / ('c' * 32)
+        self.package(retired / 'package', 'dsh-retired')
+        before = self.protected_state()
+        preview = self.life.cleanup_archives()
+        self.assertEqual('ok', preview['status'], preview)
+        self.assertEqual([], preview['deleted'])
+        self.assertEqual(0, preview['bytesFreed'])
+        self.assertGreaterEqual(preview['bytesReclaimable'], garbage.stat().st_size)
+        self.assertEqual(before, self.protected_state(), 'dry-run 必须保持所有业务文件')
+        outcome = self.life.cleanup_archives(commit=True)
+        self.assertEqual('ok', outcome['status'], outcome)
+        self.assertTrue(retained.is_file())
+        self.assertFalse(garbage.exists())
+        self.assertFalse(committed.exists())
+        self.assertFalse(restored.exists())
+        self.assertTrue((retired / 'package/index.js').is_file())
+        self.assertGreater(outcome['bytesFreed'], 0)
+        self.assertEqual([], self.command_calls)
+
+    def test_all_profile_dependency_groups_and_lockfile_file_link_references_are_retained(self):
+        retained = [self.archive(label) for label in ('dependency', 'dev', 'optional', 'lock-file', 'lock-link')]
+        web = self.profile('web', dependencies={'dsh-dependency': 'file:' + self.manager.container_path(str(retained[0]))})
+        desktop = self.profile('desktop', devDependencies={
+            'dsh-dev': 'link:' + os.path.relpath(retained[1], self.home / 'profiles/desktop')})
+        unknown = self.profile('future-profile.1', optionalDependencies={
+            'dsh-optional': 'file:' + str(retained[2])})
+        relative = os.path.relpath(retained[3], web)
+        # 真实 pnpm importer、resolution 和 packages key 都可能保存 file/link 路径。
+        (web / 'pnpm-lock.yaml').write_text(
+            "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n"
+            "      dsh-lock-file:\n        specifier: file:" + relative + "\n        version: file:" + relative + "\n"
+            "packages:\n  'dsh-lock-file@file:" + relative + "':\n    resolution: {tarball: 'file:" + relative + "'}\n")
+        (desktop / 'pnpm-lock.yaml').write_text(
+            "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n"
+            "      dsh-lock-link:\n        specifier: 'link:" + self.manager.container_path(str(retained[4])) + "'\n"
+            "        version: 'link:" + self.manager.container_path(str(retained[4])) + "'\n")
+        garbage = self.archive('unreferenced')
+        # profiles/node_modules 是共享依赖目录，里面的包不是 profile。
+        shared = self.home / 'profiles/node_modules'
+        self.package(shared / 'some-library', 'some-library')
+        (shared / 'package.json').write_text('{not a profile manifest')
+        shared_before = self.tree_state(shared)
+        outcome = self.life.cleanup_archives(commit=True)
+        self.assertEqual('ok', outcome['status'], outcome)
+        for archive in retained:
+            self.assertTrue(archive.is_file(), str(archive))
+        self.assertFalse(garbage.exists())
+        self.assertEqual(shared_before, self.tree_state(shared))
+        self.assertEqual({'web', 'desktop', unknown.name}, set(self.locked_profiles))
+        self.assertNotIn('node_modules', self.locked_profiles)
+
+    def test_schema2_history_survives_cleanup_and_still_rolls_back(self):
+        for version in ('1.0.0', '2.0.0'):
+            self.life.install_package('dsh-demo@' + version, 'dsh-demo', version)
+        history = self.life.history_info('dsh-demo')
+        snapshot = Path(history['archive'])
+        original = snapshot.read_bytes()
+        garbage = self.archive('history-orphan')
+        outcome = self.life.cleanup_archives(commit=True)
+        self.assertEqual('ok', outcome['status'], outcome)
+        self.assertEqual(original, snapshot.read_bytes())
+        self.assertFalse(garbage.exists())
+        self.life.rollback('dsh-demo', '1.0.0')
+        actual = Path(self.manager.resolve_profile_plugin_dir('dsh-demo'))
+        self.assertEqual('1.0.0', self.manager.read_json(actual / 'package.json')['version'])
+
+    def test_legacy_history_package_survives_cleanup_and_still_rolls_back(self):
+        self.life.install_package('dsh-demo@2.0.0', 'dsh-demo', '2.0.0')
+        history = Path(self.life.history_path('dsh-demo'))
+        self.package(history / 'package', 'dsh-demo', '1.0.0')
+        (history / 'state.json').write_text(json.dumps({'name': 'dsh-demo', 'version': '1.0.0', 'source': 'legacy'}))
+        original = self.tree_state(history)
+        garbage = self.archive('legacy-orphan')
+        outcome = self.life.cleanup_archives(commit=True)
+        self.assertEqual('ok', outcome['status'], outcome)
+        self.assertEqual(original, self.tree_state(history))
+        self.assertFalse(garbage.exists())
+        self.life.rollback('dsh-demo', '1.0.0')
+        actual = Path(self.manager.resolve_profile_plugin_dir('dsh-demo'))
+        self.assertEqual('1.0.0', self.manager.read_json(actual / 'package.json')['version'])
+
+    def test_pending_or_corrupt_transaction_prevents_even_previously_planned_deletions(self):
+        self.archive('pending-orphan')
+        self.terminal('a')
+        pending = self.terminal('f') / 'operation.json'
+        for payload in ('{"name":"dsh-demo","phase":"uncertain"}', '{', '[]', '{}',
+                        '{"name":"dsh-demo","phase":"future-phase"}'):
+            with self.subTest(payload=payload):
+                pending.write_text(payload)
+                self.assert_skips_without_deletion()
+
+    def test_corrupt_profile_lockfile_or_history_fails_closed_before_deleting(self):
+        self.archive('corrupt-orphan')
+        self.terminal()
+        profile = self.home / 'profiles/web'
+        manifest = profile / 'package.json'
+        original = manifest.read_bytes()
+        for payload in ('{', '[]', '{"dependencies": []}', '{"dependencies":{"dsh-demo":false}}'):
+            with self.subTest(manifest=payload):
+                manifest.write_text(payload)
+                self.assert_skips_without_deletion()
+        manifest.write_bytes(original)
+        lockfile = profile / 'pnpm-lock.yaml'
+        lockfile.write_text('importers: [unterminated')
+        self.assert_skips_without_deletion()
+        lockfile.unlink()
+        history = Path(self.life.history_path('dsh-demo')); history.mkdir()
+        (history / 'state.json').write_text('{')
+        self.assert_skips_without_deletion()
+
+    def test_symlinked_archive_or_transaction_record_is_never_followed_or_partly_deleted(self):
+        orphan = self.archive('symlink-orphan')
+        terminal = self.terminal()
+        outside = self.root / 'outside-archive'; outside.write_bytes(b'outside sentinel')
+        link = orphan.with_name('f' * 64 + '.tgz')
+        os.symlink(outside, link)
+        self.assert_skips_without_deletion()
+        self.assertEqual(b'outside sentinel', outside.read_bytes())
+        link.unlink()
+        record = terminal / 'operation.json'
+        saved = self.root / 'operation-copy.json'; saved.write_bytes(record.read_bytes())
+        record.unlink(); os.symlink(saved, record)
+        self.assert_skips_without_deletion()
+        self.assertTrue(record.is_symlink())
+
+    def test_active_operation_writer_or_official_lock_failure_skips_and_releases_acquired_locks(self):
+        self.archive('busy-orphan')
+        self.terminal()
+        with self.manager.builtin.operation_lock():
+            started = time.monotonic()
+            self.assert_skips_without_deletion()
+            self.assertLess(time.monotonic() - started, 1)
+        with patch.object(self.life, '_reconcile_processes', side_effect=ValueError('仍有 pnpm 活 writer')):
+            self.assert_skips_without_deletion()
+        self.profile('z-last')
+        fixture = self.official_lock_fixture
+        @contextlib.contextmanager
+        def lock_busy(profile=None):
+            if Path(profile).name == 'z-last':
+                raise ValueError('官方锁忙')
+            with fixture(profile) as identity:
+                yield identity
+        with patch.object(self.life, '_official_recovery_lock', lock_busy):
+            self.assert_skips_without_deletion()
+        self.assertFalse(list((self.home / 'profiles').glob('*/package.json.lock')))
+        outcome = self.life.cleanup_archives(commit=True)
+        self.assertEqual('ok', outcome['status'], outcome)
+
+
+class ArchiveCleanupDispatchTest(PluginTestBase):
+    def run_main_result(self, command, payload, cleanup=None):
+        def dispatch():
+            self.manager.result(payload['status'], payload['message'],
+                                **{key: value for key, value in payload.items()
+                                   if key not in ('status', 'message')})
+            return 0
+
+        life = self.manager.lifecycle()
+        with patch.object(self.manager.sys, 'argv', [str(ASSET), command]), \
+                patch.object(self.manager, '_dispatch', side_effect=dispatch), \
+                patch.object(life, 'cleanup_archives', return_value=cleanup) as clean:
+            code = self.manager.main()
+        result = json.loads(self.out.getvalue().split('PLUGIN_RESULT: ')[-1])
+        return code, result, clean
+
+    def test_list_and_recover_without_changes_skip_archive_cleanup(self):
+        for command, payload in (
+                ('list', {'status': 'ok', 'message': '列表已同步', 'items': []}),
+                ('recover', {'status': 'ok', 'message': '', 'recovered': []})):
+            with self.subTest(command=command):
+                self.out.seek(0); self.out.truncate(0)
+                code, result, clean = self.run_main_result(command, payload)
+                self.assertEqual(0, code)
+                self.assertEqual(payload['status'], result['status'])
+                clean.assert_not_called()
+
+    def test_changed_delete_runs_cleanup_but_cleanup_error_preserves_business_result(self):
+        code, result, clean = self.run_main_result(
+            'delete', {'status': 'ok', 'message': '插件已删除', 'removed': ['dsh-demo']},
+            {'status': 'ok', 'candidates': [], 'deletedCount': 0, 'bytesFreed': 0})
+        self.assertEqual(0, code)
+        self.assertEqual('ok', result['status'])
+        self.assertEqual(['dsh-demo'], result['removed'])
+        clean.assert_called_once_with(commit=True)
+
+        self.out.seek(0); self.out.truncate(0)
+        def dispatch_installed():
+            self.manager.result('ok', '插件已安装', installed=['dsh-demo'])
+            return 0
+        life = self.manager.lifecycle()
+        with patch.object(self.manager.sys, 'argv', [str(ASSET), 'install-preview']), \
+                patch.object(self.manager, '_dispatch', side_effect=dispatch_installed), \
+                patch.object(life, 'cleanup_archives', side_effect=OSError('archive busy')) as clean:
+            code = self.manager.main()
+        result = json.loads(self.out.getvalue().split('PLUGIN_RESULT: ')[-1])
+        self.assertEqual(0, code)
+        self.assertEqual('ok', result['status'])
+        self.assertIn('插件已安装', result['message'])
+        self.assertIn('归档清理未完成', result['message'])
+        clean.assert_called_once_with(commit=True)
+
+
 if __name__ == "__main__":
     unittest.main()

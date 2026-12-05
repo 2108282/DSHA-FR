@@ -25,6 +25,64 @@ if not ASSET.exists():
 
 @unittest.skipUnless(shutil.which('dsh') and shutil.which('pnpm'), '需要本机已安装的 dsh 和 pnpm')
 class OfficialCliIntegrationTest(unittest.TestCase):
+    def test_real_archive_cleanup_locks_all_profiles_and_releases_on_contention(self):
+        with tempfile.TemporaryDirectory(prefix='dsha-gc-integration-') as temporary:
+            root = Path(temporary)
+            home = root / 'root/.dsh'
+            profiles = [home / 'profiles' / name for name in ('a-first', 'web', 'z-last')]
+            for profile in profiles:
+                profile.mkdir(parents=True)
+                (profile / 'package.json').write_text(json.dumps({
+                    'name': 'isolated-' + profile.name, 'private': True, 'dependencies': {},
+                    'dsh': {'profile': {'bundles': []}}}))
+            with patch.dict(os.environ, {'DSHA_TEST_ROOT': str(root), 'DSH_HOME': str(home)}):
+                spec = importlib.util.spec_from_file_location('gc_manager', ASSET)
+                manager = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(manager)
+                life = manager.lifecycle()
+                package = self.package(root, '1.0.0', b'GC orphan payload\x00')
+                archive = Path(manager.store_plugin_archive(str(package)))
+                original = archive.read_bytes()
+                official_lock = life._official_recovery_lock
+                acquired = []
+
+                @contextlib.contextmanager
+                def observe_lock(profile=None):
+                    with official_lock(profile) as identity:
+                        acquired.append(Path(profile).name)
+                        yield identity
+
+                # 后一个 profile 被真实官方 helper 占用；之前取得的锁必须全部释放。
+                with official_lock(str(profiles[-1])):
+                    busy_lock = profiles[-1] / 'package.json.lock'
+                    owner = busy_lock.read_bytes()
+                    with patch.object(life, '_official_recovery_lock', observe_lock):
+                        blocked = life.cleanup_archives(commit=True)
+                    self.assertEqual('skipped', blocked['status'], blocked)
+                    self.assertEqual([], blocked['deleted'])
+                    self.assertEqual(0, blocked['bytesFreed'])
+                    self.assertEqual(original, archive.read_bytes())
+                    self.assertEqual(owner, busy_lock.read_bytes())
+                    self.assertEqual(['a-first', 'web'], acquired)
+                    for profile in profiles[:-1]:
+                        self.assertFalse((profile / 'package.json.lock').exists())
+                self.assertFalse(busy_lock.exists())
+
+                acquired.clear()
+                with patch.object(life, '_official_recovery_lock', observe_lock):
+                    completed = life.cleanup_archives(commit=True)
+                self.assertEqual('ok', completed['status'], completed)
+                self.assertEqual(['a-first', 'web', 'z-last'], acquired)
+                self.assertFalse(archive.exists())
+                self.assertEqual(1, completed['deletedCount'])
+                for profile in profiles:
+                    self.assertFalse((profile / 'package.json.lock').exists())
+                # 清理成功后再次实际取得每把锁，证明释放后仍可由官方 writer 使用。
+                for profile in profiles:
+                    with official_lock(str(profile)):
+                        self.assertTrue((profile / 'package.json.lock').is_file())
+                    self.assertFalse((profile / 'package.json.lock').exists())
+
     def test_real_official_lock_recovery_preserves_plugin_and_releases_dead_lock(self):
         with tempfile.TemporaryDirectory(prefix='dsha-recovery-integration-') as temporary:
             root = Path(temporary)

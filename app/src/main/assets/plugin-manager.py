@@ -38,6 +38,8 @@ MAX_FILES = 50000
 TRUSTED_REGISTRIES = ("https://registry.npmmirror.com", "https://registry.npmjs.org")
 
 _lifecycle = None
+_last_result = None
+_defer_result = False
 
 
 def lifecycle():
@@ -51,8 +53,10 @@ def lifecycle():
 
 
 def result(status, message, **extra):
-    print("PLUGIN_RESULT: " + json.dumps(dict(status=status, message=message, **extra),
-                                         ensure_ascii=False), flush=True)
+    global _last_result
+    _last_result = dict(status=status, message=message, **extra)
+    if not _defer_result:
+        print("PLUGIN_RESULT: " + json.dumps(_last_result, ensure_ascii=False), flush=True)
 
 
 def read_json(path, default=None):
@@ -960,10 +964,13 @@ def cmd_official_archive(archive, subdir, expected_items, archive_digest, source
         for name, (root, version) in actual.items():
             if expected[name] and version != expected[name]:
                 raise ValueError("插件版本与预览不一致：" + name)
-            tarball = store_plugin_archive(root)
             try:
-                result = lifecycle().install_package("file:" + tarball, name, version, source=source,
-                                                     registry=registry)
+                # 发布归档到安装登记共用锁，防止回收器把尚未登记的新包当成孤立归档。
+                with builtin.operation_lock():
+                    lifecycle()._check_pending_transactions()
+                    tarball = store_plugin_archive(root)
+                    result = lifecycle()._install_package_locked("file:" + tarball, name, version,
+                                                                 source=source, registry=registry)
                 installed.append(name)
                 package_results.append({"name": name, **result})
             except OfficialInstallUncertain as error:
@@ -1234,9 +1241,9 @@ def cmd_npm(package, *, consume=None, registry=""):
         return (consume or cmd_import)(target, source="npm:" + spec)
 
 
-def main():
+def _dispatch():
     args = sys.argv[1:]
-    if args and args[0] not in ('list', 'reconcile', 'recover'):
+    if args and args[0] not in ('list', 'reconcile', 'recover', 'cleanup'):
         os.makedirs(local(DSH_HOME), exist_ok=True)
     try:
         if args[0] == "inspect" and len(args) == 2:
@@ -1277,6 +1284,10 @@ def main():
             return lifecycle().reconcile(args[1], commit=len(args) == 3)
         if args == ['recover']:
             return lifecycle().recover_pending()
+        if args in (['cleanup'], ['cleanup', '--commit']):
+            cleaned = lifecycle().cleanup_archives(commit=len(args) == 2)
+            result(cleaned['status'], cleaned.get('message', ''), cleanup=cleaned)
+            return 0 if cleaned['status'] == 'ok' else 1
         if args[0] == "list":
             return cmd_list()
         raise ValueError("不支持的插件操作")
@@ -1292,6 +1303,37 @@ def main():
     except Exception as error:
         result("error", str(error))
     return 1
+
+
+def main():
+    """变更结果返回前回收无引用归档；读取列表和普通刷新不触发回收。"""
+    global _last_result, _defer_result
+    _last_result = None
+    _defer_result = True
+    try:
+        code = _dispatch()
+        payload = _last_result
+        command = sys.argv[1] if len(sys.argv) > 1 else ''
+        changed = payload and (payload.get('installed') or payload.get('removed') or
+                               payload.get('recovered') or payload.get('restored') or
+                               (command == 'delete' and code == 0))
+        if changed and command in ('install-preview', 'import', 'download', 'npm', 'github',
+                                   'release', 'update', 'rollback', 'delete', 'recover', 'reconcile'):
+            try:
+                cleaned = lifecycle().cleanup_archives(commit=True)
+                payload['cleanup'] = cleaned
+                if cleaned.get('status') != 'ok':
+                    payload['message'] += '\n归档清理已跳过：' + cleaned.get('message', '引用尚未确认')
+                elif cleaned.get('bytesFreed', 0):
+                    payload['message'] += '\n已清理无引用插件归档，释放 %.1f MiB' % (cleaned['bytesFreed'] / 1048576)
+            except Exception as error:
+                # 安装已提交，清理失败不改变原业务结果或重做安装。
+                payload['message'] += '\n归档清理未完成：' + str(error)
+    finally:
+        _defer_result = False
+    if _last_result is not None:
+        print('PLUGIN_RESULT: ' + json.dumps(_last_result, ensure_ascii=False), flush=True)
+    return code
 
 
 if __name__ == "__main__":
