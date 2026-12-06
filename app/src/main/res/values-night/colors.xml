@@ -31,6 +31,8 @@
     <color name="btn_danger_bg">#992B2B</color>
     <color name="btn_danger_text">#FFFFFF</color>
     <color name="card_glass">#E0161B24</color>
+    <!-- 仅原生页面大卡片使用约 10% 不透明度；弹窗和导航继续使用 card_glass。 -->
+    <color name="page_card_glass">#1A161B24</color>
     <color name="line_soft">#8C2A3344</color>
     <color name="status_warn_bg">#33E5C07B</color>
     <color name="status_ok_bg">#337ED6A2</color>
