@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- 核心色：典雅蓝灰 / 柔和冷靛，内敛耐看，彻底告别刺眼深蓝 -->
-    <color name="primary">#47699F</color>
-    <color name="primary_dark">#395582</color>
-    <color name="accent">#47699F</color>
+    <color name="primary">#1E293B</color>
+    <color name="primary_dark">#18212F</color>
+    <color name="accent">#1E293B</color>
     <color name="accent_on">#FFFFFF</color>
     <color name="surface">#F7F8FA</color>
     <color name="card">#FFFFFF</color>
@@ -24,9 +24,9 @@
     <color name="terminal_text">#1E293B</color>
     <color name="logo_top">#ECF0F7</color>
     <color name="logo_bot">#DCE3EE</color>
-    <color name="ripple">#2247699F</color>
+    <color name="ripple">#221E293B</color>
     <color name="disabled">#E9ECF2</color>
-    <color name="primary_container">#EBF0F8</color>
+    <color name="primary_container">#E0E3E7</color>
     <color name="err_bg">#F8EAEA</color>
     <color name="btn_danger_bg">#C45A5A</color>
     <color name="btn_danger_text">#FFFFFF</color>
@@ -51,36 +51,36 @@
     <color name="m3_tertiary_container">#EDF1F7</color>
     <color name="m3_tertiary_on_container">#253042</color>
     <!-- 选中态浅底：极淡冷靛洗 -->
-    <color name="m3_secondary_container">#EBF0F8</color>
-    <color name="m3_secondary_on_container">#2E476E</color>
+    <color name="m3_secondary_container">#E0E3E7</color>
+    <color name="m3_secondary_on_container">#1E293B</color>
 
-    <color name="m3_primary_hover">#395582</color>
-    <color name="m3_primary_container">#EBF0F8</color>
-    <color name="m3_on_primary_container">#1E304D</color>
+    <color name="m3_primary_hover">#18212F</color>
+    <color name="m3_primary_container">#E0E3E7</color>
+    <color name="m3_on_primary_container">#1E293B</color>
     <color name="m3_success_container">#E6F6EE</color>
     <color name="m3_on_success_container">#146C3C</color>
     <color name="m3_warning_container">#FBF3E0</color>
     <color name="m3_on_warning_container">#7A5608</color>
     <color name="m3_error_container">#F8EAEA</color>
     <color name="m3_on_error_container">#8A2E2E</color>
-    <color name="m3_expressive_accent">#47699F</color>
-    <color name="m3_expressive_accent_soft">#EBF0F8</color>
+    <color name="m3_expressive_accent">#1E293B</color>
+    <color name="m3_expressive_accent_soft">#E0E3E7</color>
     <color name="m3_expressive_warm">#C48A1A</color>
     <color name="m3_expressive_warm_container">#FBF3E0</color>
-    <color name="m3_nav_indicator">#EBF0F8</color>
-    <color name="m3_nav_on_indicator">#2E476E</color>
+    <color name="m3_nav_indicator">#E0E3E7</color>
+    <color name="m3_nav_on_indicator">#1E293B</color>
     <color name="m3_nav_unselected">#7A8494</color>
-    <color name="m3_gradient_start">#47699F</color>
-    <color name="m3_gradient_end">#5E7FA8</color>
+    <color name="m3_gradient_start">#1E293B</color>
+    <color name="m3_gradient_end">#64748B</color>
     <color name="m3_gradient_surface_start">#F7F8FA</color>
     <color name="m3_gradient_surface_end">#F7F8FA</color>
     <color name="m3_input_background">#F5F6F9</color>
     <color name="m3_input_stroke">#E2E5EA</color>
-    <color name="m3_input_stroke_focused">#47699F</color>
+    <color name="m3_input_stroke_focused">#1E293B</color>
     <color name="m3_chip_background">#F0F2F5</color>
-    <color name="m3_chip_selected_background">#EBF0F8</color>
+    <color name="m3_chip_selected_background">#E0E3E7</color>
     <color name="m3_chip_text">#4A5568</color>
-    <color name="m3_chip_selected_text">#2E476E</color>
+    <color name="m3_chip_selected_text">#1E293B</color>
     <color name="m3_scrim">#331A2230</color>
     <color name="m3_surface_dim">#E4E6EB</color>
     <color name="m3_surface_bright">#FFFFFF</color>

@@ -28,9 +28,9 @@ import com.google.android.material.bottomnavigation.BottomNavigationView;
 public final class MonetEngine {
 
     // 默认标准原色 (未开莫奈或关闭时还原使用)
-    public static final int DEFAULT_PRIMARY_DAY = 0xFF47699F;
-    public static final int DEFAULT_CONTAINER_DAY = 0xFFEBF0F8;
-    public static final int DEFAULT_TERTIARY_DAY = 0xFF355070;
+    public static final int DEFAULT_PRIMARY_DAY = 0xFF1E293B;
+    public static final int DEFAULT_CONTAINER_DAY = 0xFFE0E3E7;
+    public static final int DEFAULT_TERTIARY_DAY = 0xFF94A3B8;
     public static final int DEFAULT_SURFACE_DAY = 0xFFF7F8FA;
 
     public static final int DEFAULT_PRIMARY_NIGHT = 0xFF8AA8D6;

@@ -206,7 +206,7 @@ public final class OverlayController {
                 MonetEngine.PaletteInfo palette = MonetEngine.resolveCurrentPalette(ctx);
                 return palette.containerColor;
             } catch (Throwable t) {
-                return 0xFFEBF0F8;
+                return 0xFFE0E3E7;
             }
         }
         return preset;

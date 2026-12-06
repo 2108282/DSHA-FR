@@ -59,16 +59,16 @@ public final class ThemeController {
      */
     public static int getMonetPrimaryColor(Context context) {
         if (context == null || isDark(context) || !isMonetEnabled(context)) {
-            return isDark(context) ? 0xFF8AA8D6 : 0xFF47699F;
+            return isDark(context) ? 0xFF8AA8D6 : 0xFF1E293B;
         }
         try {
             int seedColor = MonetThemeHelper.getWallpaperSeedColor(context);
             String style = getMonetPaletteStyle(context);
             boolean inverted = isMonetInverted(context);
             int[] preview = SheetSettingsFragment.getStylePreviewColors(style, seedColor, inverted);
-            return preview != null && preview.length > 0 ? preview[0] : 0xFF47699F;
+            return preview != null && preview.length > 0 ? preview[0] : 0xFF1E293B;
         } catch (Throwable t) {
-            return 0xFF47699F;
+            return 0xFF1E293B;
         }
     }
 }

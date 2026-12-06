@@ -6,7 +6,7 @@
         android:gradientRadius="360dp"
         android:centerX="1.0"
         android:centerY="0.0"
-        android:startColor="#1847699F"
-        android:centerColor="#0847699F"
-        android:endColor="#0047699F" />
+        android:startColor="#181E293B"
+        android:centerColor="#081E293B"
+        android:endColor="#001E293B" />
 </shape>
