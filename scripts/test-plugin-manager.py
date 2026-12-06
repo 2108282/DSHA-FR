@@ -1048,6 +1048,60 @@ class OfficialInstallTransactionTest(PluginTestBase):
                 self.assertNotIn(name, self.manager.builtin.read_manifest()['dsh']['profile']['bundles'])
                 self.assertFalse(Path(self.manager.builtin.marker_path(name)).exists())
 
+    def test_hardlinked_snapshot_preserves_bytes_symlinks_and_recovery_comparison(self):
+        source = self.package(self.root / 'hardlinked-package', version='1.0.0')
+        payload = b'hardlinked README payload\x00'
+        (source / 'README.md').write_bytes(payload)
+        os.link(source / 'README.md', source / 'README.zh-CN.md')
+        (source / 'docs').mkdir()
+        os.link(source / 'README.md', source / 'docs/copy.md')
+        os.symlink('../README.md', source / 'docs/current.md')
+        original_inode = (source / 'README.md').stat().st_ino
+        archive = self.manager.store_plugin_archive(str(source))
+        with tarfile.open(archive) as package:
+            self.assertFalse(any(member.islnk() for member in package))
+            for name in ('README.md', 'README.zh-CN.md', 'docs/copy.md'):
+                member = package.getmember('package/' + name)
+                self.assertTrue(member.isfile())
+                self.assertEqual(len(payload), member.size)
+                self.assertEqual(payload, package.extractfile(member).read())
+            link = package.getmember('package/docs/current.md')
+            self.assertTrue(link.issym())
+            self.assertEqual('../README.md', link.linkname)
+        state = {'archive': archive, 'sha256': self.manager.lifecycle().digest(archive)}
+        self.manager.lifecycle()._compare_archive(str(source), state)
+        extracted = self.root / 'restored-hardlinks'
+        self.manager.extract_archive(archive, str(extracted))
+        self.manager.lifecycle()._compare_archive(str(extracted / 'package'), state)
+        self.assertEqual(original_inode, (source / 'README.zh-CN.md').stat().st_ino)
+        self.assertEqual(original_inode, (source / 'docs/copy.md').stat().st_ino)
+
+    def test_hardlinked_snapshot_counts_expanded_bytes_and_cleans_failed_archive(self):
+        source = self.package(self.root / 'oversized-hardlinks')
+        (source / 'README.md').write_bytes(b'x' * 1024)
+        os.link(source / 'README.md', source / 'README.zh-CN.md')
+        expanded = sum(path.stat().st_size for path in source.iterdir())
+        with patch.object(self.manager, 'MAX_EXPANDED', expanded - 1):
+            with self.assertRaisesRegex(ValueError, '容量限制'):
+                self.manager.store_plugin_archive(str(source))
+        self.assertEqual([], list((self.home / 'plugin-archives').iterdir()))
+        self.assertEqual([], self.command_calls)
+
+    def test_update_and_rollback_preserve_both_hardlinked_readmes(self):
+        life = self.manager.lifecycle()
+        life.install_package('dsh-demo@1.0.0', 'dsh-demo', '1.0.0')
+        current = Path(self.manager.resolve_profile_plugin_dir('dsh-demo'))
+        payload = b'original README content\x00'
+        (current / 'README.md').write_bytes(payload)
+        os.link(current / 'README.md', current / 'README.zh-CN.md')
+        life.install_package('dsh-demo@2.0.0', 'dsh-demo', '2.0.0')
+        self.assertEqual('1.0.0', life.history_info('dsh-demo')['version'])
+        life.rollback('dsh-demo', '1.0.0')
+        restored = Path(self.manager.resolve_profile_plugin_dir('dsh-demo'))
+        self.assertEqual('1.0.0', self.installed_version())
+        for name in ('README.md', 'README.zh-CN.md'):
+            self.assertEqual(payload, (restored / name).read_bytes())
+
     def test_snapshot_precedes_add_and_migration_preserves_state_and_bytes(self):
         legacy = self.legacy()
         self.manager.builtin.disable_plugin('dsh-demo')

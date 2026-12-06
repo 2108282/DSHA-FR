@@ -142,6 +142,8 @@ class OfficialCliIntegrationTest(unittest.TestCase):
         (directory / 'cordis.patch.yml').write_text('[]\n', encoding='utf-8')
         (directory / 'index.js').write_text('export default {};\n', encoding='utf-8')
         (directory / 'payload.txt').write_bytes(sentinel)
+        (directory / 'README.md').write_bytes(sentinel)
+        os.link(directory / 'README.md', directory / 'README.zh-CN.md')
         return directory
 
     def test_real_cli_update_and_bidirectional_rollback_in_isolated_profile(self):
@@ -191,6 +193,8 @@ class OfficialCliIntegrationTest(unittest.TestCase):
                     actual = Path(manager.resolve_profile_plugin_dir(name))
                     self.assertEqual(version, manager.read_json(actual / 'package.json')['version'])
                     self.assertEqual(payload, (actual / 'payload.txt').read_bytes())
+                    for readme in ('README.md', 'README.zh-CN.md'):
+                        self.assertEqual(payload, (actual / readme).read_bytes())
                     self.assertNotIn(name, manager.builtin.read_manifest()['dsh']['profile']['bundles'])
                     self.assertTrue(Path(manager.builtin.marker_path(name)).is_file())
                 self.assertEqual('https://example.invalid/fixture', manager.read_json(home / 'plugin-sources.json')[name])

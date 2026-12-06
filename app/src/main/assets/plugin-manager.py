@@ -751,6 +751,12 @@ def store_plugin_archive(root):
                         if filename in dirs:
                             dirs.remove(filename)
                     info = output.gettarinfo(path, arcname=os.path.join("package", relative))
+                    # pnpm 可让不同路径共享 inode；备份按独立文件保存，保持恢复端无需处理硬链接。
+                    # 仅展开 tarfile 自动生成的硬链接，软链接仍沿用上面的校验与保存规则。
+                    if info.islnk():
+                        info.type = tarfile.REGTYPE
+                        info.linkname = ""
+                        info.size = os.stat(path).st_size
                     if not (info.isfile() or info.isdir() or info.issym()):
                         raise ValueError("插件备份含不支持的文件：" + relative)
                     count += 1
