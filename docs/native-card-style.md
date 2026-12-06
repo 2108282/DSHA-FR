@@ -5,7 +5,7 @@
 ## 页面填充与描边
 
 - **页面统一填充：`R.color.page_card_glass`**。浅色模式在 `app/src/main/res/values/colors.xml` 定义为 `#1AFFFFFF`；深色模式在 `values-night/colors.xml` 定义为 `#1A161B24`。8 位 Alpha `0x1A` 对应约 10.2% 不透明度，是 10% 的近似值。
-- **页面统一描边：`R.color.page_card_outline`**。浅色为 `#CCA8B3C4`，深色为 `#CC55667D`，均为 80% 不透明度；使用对比度更高的灰蓝色，补足低填充卡片的轮廓。
+- **页面统一描边：`R.color.page_card_outline`**。浅色为 `#CCE5E7EB`，深色为 `#CC2A3344`；RGB 与 `line_soft` 完全相同，仅将不透明度从约 55% 提高到约 80%，仅用于页面卡片。
 - **自绘组件：`ModernCardView`** 默认读取页面填充和描边。两者分别绘制；描边宽度保持 1dp，阴影、文字、图标和点击效果保持原样。
 - 新增同类页面大卡片应复用 `ModernCardView`。不要通过整个 View 的 `alpha` 调整填充，否则文字、图标和描边会一起变淡。
 
