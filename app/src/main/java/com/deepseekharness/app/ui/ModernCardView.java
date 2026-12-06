@@ -25,7 +25,7 @@ import com.deepseekharness.app.R;
  *     暗色模式: 0 4px 16px rgba(0,0,0,.35), 0 1px 3px rgba(0,0,0,.25);
  * - 页面卡片主体：统一读取 R.color.page_card_glass，日夜均约 10% 不透明度；
  *   弹窗通过 applyDialogPalette 继续使用原有 card_glass 配色与透明度。
- * - 精细边框：var(--glass-border): 1px solid rgba(229,231,235,.55)
+ * - 独立 1dp 描边：页面读取 page_card_outline，弹窗保留 line_soft。
  * - 绝对平滑圆角，卡片间距清爽规整，彻底消除任何黑色方角与悬空裂缝！
  */
 public class ModernCardView extends LinearLayout {
@@ -63,7 +63,7 @@ public class ModernCardView extends LinearLayout {
         }
 
         int overlayColor = ContextCompat.getColor(getContext(), R.color.page_card_glass);
-        int strokeColor = ContextCompat.getColor(getContext(), R.color.line_soft);
+        int strokeColor = ContextCompat.getColor(getContext(), R.color.page_card_outline);
 
         bgPaint.setStyle(Paint.Style.FILL);
         bgPaint.setColor(overlayColor);
@@ -126,7 +126,7 @@ public class ModernCardView extends LinearLayout {
             // 1. 绘制页面或弹窗填充，不影响内容和独立描边。
             canvas.drawRoundRect(cardRect, radius, radius, bgPaint);
 
-            // 2. 绘制 1px 精细玻璃边框 (100% 还原 CSS --glass-border: 1px solid rgba(229,231,235,.55))
+            // 2. 绘制独立的 1dp 描边，颜色由页面或弹窗配色入口控制。
             float halfStroke = strokePaint.getStrokeWidth() / 2f;
             float innerRadius = Math.max(0, radius - halfStroke);
             canvas.drawRoundRect(strokeRect, innerRadius, innerRadius, strokePaint);
