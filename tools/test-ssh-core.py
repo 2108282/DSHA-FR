@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Focused SSH core tests; all endpoints are mocked and files are temporary."""
+"""SSH core tests: endpoints mocked, real local ssh -G, temporary files only."""
 import base64
 import hashlib
 import hmac
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +34,170 @@ class CoreTests(unittest.TestCase):
         self.addCleanup(paths.stop)
         self.host = dict(name="家", alias="家", host="example.invalid", port=2222,
                          user="tester", identityFile="", password="  secret $(echo unsafe)  ")
+
+    def test_android_path_reproduces_failure_and_real_config_dump_now_works(self):
+        self.config.write_text("Host 家\n    HostName example.invalid\n    User tester\n    Port 2222\n")
+        android = dict(os.environ, PATH="/system/bin:/system/xbin", HOME="/data/local/tmp")
+        with self.assertRaises(FileNotFoundError):
+            subprocess.run(["ssh", "-G", "-F", str(self.config), "家"], env=android,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        original = ssh.run_local
+
+        def isolated_dump(args, **kwargs):
+            # Only this temporary config is read; never read live ~/.ssh.
+            self.assertEqual(args[:2], ["ssh", "-G"])
+            return original(args[:2] + ["-F", str(self.config)] + args[2:], **kwargs)
+
+        with patch.dict(os.environ, android, clear=True), patch.object(ssh, "run_local", side_effect=isolated_dump):
+            token = ssh.config_snapshot("example.invalid", 2222, "家", "tester")
+            resolved = ssh._ssh_config("example.invalid", 2222, "家", "tester")
+        self.assertRegex(token, r"^[0-9a-f]{64}$")
+        self.assertEqual(resolved, ("example.invalid", 2222, "example.invalid"))
+
+    def test_scan_and_keygen_use_linux_environment_even_with_android_path(self):
+        proc = subprocess.CompletedProcess([], 0, "example.invalid ssh-ed25519 a2V5\n", "")
+        with patch.dict(os.environ, PATH="/system/bin:/system/xbin", HOME="/data/local/tmp"), \
+                patch.object(ssh, "_ssh_config", return_value=("example.invalid", 22, "example.invalid")), \
+                patch.object(ssh.subprocess, "run", return_value=proc) as run:
+            ssh.scan("example.invalid", 22)
+        self.assertEqual(run.call_args.kwargs["env"]["PATH"], ssh.LINUX_PATH)
+        self.assertEqual(run.call_args.kwargs["env"]["HOME"], "/root")
+        with patch.dict(os.environ, PATH="/system/bin:/system/xbin", HOME="/data/local/tmp"), \
+                patch.object(ssh, "atomic_write"), patch.object(ssh.os, "makedirs"), \
+                patch.object(ssh.os, "unlink"), \
+                patch.object(ssh.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"", b"")) as run:
+            ssh.key_import(dict(name="家", fileName="id_test", key=base64.b64encode(b"fake key").decode()))
+        self.assertEqual(run.call_args.args[0][0], "ssh-keygen")
+        self.assertEqual(run.call_args.kwargs["env"]["HOME"], "/root")
+        self.assertEqual(run.call_args.kwargs["env"]["PATH"], ssh.LINUX_PATH)
+
+    def test_raw_config_roundtrip_preserves_text_and_never_reads_passwords(self):
+        original = b"# comment\r\nHost old\r\n\tHostName old.invalid\r\n"
+        self.config.write_bytes(original)
+        self.passwords.write_bytes(b"this is intentionally not JSON")
+        expected = ssh.config_dispatch("config-read", {})
+        self.assertEqual(expected["content"].encode(), original)
+        text = "# 注释\r\nHost 测试\r\n\tHostName test.invalid  \r\n\tPort 2222"
+        with patch.object(ssh, "passwords_get", side_effect=AssertionError("must not read passwords")), \
+                patch.dict(os.environ, PATH="/system/bin:/system/xbin", HOME="/data/local/tmp"):
+            out = ssh.config_dispatch("config-write", dict(snapshot=expected["snapshot"], content=text))
+        self.assertTrue(out["ok"])
+        self.assertEqual(self.config.read_bytes(), text.encode())
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.passwords.read_bytes(), b"this is intentionally not JSON")
+        self.assertEqual(list(self.directory.glob(".dsha-ssh-*")), [])
+
+    def test_config_edit_conflict_does_not_overwrite_current_file(self):
+        self.config.write_text("# original\n")
+        expected = ssh.config_dispatch("config-read", {})
+        self.config.write_text("# changed by another editor\n")
+        with patch.object(ssh, "config_validate") as validate:
+            out = ssh.config_dispatch("config-write", dict(snapshot=expected["snapshot"], content="# stale\n"))
+        self.assertFalse(out["ok"])
+        self.assertIn("已变化", out["message"])
+        validate.assert_not_called()
+        self.assertEqual(self.config.read_text(), "# changed by another editor\n")
+
+    def test_two_config_writers_cannot_both_save_same_snapshot(self):
+        expected = ssh.config_dispatch("config-read", {})["snapshot"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outputs = list(pool.map(lambda text: ssh.config_dispatch("config-write", dict(snapshot=expected, content=text)),
+                                    ["# first\n", "# second\n"]))
+        self.assertEqual(sum(out["ok"] for out in outputs), 1)
+
+    def test_config_change_during_validation_is_not_overwritten(self):
+        self.config.write_text("# original\n")
+        expected = ssh.config_dispatch("config-read", {})["snapshot"]
+
+        def external_edit(text):
+            self.config.write_text("# external editor won\n")
+            return False
+
+        with patch.object(ssh, "config_validate", side_effect=external_edit):
+            out = ssh.config_dispatch("config-write", dict(snapshot=expected, content="# stale\n"))
+        self.assertFalse(out["ok"])
+        self.assertEqual(self.config.read_text(), "# external editor won\n")
+
+    def test_invalid_config_never_damages_original(self):
+        original = b"# keep this file\n"
+        self.config.write_bytes(original)
+        expected = ssh.config_dispatch("config-read", {})["snapshot"]
+        for text in ("Host test\n Port invalid\n", "UnknownDSHAOption yes\n", "Include\n", "Host \"unfinished\n", "Host x\x00\n"):
+            with self.subTest(text=text), self.assertRaises(RuntimeError):
+                ssh.config_dispatch("config-write", dict(snapshot=expected, content=text))
+            self.assertEqual(self.config.read_bytes(), original)
+            self.assertEqual(list(self.directory.glob(".dsha-ssh-*")), [])
+
+    def test_match_exec_is_rejected_without_executing_any_user_command(self):
+        marker = self.directory / "command-must-not-run"
+        self.config.write_text("# original\n")
+        expected = ssh.config_dispatch("config-read", {})["snapshot"]
+        for match in ("Match exec", "mAtCh=exec", "Match !exec", 'Match "exec"',
+                      "Match exec=", "Match exec =", "Match !exec=", "Match=exec=",
+                      'Match ex""ec', "Match EXEC=", "Match !exec ="):
+            with self.subTest(match=match), patch.object(ssh, "run_local") as run:
+                with self.assertRaisesRegex(RuntimeError, "Match exec"):
+                    ssh.config_dispatch("config-write", dict(snapshot=expected, content=f'{match} "touch {marker}"\n'))
+                run.assert_not_called()
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.config.read_text(), "# original\n")
+
+    def test_include_is_preserved_but_not_expanded_or_executed(self):
+        marker = self.directory / "include-command-must-not-run"
+        included = self.directory / "untrusted-include"
+        included.write_text(f'Match exec "touch {marker}"\nUnknownDSHAOption yes\n')
+        expected = ssh.config_dispatch("config-read", {})["snapshot"]
+        text = f'Include "{included}"\nHost test\n HostName example.invalid\n'
+        out = ssh.config_dispatch("config-write", dict(snapshot=expected, content=text))
+        self.assertTrue(out["ok"])
+        self.assertIn("未展开验证", out["message"])
+        self.assertEqual(self.config.read_text(), text)
+        self.assertFalse(marker.exists())
+
+    def test_missing_and_empty_config_have_different_snapshots(self):
+        missing = ssh.config_dispatch("config-read", {})
+        self.config.write_bytes(b"")
+        empty = ssh.config_dispatch("config-read", {})
+        self.assertEqual(missing["content"], empty["content"])
+        self.assertNotEqual(missing["snapshot"], empty["snapshot"])
+        self.assertFalse(ssh.config_dispatch("config-write", dict(snapshot=missing["snapshot"], content="# stale"))["ok"])
+
+    def test_invalid_utf8_config_is_not_silently_replaced(self):
+        self.config.write_bytes(b"# invalid UTF-8 \xff\n")
+        with self.assertRaises(UnicodeDecodeError):
+            ssh.config_dispatch("config-read", {})
+        self.assertEqual(self.config.read_bytes(), b"# invalid UTF-8 \xff\n")
+
+    def test_failed_atomic_replace_keeps_original(self):
+        self.config.write_text("# original\n")
+        expected = ssh.config_dispatch("config-read", {})["snapshot"]
+        with patch.object(ssh.os, "replace", side_effect=OSError("simulated write failure")):
+            with self.assertRaises(OSError):
+                ssh.config_dispatch("config-write", dict(snapshot=expected, content="# replacement\n"))
+        self.assertEqual(self.config.read_text(), "# original\n")
+        self.assertEqual(list(self.directory.glob(".dsha-ssh-*")), [])
+
+    def test_local_helper_main_reads_and_writes_with_android_environment(self):
+        # Import into a fresh Python exactly as an APK-launched helper runs,
+        # overriding only filesystem constants to keep live ~/.ssh untouched.
+        bootstrap = ("import importlib.util,sys; "
+                     "s=importlib.util.spec_from_file_location('helper',sys.argv.pop(1)); "
+                     "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                     "m.CONFIG=sys.argv.pop(1); sys.exit(m.main())")
+        env = dict(os.environ, PATH="/system/bin:/system/xbin", HOME="/data/local/tmp")
+
+        def invoke(mode, payload):
+            proc = subprocess.run([sys.executable, "-c", bootstrap, str(SPEC.origin), str(self.config), mode],
+                                  env=env, input=json.dumps(payload), text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            return json.loads(proc.stdout)
+
+        expected = invoke("config-read", {})
+        self.assertTrue(expected["ok"])
+        out = invoke("config-write", dict(snapshot=expected["snapshot"], content="Host test\n HostName example.invalid\n"))
+        self.assertTrue(out["ok"])
+        self.assertEqual(invoke("config-read", {})["content"], "Host test\n HostName example.invalid\n")
 
     def test_node_version_range_matches_environment_contract(self):
         for version, supported in (("v24.22.2", False), ("v24.22.3", True),

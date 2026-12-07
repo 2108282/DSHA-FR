@@ -23,9 +23,25 @@ KNOWN_HOSTS = "/root/.ssh/known_hosts"
 CONFIG = "/root/.ssh/config"
 PASSWORDS = "/root/.ssh/passwords.json"
 ASKPASS = "/root/.ssh/askpass.sh"
+LINUX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _HOST_RE = re.compile(r"^[A-Za-z0-9_.:\[\]-]+$")
 _USER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _ALIAS_BAD = re.compile(r"[\s*?!,\\/\"'`;$|&<>\[\]{}()]")
+
+
+def linux_env(extra=None):
+    # su -> chroot does not run a login shell: Android's PATH/HOME otherwise
+    # survive into Python and even ssh -G fails before any connection is made.
+    env = dict(os.environ)
+    if extra:
+        env.update(extra)
+    env.update(PATH=LINUX_PATH, HOME="/root", USER="root", LOGNAME="root")
+    return env
+
+
+def run_local(args, **kwargs):
+    kwargs["env"] = linux_env(kwargs.get("env"))
+    return subprocess.run(args, **kwargs)
 
 
 def result(state="error", old=None, new=None, message="", snapshot=""):
@@ -140,7 +156,7 @@ def _ssh_config(host, port, alias=None, user=None):
     """
     destination = alias if alias else ((user or "root") + "@" + host)
     try:
-        proc = subprocess.run(["ssh", "-G", "-p", str(port), "-l", user or "root", "-o", "HostName=" + host, destination], text=True,
+        proc = run_local(["ssh", "-G", "-p", str(port), "-l", user or "root", "-o", "HostName=" + host, destination], text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               timeout=8, check=False)
     except Exception as exc:
@@ -165,7 +181,7 @@ def _ssh_config(host, port, alias=None, user=None):
 
 
 def config_snapshot(host, port, alias, user):
-    proc = subprocess.run(["ssh", "-G", "-p", str(port), "-l", user or "root",
+    proc = run_local(["ssh", "-G", "-p", str(port), "-l", user or "root",
                            "-o", "HostName=" + host, alias], text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=8, check=False)
@@ -180,7 +196,7 @@ def scan(host, port, alias=None, user=None):
         raise RuntimeError(err)
     try:
         resolved_host, resolved_port, lookup_host = _ssh_config(host, port, alias, user)
-        proc = subprocess.run(["ssh-keyscan", "-T", "8", "-p", str(resolved_port), resolved_host],
+        proc = run_local(["ssh-keyscan", "-T", "8", "-p", str(resolved_port), resolved_host],
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               timeout=12, check=False)
     except FileNotFoundError:
@@ -428,6 +444,86 @@ def config_lock():
         yield
 
 
+def config_read():
+    try:
+        data = Path(CONFIG).read_bytes()
+        token = snapshot(b"present\0" + data)
+    except FileNotFoundError:
+        data = b""
+        token = snapshot(b"absent\0")
+    # Strict decoding and byte-preserving writes prevent silently replacing
+    # invalid UTF-8 or normalising CRLF/trailing whitespace in an existing file.
+    return {"ok": True, "content": data.decode("utf-8"), "snapshot": token, "error": ""}
+
+
+def config_validate(text):
+    """Check a safe projection, never execute user commands or follow Include.
+
+    OpenSSH -G *does* execute Match exec.  Reject it in this editor rather than
+    weakening saved configuration or pretending -G alone is a sandbox. Include
+    is not expanded: it may point to secrets, or introduce another Match exec.
+    The original text (including Include) is saved verbatim after validation.
+    """
+    if not isinstance(text, str) or "\0" in text or len(text.encode("utf-8")) > 1024 * 1024:
+        raise RuntimeError("配置内容无效或超过 1 MiB")
+    projection = []
+    includes = False
+    for line in text.splitlines(True):
+        # Only LF terminates OpenSSH config lines; reject other Unicode line
+        # separators rather than let this projection parse a different file.
+        if any(c in line for c in "\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+            raise RuntimeError("配置包含不支持的换行字符")
+        fields = config_fields(line)
+        if not fields and line.strip() and not line.lstrip().startswith("#"):
+            # Fail closed if our preflight lexer cannot understand a line;
+            # passing it through could hide a Match exec from the guard.
+            raise RuntimeError("配置包含无法安全校验的语法；原配置未修改")
+        if fields and fields[0].lower() == "match":
+            # Be deliberately conservative about '=' and punctuation. OpenSSH
+            # and shlex differ in accepted token separators; no spelling of
+            # exec may reach ssh -G, even if this OpenSSH version rejects it.
+            if any(re.match(r"^!*exec\b", value, re.IGNORECASE) for value in fields[1:]):
+                raise RuntimeError("为避免校验时执行本地命令，编辑器不接受 Match exec；原配置未修改")
+        if fields and fields[0].lower() == "include":
+            if len(fields) < 2:
+                raise RuntimeError("Include 缺少路径；原配置未修改")
+            includes = True
+            projection.append("# Include is intentionally not expanded during editor validation\n")
+        else:
+            projection.append(line)
+    fd, temporary = tempfile.mkstemp(prefix=".dsha-ssh-check-", dir=os.path.dirname(CONFIG))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write("".join(projection).encode("utf-8"))
+        # -F excludes the live user/system config. Canonicalization is disabled
+        # so this local syntax check does not resolve or connect to any host.
+        proc = run_local(["ssh", "-G", "-F", temporary,
+                          "-o", "CanonicalizeHostname=no", "--", "dsha-config-check.invalid"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.PIPE, timeout=8, check=False)
+        if proc.returncode:
+            # stderr may contain configuration text, including user commands.
+            raise RuntimeError("OpenSSH 配置语法检查失败；原配置未修改")
+    finally:
+        os.unlink(temporary)
+    return includes
+
+
+def config_write(payload):
+    expected = payload.get("snapshot", "")
+    if not isinstance(expected, str) or not expected or config_read()["snapshot"] != expected:
+        return {"ok": False, "message": "SSH 配置已变化，请重新读取后再保存"}
+    text = payload.get("content")
+    includes = config_validate(text)
+    # Also catch an external editor that does not take our advisory lock while
+    # ssh -G runs; cooperative writers are serialized by config_dispatch.
+    if config_read()["snapshot"] != expected:
+        return {"ok": False, "message": "SSH 配置在校验期间已变化，请重新读取后再保存"}
+    atomic_write(CONFIG, text.encode("utf-8"))
+    return {"ok": True, "message": "SSH 配置已保存" + ("（Include 已保留，未展开验证）" if includes else "")}
+
+
 def get_hosts():
     hosts = []
     current = None
@@ -462,6 +558,11 @@ def get_hosts():
 
 def config_dispatch(mode, payload):
     with config_lock():
+        # Raw config editing must not read or rewrite passwords/private keys.
+        if mode == "config-read":
+            return config_read()
+        if mode == "config-write":
+            return config_write(payload)
         if mode == "config-get":
             return {"hosts": get_hosts()}
         if mode == "passwords-get":
@@ -507,7 +608,7 @@ def key_import(payload):
     atomic_write(path, data)
     # Encrypted private keys remain usable by manual SSH.  An unencrypted key
     # gets its matching public key for the push action; no passphrase prompt.
-    generated = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", path],
+    generated = run_local(["ssh-keygen", "-y", "-P", "", "-f", path],
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, timeout=8, check=False)
     if generated.returncode == 0:
@@ -545,7 +646,7 @@ def ssh_args(payload, password=False):
 
 def ssh_run(payload, command, password=None):
     args = ssh_args(payload, bool(password)) + [command]
-    env = dict(os.environ, HOME="/root", USER="root", PATH="/usr/local/bin:/usr/bin:/bin")
+    env = linux_env()
     # Ignore restored scripts: askpass is always a constant trusted template.
     atomic_write(ASKPASS, b'#!/bin/sh\nprintf "%s\\n" "$SSHPASS"\n')
     os.chmod(ASKPASS, 0o700)
@@ -554,7 +655,7 @@ def ssh_run(payload, command, password=None):
     else:
         env.pop("SSHPASS", None)
         env.update(SSH_ASKPASS_REQUIRE="never")
-    return subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    return run_local(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           stdin=subprocess.DEVNULL, env=env, timeout=30, check=False)
 
 
@@ -621,11 +722,11 @@ def connection(mode, payload):
     pub_path = identity + ".pub"
     if not Path(pub_path).exists() and identity == "/root/.ssh/id_ed25519":
         if Path(identity).exists():
-            key = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", identity], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
+            key = run_local(["ssh-keygen", "-y", "-P", "", "-f", identity], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
             if key.returncode == 0:
                 atomic_write(pub_path, key.stdout)
         else:
-            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", identity, "-C", "dsha-phone"],
+            run_local(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", identity, "-C", "dsha-phone"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
     public = Path(pub_path).read_text(encoding="utf-8").strip() if Path(pub_path).exists() else ""
     parts = public.split()
@@ -650,7 +751,7 @@ def connection(mode, payload):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("inspect", "confirm", "config-update", "config-delete", "config-get", "passwords-get", "password-update", "key-import", "test", "key-test", "push", "environment"))
+    parser.add_argument("mode", choices=("inspect", "confirm", "config-read", "config-write", "config-update", "config-delete", "config-get", "passwords-get", "password-update", "key-import", "test", "key-test", "push", "environment"))
     parser.add_argument("payload", nargs="?", default=None)
     args = parser.parse_args()
     try:
@@ -676,6 +777,9 @@ def main():
             print(json.dumps({"code": 5, "message": "SSH 操作失败，请检查主机配置与 OpenSSH/Python 环境"}, ensure_ascii=False))
         elif args.mode == "confirm":
             print(json.dumps({"ok": False, "message": str(exc)}, ensure_ascii=False))
+        elif args.mode in ("config-read", "config-write"):
+            message = str(exc) if isinstance(exc, RuntimeError) else "SSH 配置读写失败，请检查文件权限、UTF-8 编码与 OpenSSH 环境"
+            print(json.dumps({"ok": False, "error": message, "message": message}, ensure_ascii=False))
         else:
             print(json.dumps({"ok": False, "message": "SSH 本地配置操作失败"}, ensure_ascii=False))
         return 1

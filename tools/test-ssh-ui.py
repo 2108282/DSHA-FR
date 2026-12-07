@@ -73,17 +73,104 @@ class Context {
     androidx.appcompat.app.AlertDialog lastDialog;
     final ArrayList<String> notices = new ArrayList<>();
     Context(ManualQueue main) { this.main = main; }
+    Resources getResources() { return new Resources(); }
+    int getColor(int resource) { return resource; }
+}
+class Resources {
+    static class DisplayMetrics { final float density = 1f; }
+    DisplayMetrics getDisplayMetrics() { return new DisplayMetrics(); }
+}
+class TypedValue { static final int COMPLEX_UNIT_SP = 2; }
+class Gravity { static final int TOP = 1, START = 2; }
+class InputType {
+    static final int TYPE_CLASS_TEXT = 1, TYPE_TEXT_FLAG_MULTI_LINE = 2,
+        TYPE_TEXT_FLAG_NO_SUGGESTIONS = 4, TYPE_TEXT_VARIATION_PASSWORD = 8;
+}
+class R {
+    static class color { static final int text = 1, text_muted = 2; }
+    static class drawable { static final int bg_input = 1; }
+}
+class android {
+    static class graphics {
+        static class Typeface { static final Object MONOSPACE = new Object(); }
+    }
 }
 class View {
     boolean enabled = true;
     void setEnabled(boolean value) { enabled = value; }
+    void setBackgroundResource(int resource) {}
+    void setPadding(int left, int top, int right, int bottom) {}
 }
 class TextView extends View {
     String text = "";
+    TextView() {}
+    TextView(Context context) {}
     void setText(String value) { text = value; }
     CharSequence getText() { return text; }
+    void setTextSize(int unit, float size) {}
+    void setTextColor(int color) {}
+    void setHintTextColor(int color) {}
+    void setTypeface(Object typeface) {}
+    void setGravity(int gravity) {}
 }
-class EditText extends TextView {}
+class EditText extends TextView {
+    EditText() {}
+    EditText(Context context) { super(context); }
+    void setInputType(int type) {}
+    void setMinLines(int lines) {}
+    void setHint(String hint) {}
+}
+class CheckBox extends TextView {
+    boolean checked;
+    CheckBox(Context context) { super(context); }
+    void setChecked(boolean checked) { this.checked = checked; }
+    boolean isChecked() { return checked; }
+}
+class ViewGroup extends View {
+    static class LayoutParams {
+        static final int MATCH_PARENT = -1, WRAP_CONTENT = -2;
+        LayoutParams(int width, int height) {}
+    }
+}
+class LinearLayout extends View {
+    final List<View> children = new ArrayList<>();
+    void addView(View child) { children.add(child); }
+    void addView(View child, LayoutParams params) { children.add(child); }
+    static class LayoutParams extends ViewGroup.LayoutParams {
+        LayoutParams(int width, int height) { super(width, height); }
+    }
+}
+class Button extends TextView {
+    Consumer<Button> listener;
+    void setOnClickListener(Consumer<Button> value) { listener = value; }
+    void click() {
+        if (listener == null) throw new AssertionError("missing listener");
+        if (enabled) listener.accept(this);
+    }
+}
+// The card's Android drawing/layout is deliberately not simulated. This fixture
+// preserves its public composition contract so production callback methods must
+// attach body text and button handlers to the same custom content root.
+class SshDialogContent {
+    static class Root extends View {
+        final SshDialogContent content;
+        Root(SshDialogContent content) { this.content = content; }
+    }
+    final View root = new Root(this);
+    final LinearLayout body = new LinearLayout();
+    final Button positive = new Button(), negative = new Button();
+    final String title, positiveText, negativeText;
+    SshDialogContent(Context context, String title, String positiveText, String negativeText) {
+        this.title = title; this.positiveText = positiveText; this.negativeText = negativeText;
+    }
+    String bodyText() {
+        StringBuilder text = new StringBuilder();
+        for (View child : body.children) {
+            if (child instanceof TextView) text.append(((TextView) child).getText());
+        }
+        return text.toString();
+    }
+}
 class TextUtils {
     static boolean isEmpty(CharSequence value) { return value == null || value.length() == 0; }
 }
@@ -102,15 +189,16 @@ class androidx {
     static class appcompat {
         static class app {
             static class AlertDialog {
-                static final int BUTTON_POSITIVE = -1;
                 final Context context;
-                final StubButton positive = new StubButton();
                 Consumer<AlertDialog> onDismiss;
                 boolean shown;
-                String title, body;
+                boolean cancelable = true;
+                SshDialogContent content;
                 AlertDialog(Context context) { this.context = context; }
                 void setOnDismissListener(Consumer<AlertDialog> listener) { onDismiss = listener; }
                 void show() { shown = true; context.lastDialog = this; }
+                boolean isShowing() { return shown; }
+                void setCancelable(boolean value) { cancelable = value; }
                 void dismiss() {
                     if (!shown) return;
                     shown = false;
@@ -118,29 +206,28 @@ class androidx {
                     Consumer<AlertDialog> captured = onDismiss;
                     if (captured != null) context.main.post(() -> captured.accept(this));
                 }
-                StubButton getButton(int which) {
-                    if (which != BUTTON_POSITIVE) throw new AssertionError("unexpected button");
-                    return positive;
-                }
             }
         }
     }
 }
-class StubButton {
-    Consumer<StubButton> listener;
-    void setOnClickListener(Consumer<StubButton> value) { listener = value; }
-    void click() { if (listener == null) throw new AssertionError("missing listener"); listener.accept(this); }
-}
 class DshaDialogBuilder {
     final androidx.appcompat.app.AlertDialog dialog;
     DshaDialogBuilder(Context context) { dialog = new androidx.appcompat.app.AlertDialog(context); }
-    DshaDialogBuilder setTitle(String title) { dialog.title = title; return this; }
-    DshaDialogBuilder setView(TextView body) { dialog.body = body.text; return this; }
-    DshaDialogBuilder setPositiveButton(String label, Object listener) { return this; }
-    DshaDialogBuilder setNegativeButton(String label, Object listener) { return this; }
+    DshaDialogBuilder setView(View root) {
+        if (!(root instanceof SshDialogContent.Root))
+            throw new AssertionError("SSH dialog must use the complete custom card root");
+        dialog.content = ((SshDialogContent.Root) root).content;
+        return this;
+    }
     androidx.appcompat.app.AlertDialog create() { return dialog; }
 }
 class SshManager {
+    static class ConfigSnapshot {
+        final String content, snapshot, error;
+        ConfigSnapshot(String content, String snapshot, String error) {
+            this.content = content; this.snapshot = snapshot; this.error = error;
+        }
+    }
     static class HostProfile {
         String name, host, user, identityFile, password;
         int port;
@@ -161,6 +248,11 @@ class SshManager {
     }
     HostTrust trust = new HostTrust("known");
     TestResult confirmation = new TestResult(true);
+    ConfigSnapshot configSnapshot = new ConfigSnapshot("Host fixture\n  HostName example.invalid\n", "revision-1", "");
+    TestResult configResult = new TestResult(true), passwordResult = new TestResult(true);
+    int configReads, configSaves, passwordTests, passwordSaves, keyPushes;
+    ConfigSnapshot lastConfigSnapshot;
+    String lastConfigText, lastPassword;
     int inspections, confirmations, saves;
     boolean saveSucceeds = true;
     HostProfile lastSaved;
@@ -176,6 +268,15 @@ class SshManager {
     String saveCustomPrivateKey(String name, String content) { return "/fixture/key"; }
     String importPrivateKeyFromBytes(String name, byte[] content) { return "/fixture/key"; }
     boolean saveHost(HostProfile host) { saves++; lastSaved = host; return saveSucceeds; }
+    ConfigSnapshot readConfigSnapshot() { configReads++; return configSnapshot; }
+    TestResult saveConfigIfUnchanged(ConfigSnapshot expected, String text) {
+        configSaves++; lastConfigSnapshot = expected; lastConfigText = text; return configResult;
+    }
+    TestResult testConnection(HostProfile host, String password) {
+        passwordTests++; lastPassword = password; return passwordResult;
+    }
+    String pushPublicKeyToHost(HostProfile host, String password) { keyPushes++; return "pushed-fixture"; }
+    boolean savePasswordIfUnchanged(HostProfile host, String password) { passwordSaves++; return saveSucceeds; }
 }
 '''
 
@@ -191,7 +292,7 @@ class SshUiRegression extends FragmentStub {
     boolean sshTrustBusy;
     int sshViewGeneration = 1, actions, renders;
     androidx.appcompat.app.AlertDialog sshTrustDialog;
-    TextView tvSshPubkey = new TextView(), btnSaveHost = new TextView();
+    TextView tvSshPubkey = new TextView(), btnSaveHost = new TextView(), btnOpenSshConfig = new TextView();
     EditText etSshName = new EditText(), etSshHost = new EditText(), etSshUser = new EditText(),
         etSshPort = new EditText(), etSshPassword = new EditText(), etSshKey = new EditText(),
         etSshKeyContent = new EditText();
@@ -226,9 +327,12 @@ class SshUiRegression extends FragmentStub {
             SshUiRegression f = new SshUiRegression(); f.start(state); f.idle();
             check(f.actions == 0 && f.sshTrustBusy, "unconfirmed identity must block action");
             androidx.appcompat.app.AlertDialog prompt = f.sshTrustDialog;
-            check(prompt != null && prompt.body.contains("new-fixture"), "prompt omitted observed fingerprint");
-            if (state.equals("changed")) check(prompt.body.contains("old-fixture"), "change prompt omitted old fingerprint");
-            prompt.dismiss(); f.mainHandler.runAll();
+            check(prompt != null && prompt.content.bodyText().contains("new-fixture"), "prompt omitted observed fingerprint");
+            check(prompt.content.title.equals(state.equals("changed") ? "服务器身份发生变化" : "确认服务器身份")
+                && prompt.content.positiveText.contains("已核对") && prompt.content.negativeText.equals("取消"),
+                "trust title/actions did not belong to the same custom card");
+            if (state.equals("changed")) check(prompt.content.bodyText().contains("old-fixture"), "change prompt omitted old fingerprint");
+            prompt.content.negative.click(); f.mainHandler.runAll();
             check(f.actions == 0 && f.sshManager.confirmations == 0 && !f.sshTrustBusy,
                 "cancel must unlock without saving trust or executing action");
         }
@@ -236,7 +340,7 @@ class SshUiRegression extends FragmentStub {
     static void delayedDismissDoesNotUnlockConfirmation() {
         SshUiRegression f = new SshUiRegression(); f.start("unknown"); f.idle();
         androidx.appcompat.app.AlertDialog prompt = f.sshTrustDialog;
-        prompt.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).click();
+        prompt.content.positive.click();
         check(f.sshTrustBusy && f.actions == 0, "confirmation should stay busy before worker completion");
         check(!f.mainHandler.pending.isEmpty(), "fixture must actually deliver delayed dismissal");
         f.mainHandler.runAll();
@@ -254,7 +358,7 @@ class SshUiRegression extends FragmentStub {
     static void failedConfirmationDoesNotExecute() {
         SshUiRegression f = new SshUiRegression(); f.sshManager.confirmation = new SshManager.TestResult(false);
         f.start("changed"); f.idle();
-        f.sshTrustDialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).click(); f.idle();
+        f.sshTrustDialog.content.positive.click(); f.idle();
         check(f.actions == 0 && !f.sshTrustBusy, "failed trust save executed action or remained busy");
         check(f.sshCheckStatus.get("fixture").contains("未保存"), "failure retained successful trust status");
     }
@@ -273,14 +377,14 @@ class SshUiRegression extends FragmentStub {
     static void destroyedViewClosesPromptAndBlocksOldButton() {
         SshUiRegression f = new SshUiRegression(); f.start("unknown"); f.idle();
         androidx.appcompat.app.AlertDialog prompt = f.sshTrustDialog;
-        f.onDestroyView(); prompt.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).click();
+        f.onDestroyView(); prompt.content.positive.click();
         f.mainHandler.runAll();
         check(!prompt.shown && f.actions == 0 && f.sshManager.confirmations == 0,
             "destroyed prompt remained visible or accepted old confirm action");
     }
     static void recreatedViewRejectsOldConfirmation() {
         SshUiRegression f = new SshUiRegression(); f.start("unknown"); f.idle();
-        f.sshTrustDialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).click();
+        f.sshTrustDialog.content.positive.click();
         ManualExecutor oldExecutor = f.executor;
         f.onDestroyView(); f.recreateView();
         // shutdown(), unlike shutdownNow(), allows previously queued work to finish.
@@ -305,6 +409,12 @@ class SshUiRegression extends FragmentStub {
         SshUiRegression f = new SshUiRegression(); f.showSshDetails("fixture", "diagnostic");
         androidx.appcompat.app.AlertDialog dialog = f.context.lastDialog;
         check(f.sshDialogs.contains(dialog) && dialog.shown, "detail dialog was not tracked");
+        check(dialog.content.title.equals("fixture") && dialog.content.bodyText().equals("diagnostic")
+            && dialog.content.positiveText.equals("关闭") && dialog.content.negativeText == null,
+            "detail title/body/close action did not share the custom card");
+        dialog.content.positive.click(); f.mainHandler.runAll();
+        check(!dialog.shown && !f.sshDialogs.contains(dialog), "detail close action did not untrack dialog");
+        f.showSshDetails("fixture", "diagnostic"); dialog = f.context.lastDialog;
         f.onDestroyView(); f.mainHandler.runAll();
         check(!dialog.shown && f.sshDialogs.isEmpty(), "destroy did not clear tracked dialog");
     }
@@ -331,6 +441,138 @@ class SshUiRegression extends FragmentStub {
             && f.etSshName.text.equals("fixture") && f.etSshKey.text.equals("fixture-selection")
             && f.pendingImportedKeyBytes == selection, "failed save discarded user input/import selection");
     }
+    static EditText editor(androidx.appcompat.app.AlertDialog dialog) {
+        for (View child : dialog.content.body.children) if (child instanceof EditText) return (EditText) child;
+        throw new AssertionError("dialog omitted editor");
+    }
+    static TextView editorStatus(androidx.appcompat.app.AlertDialog dialog) {
+        List<View> children = dialog.content.body.children;
+        return (TextView) children.get(children.size() - 1);
+    }
+    static void configLoadUsesWorkerAndSnapshot() {
+        SshUiRegression f = new SshUiRegression(); f.openSshConfigEditor();
+        check(!f.btnOpenSshConfig.enabled && f.context.lastDialog == null && f.sshManager.configReads == 0,
+            "config load blocked caller or failed to disable load button");
+        f.executor.runAll();
+        check(f.sshManager.configReads == 1 && f.context.lastDialog == null, "load bypassed main callback");
+        f.mainHandler.runAll();
+        androidx.appcompat.app.AlertDialog dialog = f.context.lastDialog;
+        check(f.btnOpenSshConfig.enabled && dialog.shown && f.sshDialogs.contains(dialog), "loaded editor not tracked");
+        check(editor(dialog).text.equals(f.sshManager.configSnapshot.content)
+            && dialog.content.title.equals("编辑 SSH 配置") && dialog.content.positiveText.equals("校验并保存"),
+            "config editor lost original text or custom card controls");
+    }
+    static void configReadErrorShowsDetailsOnly() {
+        SshUiRegression f = new SshUiRegression();
+        f.sshManager.configSnapshot = new SshManager.ConfigSnapshot("", "", "read denied fixture");
+        f.openSshConfigEditor(); f.idle();
+        check(f.btnOpenSshConfig.enabled && f.context.lastDialog.content.title.equals("无法读取 SSH 配置")
+            && f.context.lastDialog.content.bodyText().contains("read denied fixture"), "read error opened editable empty file");
+        check(f.sshManager.configSaves == 0, "read failure attempted save");
+    }
+    static void configDestroyedLoadDoesNotOpenNewEditor() {
+        SshUiRegression f = new SshUiRegression(); f.openSshConfigEditor(); f.executor.runAll();
+        f.onDestroyView(); f.recreateView(); f.btnOpenSshConfig = new TextView();
+        f.mainHandler.runAll();
+        check(f.context.lastDialog == null && f.btnOpenSshConfig.enabled, "old load callback opened editor on new view");
+    }
+    static void configCancelDoesNotSave() {
+        SshUiRegression f = new SshUiRegression(); f.openSshConfigEditor(); f.idle();
+        androidx.appcompat.app.AlertDialog dialog = f.context.lastDialog;
+        editor(dialog).setText("unsaved fixture"); dialog.content.negative.click(); f.idle();
+        check(!dialog.shown && !f.sshDialogs.contains(dialog) && f.sshManager.configSaves == 0,
+            "cancel persisted edited content or retained tracked editor");
+    }
+    static void configSuccessfulSaveLocksThenClosesAndRefreshes() {
+        SshUiRegression f = new SshUiRegression(); f.openSshConfigEditor(); f.idle();
+        androidx.appcompat.app.AlertDialog dialog = f.context.lastDialog;
+        SshManager.ConfigSnapshot expected = f.sshManager.configSnapshot;
+        String changed = "# fixture edit\nHost fixture\n  HostName changed.invalid\n";
+        editor(dialog).setText(changed); f.sshCheckStatus.put("fixture", "stale ready");
+        int renders = f.renders;
+        dialog.content.positive.click(); dialog.content.positive.click(); dialog.content.negative.click();
+        check(dialog.shown && !dialog.cancelable && !editor(dialog).enabled
+            && !dialog.content.positive.enabled && !dialog.content.negative.enabled,
+            "save failed to disable editor, duplicate submit or cancellation");
+        check(f.sshManager.configSaves == 0 && f.executor.pending.size() == 1, "save ran on caller or queued twice");
+        f.executor.runAll();
+        check(f.sshManager.configSaves == 1 && f.sshManager.lastConfigSnapshot == expected
+            && f.sshManager.lastConfigText.equals(changed), "save lost original snapshot identity or edited text");
+        check(dialog.shown && f.renders == renders, "save worker mutated UI before main callback");
+        f.idle();
+        check(!dialog.shown && !f.sshDialogs.contains(dialog) && f.sshCheckStatus.isEmpty() && f.renders > renders,
+            "successful save failed to close editor, invalidate status or refresh hosts");
+        check(f.context.lastDialog.content.title.equals("SSH 配置已保存")
+            && f.context.lastDialog.content.bodyText().contains(f.sshManager.configResult.message),
+            "save result omitted validation diagnostics");
+    }
+    static void configFailurePreservesInputAndAllowsRetry() {
+        for (String message : new String[]{"invalid syntax fixture", "concurrent config change fixture"}) {
+            SshUiRegression f = new SshUiRegression(); f.sshManager.configResult = new SshManager.TestResult(false);
+            f.sshManager.configResult.message = message; f.openSshConfigEditor(); f.idle();
+            androidx.appcompat.app.AlertDialog dialog = f.context.lastDialog;
+            editor(dialog).setText("preserve fixture\n"); f.sshCheckStatus.put("fixture", "prior state");
+            int renders = f.renders; dialog.content.positive.click(); f.idle();
+            check(dialog.shown && dialog.cancelable && editor(dialog).enabled
+                && dialog.content.positive.enabled && dialog.content.negative.enabled,
+                "failed save left editor locked or closed");
+            check(editor(dialog).text.equals("preserve fixture\n") && editorStatus(dialog).text.equals(message)
+                && f.renders == renders && f.sshCheckStatus.get("fixture").equals("prior state"),
+                "failed save discarded input/diagnostic or refreshed stale state");
+            editor(dialog).setText("corrected fixture\n"); dialog.content.positive.click(); f.idle();
+            check(f.sshManager.configSaves == 2 && f.sshManager.lastConfigText.equals("corrected fixture\n")
+                && f.sshManager.lastConfigSnapshot == f.sshManager.configSnapshot, "retry used wrong content/snapshot");
+        }
+    }
+    static void configDestroyedSaveRejectsOldCallbacksAndButtons() {
+        for (boolean success : new boolean[]{false, true}) {
+            SshUiRegression f = new SshUiRegression(); f.sshManager.configResult = new SshManager.TestResult(success);
+            f.openSshConfigEditor(); f.idle(); androidx.appcompat.app.AlertDialog dialog = f.context.lastDialog;
+            dialog.content.positive.click(); ManualExecutor oldExecutor = f.executor;
+            f.onDestroyView(); f.recreateView(); f.sshCheckStatus.put("new-view", "preserve");
+            int renders = f.renders; oldExecutor.runAll(); f.mainHandler.runAll();
+            check(f.sshManager.configSaves == 1 && !dialog.shown && f.sshDialogs.isEmpty()
+                && f.renders == renders && f.sshCheckStatus.get("new-view").equals("preserve")
+                && f.context.lastDialog == dialog, "old save callback mutated recreated view or opened result dialog");
+            dialog.content.positive.enabled = true; dialog.content.positive.click(); f.idle();
+            check(f.sshManager.configSaves == 1, "destroyed editor accepted old save button");
+        }
+    }
+    static void configHiddenDialogRejectsSaveResult() {
+        SshUiRegression f = new SshUiRegression(); f.openSshConfigEditor(); f.idle();
+        androidx.appcompat.app.AlertDialog dialog = f.context.lastDialog;
+        dialog.content.positive.click(); f.executor.runAll(); dialog.dismiss();
+        int renders = f.renders; f.mainHandler.runAll();
+        check(f.context.lastDialog == dialog && f.renders == renders && f.sshDialogs.isEmpty(),
+            "hidden editor accepted result and opened another dialog");
+    }
+    static void passwordEmptyAndCancelDoNotUseCredentials() {
+        SshUiRegression f = new SshUiRegression(); f.showSshPasswordDialog(SshManager.host());
+        androidx.appcompat.app.AlertDialog dialog = f.context.lastDialog;
+        dialog.content.positive.click(); f.idle();
+        check(dialog.shown && f.sshManager.inspections == 0 && f.sshManager.passwordTests == 0,
+            "empty password started credential operation");
+        editor(dialog).setText("fixture-secret"); dialog.content.negative.click(); f.idle();
+        check(!dialog.shown && f.sshManager.passwordTests == 0 && f.sshManager.passwordSaves == 0,
+            "password cancellation used or persisted credentials");
+    }
+    static void passwordRequiresTrustBeforeCredentials() {
+        SshUiRegression f = new SshUiRegression(); f.sshManager.trust = new SshManager.HostTrust("unknown");
+        f.showSshPasswordDialog(SshManager.host()); editor(f.context.lastDialog).setText("fixture-secret");
+        f.context.lastDialog.content.positive.click(); f.idle();
+        check(f.sshManager.passwordTests == 0 && f.sshManager.keyPushes == 0 && f.sshManager.passwordSaves == 0
+            && f.sshTrustDialog != null, "password dialog sent credentials before trust confirmation");
+        f.sshTrustDialog.content.positive.click(); f.idle();
+        check(f.sshManager.passwordTests == 1 && f.sshManager.keyPushes == 1 && f.sshManager.passwordSaves == 1
+            && f.sshManager.lastPassword.equals("fixture-secret"), "trusted password operation failed to run once");
+    }
+    static void destroyedPasswordDialogBlocksOldButton() {
+        SshUiRegression f = new SshUiRegression(); f.showSshPasswordDialog(SshManager.host());
+        androidx.appcompat.app.AlertDialog dialog = f.context.lastDialog; editor(dialog).setText("fixture-secret");
+        f.onDestroyView(); dialog.content.positive.click(); f.mainHandler.runAll();
+        check(!dialog.shown && f.sshManager.inspections == 0 && f.sshManager.passwordTests == 0,
+            "destroyed password dialog accepted old button");
+    }
     public static void main(String[] args) {
         Runnable[] tests = {SshUiRegression::knownHostRunsOnce, SshUiRegression::cancelNeverExecutesAction,
             SshUiRegression::delayedDismissDoesNotUnlockConfirmation, SshUiRegression::failedConfirmationDoesNotExecute,
@@ -338,7 +580,16 @@ class SshUiRegression extends FragmentStub {
             SshUiRegression::destroyedViewClosesPromptAndBlocksOldButton, SshUiRegression::recreatedViewRejectsOldConfirmation,
             SshUiRegression::staleDismissDoesNotUnlockNewFlow, SshUiRegression::recreatedViewRejectsOldRefresh,
             SshUiRegression::destroyClosesTrackedDetails, SshUiRegression::blankPortDefaultsAndInvalidPortsDoNotSave,
-            SshUiRegression::failedSavePreservesInput};
+            SshUiRegression::failedSavePreservesInput,
+            SshUiRegression::configLoadUsesWorkerAndSnapshot, SshUiRegression::configReadErrorShowsDetailsOnly,
+            SshUiRegression::configDestroyedLoadDoesNotOpenNewEditor, SshUiRegression::configCancelDoesNotSave,
+            SshUiRegression::configSuccessfulSaveLocksThenClosesAndRefreshes,
+            SshUiRegression::configFailurePreservesInputAndAllowsRetry,
+            SshUiRegression::configDestroyedSaveRejectsOldCallbacksAndButtons,
+            SshUiRegression::configHiddenDialogRejectsSaveResult,
+            SshUiRegression::passwordEmptyAndCancelDoNotUseCredentials,
+            SshUiRegression::passwordRequiresTrustBeforeCredentials,
+            SshUiRegression::destroyedPasswordDialogBlocksOldButton};
         for (Runnable test : tests) test.run();
         System.out.println("SSH UI tests passed: " + tests.length
             + " scenarios (extracted production methods + queued Java stubs; no Android/device validation).");
@@ -354,6 +605,7 @@ def main():
     methods = [extract_method(source, name) for name in (
         "withTrustedSshHost", "isCurrentSshView", "refreshSshAllAsync",
         "showSshDetails", "trackSshDialog", "onDestroyView", "saveSshHost", "setSshFormEnabled",
+        "openSshConfigEditor", "showSshConfigEditor", "showSshPasswordDialog",
     )]
     java = STUBS + HARNESS.replace("__PRODUCTION_METHODS__", "\n\n".join(methods))
     with tempfile.TemporaryDirectory(prefix="dsha-ssh-ui-") as tmp:

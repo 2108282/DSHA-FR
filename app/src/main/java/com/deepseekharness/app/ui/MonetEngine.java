@@ -204,6 +204,7 @@ public final class MonetEngine {
     private static boolean isPrimaryButton(TextView view) {
         int id = view.getId();
         if (id == R.id.launch_start || id == R.id.btnActionConfirm || id == R.id.btnDialogConfirm
+                || id == R.id.sshDialogConfirm
                 || id == R.id.btnBackupConfirm || id == R.id.welcome_btn
                 || id == R.id.config_taskset_save || id == R.id.cred_copy_bridge_token
                 || id == R.id.cred_copy_auth_url || id == R.id.cred_copy_lan_addr || id == R.id.update_copy_cmd) {
@@ -216,6 +217,7 @@ public final class MonetEngine {
     private static boolean isTonalButton(TextView view) {
         int id = view.getId();
         if (id == R.id.launch_open || id == R.id.update_browser || id == R.id.btnActionCancel
+                || id == R.id.sshDialogCancel
                 || id == R.id.btnDialogCancel || id == R.id.btnDiscardCancel
                 || id == R.id.btnBackupCancel || id == R.id.cred_enter_web || id == R.id.update_copy_mirror_cmd
                 || id == R.id.cred_add_remote_btn || id == R.id.btnPluginAddr || id == R.id.btnPluginRename

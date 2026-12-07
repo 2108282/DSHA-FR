@@ -891,18 +891,12 @@
                     android:textSize="12sp"
                     android:textStyle="bold" />
 
-                <com.deepseekharness.app.ui.ModernCardView
+                <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:clipToOutline="true"
-                    android:orientation="vertical"
-                    app:cardRadius="18dp">
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:padding="16dp">
+                    android:clipChildren="false"
+                    android:clipToPadding="false"
+                    android:orientation="vertical">
 
                         <TextView
                             android:id="@+id/ssh_tv_empty_hosts"
@@ -918,6 +912,8 @@
                             android:id="@+id/ssh_layout_hosts"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
+                            android:clipChildren="false"
+                            android:clipToPadding="false"
                             android:orientation="vertical" />
 
                         <TextView
@@ -929,12 +925,11 @@
                             android:clickable="true"
                             android:focusable="true"
                             android:gravity="center"
-                            android:text="查看与编辑 SSH 配置文件 (config)"
+                            android:text="查看与编辑 SSH 配置"
                             android:textColor="@color/primary"
                             android:textSize="12sp"
                             android:textStyle="bold" />
-                    </LinearLayout>
-                </com.deepseekharness.app.ui.ModernCardView>
+                </LinearLayout>
             </LinearLayout>
 
         </LinearLayout>

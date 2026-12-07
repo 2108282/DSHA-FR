@@ -35,6 +35,7 @@ public final class SshManager {
     public static final String CONTAINER_ASKPASS = "/root/.ssh/askpass.sh";
     public static final String KNOWN_HOSTS_PATH = "/data/adb/dsha/rootfs/root/.ssh/known_hosts";
     private static final String HELPER_PATH = "/data/adb/dsha/rootfs/root/.ssh/dsha-ssh.py";
+    private static final String LINUX_ENV = "/usr/bin/env HOME=/root USER=root LOGNAME=root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     private static final String STRICT_OPTIONS = "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no";
 
     private static volatile SshManager sInstance;
@@ -84,7 +85,7 @@ public final class SshManager {
 
         public String getSshCommand() {
             if (!validateHost(this).isEmpty()) return "";
-            return "ssh " + STRICT_OPTIONS + " -- " + shellQuote(name);
+            return LINUX_ENV + " /usr/bin/ssh " + STRICT_OPTIONS + " -- " + shellQuote(name);
         }
     }
 
@@ -182,11 +183,10 @@ public final class SshManager {
      * 生成或重新生成本机 Ed25519 密钥对
      */
     public boolean generateKeyPair() {
-        String cmd = "chroot /data/adb/dsha/rootfs /bin/bash -c '"
-                + "export PATH=/usr/local/bin:/usr/bin:/bin:$PATH; "
+        String cmd = "chroot /data/adb/dsha/rootfs " + LINUX_ENV + " /bin/bash -c '"
                 + "mkdir -p /root/.ssh && chmod 700 /root/.ssh; "
                 + "rm -f /root/.ssh/id_ed25519 /root/.ssh/id_ed25519.pub; "
-                + "ssh-keygen -t ed25519 -N \"\" -f /root/.ssh/id_ed25519 -C \"dsha-phone\"'";
+                + "/usr/bin/ssh-keygen -t ed25519 -N \"\" -f /root/.ssh/id_ed25519 -C \"dsha-phone\"'";
         execRoot(cmd);
         return !TextUtils.isEmpty(getPublicKey());
     }
@@ -280,6 +280,40 @@ public final class SshManager {
                     h.optString("identityFile"), h.optString("password")));
         }
         return hosts;
+    }
+
+    /** Raw UTF-8 config only; no passwords or private keys are loaded. */
+    public static final class ConfigSnapshot {
+        public final String content;
+        public final String snapshot;
+        public final String error;
+
+        private ConfigSnapshot(String content, String snapshot, String error) {
+            this.content = content;
+            this.snapshot = snapshot;
+            this.error = error;
+        }
+    }
+
+    public synchronized ConfigSnapshot readConfigSnapshot() {
+        JSONObject out = invokeHelper("config-read", new JSONObject());
+        if (!out.optBoolean("ok", false)) {
+            return new ConfigSnapshot("", "", out.optString("error", out.optString("message", "读取 SSH 配置失败")));
+        }
+        return new ConfigSnapshot(out.optString("content"), out.optString("snapshot"), "");
+    }
+
+    /** CAS save; validation rejects Match exec and does not expand Include. */
+    public synchronized TestResult saveConfigIfUnchanged(ConfigSnapshot expected, String text) {
+        if (expected == null || !expected.error.isEmpty() || expected.snapshot.isEmpty() || text == null) {
+            return new TestResult(TestResult.CODE_FAILED, "缺少有效配置快照，请重新读取");
+        }
+        JSONObject request = new JSONObject();
+        try { request.put("snapshot", expected.snapshot).put("content", text); }
+        catch (Exception ignored) { return new TestResult(TestResult.CODE_FAILED, "SSH 配置内容无效"); }
+        JSONObject out = invokeHelper("config-write", request);
+        return new TestResult(out.optBoolean("ok", false) ? TestResult.CODE_SUCCESS : TestResult.CODE_FAILED,
+                out.optString("message", "保存 SSH 配置失败"));
     }
 
     /**
@@ -386,7 +420,7 @@ public final class SshManager {
                     + " /data/adb/dsha/rootfs/root/.ssh && stage=$(mktemp /data/adb/dsha/rootfs/root/.ssh/.dsha-ssh-XXXXXX)"
                     + " && printf '%s' " + shellQuote(encoded) + " | base64 -d > \"$stage\""
                     + " && chmod 700 \"$stage\" && mv -f \"$stage\" " + HELPER_PATH
-                    + " && chroot /data/adb/dsha/rootfs /usr/bin/python3 /root/.ssh/dsha-ssh.py " + shellQuote(mode);
+                    + " && chroot /data/adb/dsha/rootfs " + LINUX_ENV + " /usr/bin/python3 /root/.ssh/dsha-ssh.py " + shellQuote(mode);
             process = new ProcessBuilder("su", "-c", deploy).redirectErrorStream(true).start();
             try (OutputStream input = process.getOutputStream()) {
                 input.write(payload.toString().getBytes(StandardCharsets.UTF_8));

@@ -42,8 +42,10 @@ import java.io.InputStream;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -62,6 +64,7 @@ public final class ExternalConnectFragment extends Fragment {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Map<String, String> sshCheckStatus = new ConcurrentHashMap<>();
+    private final Set<String> expandedSshHosts = new HashSet<>();
     private boolean sshTrustBusy;
     private int sshViewGeneration;
     private androidx.appcompat.app.AlertDialog sshTrustDialog;
@@ -363,7 +366,7 @@ public final class ExternalConnectFragment extends Fragment {
             btnOpenAdbConfig.setOnClickListener(x -> openFileWithExternalApp(AdbManager.CONNECTED_DEVICES_JSON_PATH));
         }
         if (btnOpenSshConfig != null) {
-            btnOpenSshConfig.setOnClickListener(x -> openFileWithExternalApp(SshManager.SSH_CONFIG_PATH));
+            btnOpenSshConfig.setOnClickListener(x -> openSshConfigEditor());
         }
     }
 
@@ -646,76 +649,123 @@ public final class ExternalConnectFragment extends Fragment {
         layoutHosts.removeAllViews();
 
         if (hosts == null || hosts.isEmpty()) {
+            expandedSshHosts.clear();
             tvEmptyHosts.setVisibility(View.VISIBLE);
             return;
         }
 
         tvEmptyHosts.setVisibility(View.GONE);
+        Set<String> hostNames = new HashSet<>();
+        for (SshManager.HostProfile host : hosts) hostNames.add(host.name);
+        expandedSshHosts.retainAll(hostNames);
         Context ctx = requireContext();
         float density = ctx.getResources().getDisplayMetrics().density;
 
         for (SshManager.HostProfile h : hosts) {
-            LinearLayout item = new LinearLayout(ctx);
+            boolean expanded = expandedSshHosts.contains(h.name);
+            ModernCardView item = new ModernCardView(ctx);
             item.setOrientation(LinearLayout.VERTICAL);
-            int p = Math.round(12f * density);
+            int p = Math.round(16f * density);
             item.setPadding(p, p, p, p);
-            item.setBackgroundResource(R.drawable.bg_input);
+            item.setCardRadius(18f);
+            item.setClipToOutline(true);
 
             LinearLayout.LayoutParams lpItem = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lpItem.setMargins(0, 0, 0, Math.round(10f * density));
+            lpItem.setMargins(0, 0, 0, Math.round(8f * density));
             item.setLayoutParams(lpItem);
 
-            // 标题与地址
+            // 插件卡片式头部：主机名、认证方式徽章和展开指示。
+            LinearLayout header = new LinearLayout(ctx);
+            header.setGravity(Gravity.CENTER_VERTICAL);
+            header.setOrientation(LinearLayout.HORIZONTAL);
+
+            LinearLayout heading = new LinearLayout(ctx);
+            heading.setOrientation(LinearLayout.VERTICAL);
+            heading.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
             TextView tvName = new TextView(ctx);
             tvName.setText(h.name);
-            tvName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            tvName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
             tvName.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
             tvName.setTextColor(ctx.getColor(R.color.text));
-            item.addView(tvName);
+            tvName.setMaxLines(2);
+            tvName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            heading.addView(tvName);
 
             TextView tvCmd = new TextView(ctx);
-            String authMode = h.hasPassword() ? "密码直连" : "公钥免密";
-            if (!TextUtils.isEmpty(h.identityFile)) authMode += " (指定私钥)";
-            tvCmd.setText(h.user + "@" + h.host + ":" + h.port + " · " + authMode);
+            tvCmd.setText(h.user + "@" + h.host + ":" + h.port);
             tvCmd.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            tvCmd.setTextColor(ctx.getColor(h.hasPassword() ? R.color.primary : R.color.text_muted));
-            tvCmd.setPadding(0, Math.round(2f * density), 0, Math.round(8f * density));
-            item.addView(tvCmd);
+            tvCmd.setTextColor(ctx.getColor(R.color.text_muted));
+            tvCmd.setMaxLines(2);
+            tvCmd.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            tvCmd.setPadding(0, Math.round(2f * density), 0, 0);
+            heading.addView(tvCmd);
+            header.addView(heading);
+
+            ModernBadgeView authBadge = new ModernBadgeView(ctx);
+            authBadge.setBadge(false, h.hasPassword() ? "密码" : "密钥");
+            authBadge.setContentDescription(h.hasPassword() ? "已保存密码，连接状态请检查" : "使用密钥，免密状态请检查");
+            LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Math.round(20f * density));
+            badgeLp.setMarginStart(Math.round(8f * density));
+            authBadge.setLayoutParams(badgeLp);
+            header.addView(authBadge);
+
+            ImageView expandIcon = new ImageView(ctx);
+            expandIcon.setImageResource(R.drawable.ic_chevron_down);
+            expandIcon.setRotation(expanded ? 180f : 0f);
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
+                    Math.round(20f * density), Math.round(20f * density));
+            iconLp.setMarginStart(Math.round(8f * density));
+            expandIcon.setLayoutParams(iconLp);
+            header.addView(expandIcon);
+            header.setContentDescription(h.name + (expanded ? "，已展开操作" : "，点击展开操作"));
+            header.setClickable(true);
+            header.setFocusable(true);
+            item.addView(header);
 
             TextView tvStatus = new TextView(ctx);
             tvStatus.setText(sshCheckStatus.getOrDefault(h.name,
                     "主机身份及 Environment 尚未检查；密码登录与免密就绪分别检测"));
             tvStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
             tvStatus.setTextColor(ctx.getColor(R.color.text_muted));
-            tvStatus.setPadding(0, 0, 0, Math.round(8f * density));
+            tvStatus.setMaxLines(expanded ? Integer.MAX_VALUE : 2);
+            tvStatus.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            tvStatus.setPadding(0, Math.round(8f * density), 0, 0);
             item.addView(tvStatus);
 
-            // 操作分为三行，每行两个等宽按钮，适配窄屏和大字体。
-            LinearLayout rowBtns = new LinearLayout(ctx);
-            rowBtns.setOrientation(LinearLayout.HORIZONTAL);
-            rowBtns.setGravity(Gravity.CENTER_VERTICAL);
+            // 操作集中在可展开详情内，避免六个大按钮长期占满主机列表。
+            LinearLayout details = new LinearLayout(ctx);
+            details.setOrientation(LinearLayout.VERTICAL);
+            details.setBackgroundResource(R.drawable.bg_input);
+            details.setPadding(Math.round(12f * density), Math.round(12f * density),
+                    Math.round(12f * density), Math.round(12f * density));
+            LinearLayout.LayoutParams detailsLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            detailsLp.setMargins(0, Math.round(10f * density), 0, 0);
+            details.setLayoutParams(detailsLp);
 
             int px = Math.round(12f * density);
-            int btnH = Math.round(48f * density);
+            int btnH = Math.round(34f * density);
 
             TextView btnTest = new TextView(ctx);
             btnTest.setText("测试连接");
-            btnTest.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            btnTest.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             btnTest.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-            btnTest.setTextColor(ctx.getColor(R.color.accent_on));
-            btnTest.setBackgroundResource(R.drawable.m3_btn_primary_expressive);
+            btnTest.setTextColor(ctx.getColor(R.color.primary));
+            btnTest.setBackgroundResource(R.drawable.m3_btn_tonal_expressive);
             btnTest.setGravity(Gravity.CENTER);
             btnTest.setLayoutParams(new LinearLayout.LayoutParams(0, btnH, 1f));
             btnTest.setPadding(px, 0, px, 0);
             btnTest.setClickable(true);
             btnTest.setFocusable(true);
             btnTest.setOnClickListener(x -> testSshConnectionAsync(h));
-            rowBtns.addView(btnTest);
 
             TextView btnCopy = new TextView(ctx);
             btnCopy.setText("复制命令");
-            btnCopy.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            btnCopy.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             btnCopy.setTextColor(ctx.getColor(R.color.primary));
             btnCopy.setBackgroundResource(R.drawable.m3_btn_tonal_small);
             btnCopy.setGravity(Gravity.CENTER);
@@ -727,15 +777,11 @@ public final class ExternalConnectFragment extends Fragment {
             btnCopy.setFocusable(true);
             btnCopy.setOnClickListener(x -> withTrustedSshHost(h,
                     () -> copyToClipboard(h.getSshCommand())));
-            rowBtns.addView(btnCopy);
-
-            LinearLayout rowManage = new LinearLayout(ctx);
-            rowManage.setOrientation(LinearLayout.HORIZONTAL);
-            rowManage.setPadding(0, Math.round(8f * density), 0, 0);
+            details.addView(sshActionRow(ctx, density, btnTest, btnCopy));
 
             TextView btnPush = new TextView(ctx);
             btnPush.setText("推送公钥");
-            btnPush.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            btnPush.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             btnPush.setTextColor(ctx.getColor(R.color.primary));
             btnPush.setBackgroundResource(R.drawable.m3_btn_tonal_small);
             btnPush.setGravity(Gravity.CENTER);
@@ -753,11 +799,10 @@ public final class ExternalConnectFragment extends Fragment {
                     }
                 });
             });
-            rowManage.addView(btnPush);
 
             TextView btnDel = new TextView(ctx);
             btnDel.setText("删除");
-            btnDel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            btnDel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             btnDel.setTextColor(ctx.getColor(R.color.err));
             btnDel.setBackgroundResource(R.drawable.bg_btn_danger_small);
             btnDel.setGravity(Gravity.CENTER);
@@ -769,39 +814,63 @@ public final class ExternalConnectFragment extends Fragment {
             btnDel.setFocusable(true);
             btnDel.setOnClickListener(x -> {
                 sshManager.deleteHost(h.name);
+                expandedSshHosts.remove(h.name);
                 renderHostList(sshManager.getSavedHosts());
                 ToastHelper.show(ctx, "已删除主机：" + h.name);
             });
-            rowManage.addView(btnDel);
 
-            item.addView(rowBtns);
-            item.addView(rowManage);
-
-            LinearLayout rowChecks = new LinearLayout(ctx);
-            rowChecks.setOrientation(LinearLayout.HORIZONTAL);
-            rowChecks.setPadding(0, Math.round(8f * density), 0, 0);
             TextView btnEnvironment = sshSecondaryButton(ctx, "环境检查", btnH, px);
             btnEnvironment.setOnClickListener(x -> withTrustedSshHost(h,
                     () -> checkSshEnvironmentAsync(h)));
-            rowChecks.addView(btnEnvironment);
             TextView btnIdentity = sshSecondaryButton(ctx, "主机身份", btnH, px);
-            LinearLayout.LayoutParams lpIdentity = new LinearLayout.LayoutParams(
-                    0, btnH, 1f);
-            lpIdentity.setMarginStart(Math.round(8f * density));
-            btnIdentity.setLayoutParams(lpIdentity);
             btnIdentity.setOnClickListener(x -> withTrustedSshHost(h, () ->
                     showSshDetails("主机身份已信任", h.host + ":" + h.port
                             + "\n已使用本机保存的主机公钥完成校验。SSH 与 Environment 共用此信任记录。")));
-            rowChecks.addView(btnIdentity);
-            item.addView(rowChecks);
+            details.addView(sshActionRow(ctx, density, btnEnvironment, btnIdentity));
+            details.addView(sshActionRow(ctx, density, btnPush, btnDel));
+            details.setVisibility(expanded ? View.VISIBLE : View.GONE);
+            item.addView(details);
+            header.setOnClickListener(v -> {
+                boolean open = !expandedSshHosts.contains(h.name);
+                if (open) expandedSshHosts.add(h.name);
+                else expandedSshHosts.remove(h.name);
+                details.setVisibility(open ? View.VISIBLE : View.GONE);
+                tvStatus.setMaxLines(open ? Integer.MAX_VALUE : 2);
+                expandIcon.animate().rotation(open ? 180f : 0f).setDuration(180).start();
+                header.setContentDescription(h.name + (open ? "，已展开操作" : "，点击展开操作"));
+            });
+            MonetEngine.applyToViewTree(item, MonetEngine.resolveCurrentPalette(ctx));
             layoutHosts.addView(item);
         }
+    }
+
+    private LinearLayout sshActionRow(Context ctx, float density, View first, View second) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowLp.setMargins(0, Math.round(6f * density), 0, 0);
+        row.setLayoutParams(rowLp);
+        int buttonHeight = Math.round(36f * density);
+        first.setMinimumHeight(buttonHeight);
+        second.setMinimumHeight(buttonHeight);
+        int verticalPadding = Math.round(6f * density);
+        first.setPadding(first.getPaddingLeft(), verticalPadding, first.getPaddingRight(), verticalPadding);
+        second.setPadding(second.getPaddingLeft(), verticalPadding, second.getPaddingRight(), verticalPadding);
+        first.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams secondLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        secondLp.setMarginStart(Math.round(8f * density));
+        second.setLayoutParams(secondLp);
+        row.addView(first);
+        row.addView(second);
+        return row;
     }
 
     private TextView sshSecondaryButton(Context ctx, String label, int height, int padding) {
         TextView button = new TextView(ctx);
         button.setText(label);
-        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         button.setTextColor(ctx.getColor(R.color.primary));
         button.setBackgroundResource(R.drawable.m3_btn_tonal_small);
         button.setGravity(Gravity.CENTER);
@@ -1088,6 +1157,80 @@ public final class ExternalConnectFragment extends Fragment {
         });
     }
 
+    private void openSshConfigEditor() {
+        if (!isAdded() || getView() == null || executor.isShutdown()) return;
+        final int generation = sshViewGeneration;
+        if (btnOpenSshConfig != null) btnOpenSshConfig.setEnabled(false);
+        executor.execute(() -> {
+            SshManager.ConfigSnapshot snapshot = sshManager.readConfigSnapshot();
+            mainHandler.post(() -> {
+                if (!isCurrentSshView(generation)) return;
+                if (btnOpenSshConfig != null) btnOpenSshConfig.setEnabled(true);
+                if (!TextUtils.isEmpty(snapshot.error)) {
+                    showSshDetails("无法读取 SSH 配置", snapshot.error);
+                    return;
+                }
+                showSshConfigEditor(snapshot);
+            });
+        });
+    }
+
+    private void showSshConfigEditor(SshManager.ConfigSnapshot snapshot) {
+        if (!isAdded() || getView() == null) return;
+        final int generation = sshViewGeneration;
+        Context ctx = requireContext();
+        SshDialogContent content = new SshDialogContent(ctx, "编辑 SSH 配置", "校验并保存", "取消");
+        content.body.addView(sshDialogBody("修改 /root/.ssh/config。保存前检查语法；若文件已被其他操作修改，将保留输入并拒绝覆盖。"));
+        EditText editor = new EditText(ctx);
+        editor.setText(snapshot.content);
+        editor.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        editor.setTypeface(android.graphics.Typeface.MONOSPACE);
+        editor.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        editor.setGravity(Gravity.TOP | Gravity.START);
+        editor.setMinLines(8);
+        editor.setBackgroundResource(R.drawable.bg_input);
+        editor.setTextColor(ctx.getColor(R.color.text));
+        int padding = Math.round(12f * ctx.getResources().getDisplayMetrics().density);
+        editor.setPadding(padding, padding, padding, padding);
+        content.body.addView(editor, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView status = sshDialogBody("");
+        content.body.addView(status);
+        androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(ctx)
+                .setView(content.root).create();
+        content.negative.setOnClickListener(v -> dialog.dismiss());
+        content.positive.setOnClickListener(v -> {
+            if (!isCurrentSshView(generation) || executor.isShutdown()) return;
+            final String text = editor.getText().toString();
+            editor.setEnabled(false);
+            content.positive.setEnabled(false);
+            content.negative.setEnabled(false);
+            dialog.setCancelable(false);
+            status.setText("正在校验并保存…");
+            executor.execute(() -> {
+                SshManager.TestResult result = sshManager.saveConfigIfUnchanged(snapshot, text);
+                mainHandler.post(() -> {
+                    if (!isCurrentSshView(generation) || !dialog.isShowing()) return;
+                    editor.setEnabled(true);
+                    content.positive.setEnabled(true);
+                    content.negative.setEnabled(true);
+                    dialog.setCancelable(true);
+                    if (result.isSuccess()) {
+                        sshCheckStatus.clear();
+                        dialog.dismiss();
+                        refreshSshAllAsync();
+                        showSshDetails("SSH 配置已保存", result.message);
+                    } else {
+                        status.setText(result.message);
+                    }
+                });
+            });
+        });
+        trackSshDialog(dialog);
+        dialog.show();
+    }
+
     private TextView sshDialogBody(String message) {
         Context ctx = requireContext();
         TextView body = new TextView(ctx);
@@ -1102,11 +1245,12 @@ public final class ExternalConnectFragment extends Fragment {
 
     private void showSshDetails(String title, String message) {
         if (!isAdded() || getView() == null) return;
+        SshDialogContent content = new SshDialogContent(requireContext(), title, "关闭", null);
+        content.body.addView(sshDialogBody(message));
         androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(requireContext())
-                .setTitle(title)
-                .setView(sshDialogBody(message))
-                .setPositiveButton("关闭", null)
+                .setView(content.root)
                 .create();
+        content.positive.setOnClickListener(v -> dialog.dismiss());
         trackSshDialog(dialog);
         dialog.show();
     }
@@ -1151,12 +1295,14 @@ public final class ExternalConnectFragment extends Fragment {
                                 : "\n\n已保存指纹：\n" + trust.oldFingerprints)
                         + "\n\n本次指纹：\n" + trust.newFingerprints
                         + "\n\n请通过可信的服务器控制台核对以上指纹。核对一致后才能确认；仅能收到指纹不代表已验证身份。";
+                SshDialogContent content = new SshDialogContent(requireContext(),
+                        changed ? "服务器身份发生变化" : "确认服务器身份",
+                        changed ? "已核对，更新信任" : "已核对，信任并继续", "取消");
+                content.body.addView(sshDialogBody(message));
                 androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(requireContext())
-                        .setTitle(changed ? "服务器身份发生变化" : "确认服务器身份")
-                        .setView(sshDialogBody(message))
-                        .setPositiveButton(changed ? "已核对，更新信任" : "已核对，信任并继续", null)
-                        .setNegativeButton("取消", null)
+                        .setView(content.root)
                         .create();
+                content.negative.setOnClickListener(v -> dialog.dismiss());
                 sshTrustDialog = dialog;
                 dialog.setOnDismissListener(d -> {
                     if (sshTrustDialog != dialog) return;
@@ -1164,8 +1310,7 @@ public final class ExternalConnectFragment extends Fragment {
                     if (isCurrentSshView(generation)) sshTrustBusy = false;
                 });
                 dialog.show();
-                dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)
-                        .setOnClickListener(v -> {
+                content.positive.setOnClickListener(v -> {
                             if (!isCurrentSshView(generation)) return;
                             // Dismiss notifications may arrive later; only the confirm callback unlocks.
                             sshTrustDialog = null;
@@ -1261,17 +1406,9 @@ public final class ExternalConnectFragment extends Fragment {
         Context ctx = requireContext();
         float density = ctx.getResources().getDisplayMetrics().density;
 
-        LinearLayout layout = new LinearLayout(ctx);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        int p = Math.round(18f * density);
-        layout.setPadding(p, p, p, p);
-
-        TextView tvTitle = new TextView(ctx);
-        tvTitle.setText("SSH 密码验证与配对: " + h.name);
-        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        tvTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        tvTitle.setTextColor(ctx.getColor(R.color.text));
-        layout.addView(tvTitle);
+        SshDialogContent content = new SshDialogContent(ctx,
+                "SSH 密码验证与配对 · " + h.name, "测试连接", "取消");
+        LinearLayout layout = content.body;
 
         TextView tvSub = new TextView(ctx);
         String targetUser = TextUtils.isEmpty(h.user) ? "root" : h.user;
@@ -1309,15 +1446,14 @@ public final class ExternalConnectFragment extends Fragment {
         layout.addView(cbSave);
 
         androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(ctx)
-                .setView(layout)
-                .setPositiveButton("测试连接", null)
-                .setNegativeButton("取消", null)
+                .setView(content.root)
                 .create();
+        content.negative.setOnClickListener(v -> dialog.dismiss());
 
         trackSshDialog(dialog);
         dialog.show();
 
-        dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+        content.positive.setOnClickListener(view -> {
             if (!isCurrentSshView(generation)) return;
             String password = etPassword.getText().toString();
             if (TextUtils.isEmpty(password)) {
