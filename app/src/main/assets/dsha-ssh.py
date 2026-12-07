@@ -655,7 +655,12 @@ def ssh_run(payload, command, password=None):
     else:
         env.pop("SSHPASS", None)
         env.update(SSH_ASKPASS_REQUIRE="never")
-    return run_local(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    # Windows PowerShell/native tools can emit CP936/OEM bytes, including on
+    # stderr after a successful write. Only ASCII protocol markers are parsed;
+    # tolerate display encoding differences without masking the exit status.
+    # Keep config/private-key decoding strict elsewhere.
+    return run_local(args, text=True, encoding="utf-8", errors="replace",
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           stdin=subprocess.DEVNULL, env=env, timeout=30, check=False)
 
 
@@ -735,7 +740,7 @@ def connection(mode, payload):
     public = " ".join(parts[:2])
     # All injected content is generated/validated public key material, never a
     # user password or unquoted shell text.  Preserve Windows and POSIX flows.
-    ps = "$ErrorActionPreference='Stop'; $k='" + public + "'; $d=Join-Path $HOME '.ssh'; New-Item -ItemType Directory -Force -Path $d | Out-Null; $u=Join-Path $d 'authorized_keys'; if (!(Test-Path $u) -or !(Select-String -LiteralPath $u -SimpleMatch -Quiet $k)) { Add-Content -Encoding ascii -LiteralPath $u -Value $k }; $a='C:\\ProgramData\\ssh\\administrators_authorized_keys'; if (Test-Path (Split-Path $a)) { if (!(Test-Path $a) -or !(Select-String -LiteralPath $a -SimpleMatch -Quiet $k)) { Add-Content -Encoding ascii -LiteralPath $a -Value $k }; & icacls.exe $a /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'ACL failed' } }; Write-Output '__DSHA_KEY_DEPLOY_OK__'"
+    ps = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; $k='" + public + "'; $d=Join-Path $HOME '.ssh'; New-Item -ItemType Directory -Force -Path $d | Out-Null; $u=Join-Path $d 'authorized_keys'; if (!(Test-Path $u) -or !(Select-String -LiteralPath $u -SimpleMatch -Quiet $k)) { Add-Content -Encoding ascii -LiteralPath $u -Value $k }; $a='C:\\ProgramData\\ssh\\administrators_authorized_keys'; if (Test-Path (Split-Path $a)) { if (!(Test-Path $a) -or !(Select-String -LiteralPath $a -SimpleMatch -Quiet $k)) { Add-Content -Encoding ascii -LiteralPath $a -Value $k }; & icacls.exe $a /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'ACL failed' } }; Write-Output '__DSHA_KEY_DEPLOY_OK__'"
     encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
     win = ssh_run(payload, "powershell -NoProfile -NonInteractive -EncodedCommand " + encoded, password)
     if win.returncode == 0 and "__DSHA_KEY_DEPLOY_OK__" in win.stdout.splitlines():

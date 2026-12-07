@@ -262,6 +262,62 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(kwargs["env"]["SSH_ASKPASS_REQUIRE"], "force")
         self.assertEqual((self.directory / "askpass").read_text(), '#!/bin/sh\nprintf "%s\\n" "$SSHPASS"\n')
 
+    def byte_output_fixture(self, stdout, stderr, returncode=0):
+        # Replace only the executable/argv. The helper's real subprocess kwargs
+        # must decode pipe bytes; a CompletedProcess mock skips that failure.
+        original = ssh.run_local
+        script = ("import os,sys; "
+                  f"os.write(1, bytes.fromhex({stdout.hex()!r})); "
+                  f"os.write(2, bytes.fromhex({stderr.hex()!r})); "
+                  f"sys.exit({returncode})")
+
+        def execute(args, **kwargs):
+            self.assertEqual(args[0], "ssh")
+            self.assertIn("StrictHostKeyChecking=yes", args)
+            self.assertNotIn(self.host["password"], " ".join(args))
+            return original([sys.executable, "-c", script], **kwargs)
+
+        return execute
+
+    def test_ssh_run_decodes_real_cp936_pipe_bytes_without_raising(self):
+        progress = "正在准备首次使用模块。".encode("cp936")
+        stderr = b"#< CLIXML\r\n<Objs>" + progress + b"</Objs>\r\n"
+        # This is the encoding mismatch seen with Windows PowerShell 5.1.
+        with self.assertRaises(UnicodeDecodeError):
+            stderr.decode("utf-8")
+        for stdout in (b"__DSHA_KEY_DEPLOY_OK__\r\n",
+                       progress + b"\r\n__DSHA_KEY_DEPLOY_OK__\r\n"):
+            with self.subTest(stdout=stdout):
+                with patch.object(ssh, "run_local", side_effect=self.byte_output_fixture(stdout, stderr)):
+                    proc = ssh.ssh_run(self.host, "fixture command", self.host["password"])
+                self.assertEqual(proc.returncode, 0)
+                self.assertIn("__DSHA_KEY_DEPLOY_OK__", proc.stdout.splitlines())
+                self.assertIn("\ufffd", proc.stderr)
+
+    def test_push_accepts_windows_marker_with_real_cp936_stderr(self):
+        identity = self.directory / "id_fixture"
+        blob = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + bytes(range(32))
+        Path(str(identity) + ".pub").write_text("ssh-ed25519 " + base64.b64encode(blob).decode() + "\n")
+        host = dict(self.host, identityFile=str(identity))
+        stderr = (b"#< CLIXML\r\n<Objs>" + "正在准备首次使用模块。".encode("cp936")
+                  + b" PRIVATE_REMOTE_DIAGNOSTIC " + host["password"].encode() + b"</Objs>\r\n")
+        for returncode in (0, 1):
+            fixture = self.byte_output_fixture(b"__DSHA_KEY_DEPLOY_OK__\r\n", stderr, returncode)
+            with self.subTest(returncode=returncode):
+                with patch.object(ssh, "inspect", return_value=dict(state="known", message="trusted")), \
+                        patch.object(ssh, "run_local", side_effect=fixture) as run:
+                    response = ssh.connection("push", host)
+                if returncode == 0:
+                    self.assertEqual(response["code"], 0)
+                    self.assertIn("Windows", response["message"])
+                    self.assertEqual(run.call_count, 1, "Windows success must not try a POSIX fallback")
+                else:
+                    self.assertNotEqual(response["code"], 0, "A marker cannot override a nonzero exit status")
+                self.assertNotIn(host["password"], json.dumps(response, ensure_ascii=False))
+                self.assertNotIn("PRIVATE_REMOTE_DIAGNOSTIC", json.dumps(response, ensure_ascii=False))
+                self.assertNotIn("CLIXML", json.dumps(response, ensure_ascii=False))
+                self.assertNotIn("\ufffd", json.dumps(response, ensure_ascii=False))
+
     def test_error_messages_do_not_echo_remote_credentials(self):
         completed = subprocess.CompletedProcess([], 255, self.host["password"], "banner " + self.host["password"])
         response = ssh.connection_failure(completed, True)
