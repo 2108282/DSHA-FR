@@ -49,6 +49,23 @@ def extract_method(source, name):
 STUBS = r'''
 import java.util.*;
 import java.util.function.Consumer;
+import com.deepseekharness.app.core.SshCheckState;
+
+class SharedPreferences {
+    final Map<String, String> values = new HashMap<>();
+    String getString(String key, String fallback) { return values.getOrDefault(key, fallback); }
+    Map<String, String> getAll() { return new HashMap<>(values); }
+    Editor edit() { return new Editor(); }
+    class Editor {
+        final Map<String, String> writes = new HashMap<>();
+        final Set<String> removes = new HashSet<>();
+        boolean cleared;
+        Editor putString(String key, String value) { writes.put(key, value); return this; }
+        Editor remove(String key) { removes.add(key); return this; }
+        Editor clear() { cleared = true; return this; }
+        void apply() { if (cleared) values.clear(); for (String key : removes) values.remove(key); values.putAll(writes); }
+    }
+}
 
 class ManualQueue {
     final ArrayDeque<Runnable> pending = new ArrayDeque<>();
@@ -235,6 +252,7 @@ class SshManager {
             this.name = name; this.host = host; this.port = port; this.user = user;
             this.identityFile = identity; this.password = password;
         }
+        boolean hasPassword() { return password != null && !password.isEmpty(); }
     }
     static class HostTrust {
         String state, oldFingerprints = "old-fixture", newFingerprints = "new-fixture", message = "fixture diagnostic";
@@ -242,27 +260,33 @@ class SshManager {
     }
     static class TestResult {
         boolean success;
+        boolean needsPassword;
         String message = "fixture diagnostic";
         TestResult(boolean success) { this.success = success; }
         boolean isSuccess() { return success; }
+        boolean isNeedPassword() { return needsPassword; }
     }
     HostTrust trust = new HostTrust("known");
+    String checkSnapshot = "snapshot-1";
+    Runnable afterInspection = () -> {}, afterConnection = () -> {}, afterEnvironment = () -> {}, afterPush = () -> {};
+    final List<HostProfile> hosts = new ArrayList<>(List.of(host()));
     TestResult confirmation = new TestResult(true);
     ConfigSnapshot configSnapshot = new ConfigSnapshot("Host fixture\n  HostName example.invalid\n", "revision-1", "");
     TestResult configResult = new TestResult(true), passwordResult = new TestResult(true);
     int configReads, configSaves, passwordTests, passwordSaves, keyPushes;
     ConfigSnapshot lastConfigSnapshot;
     String lastConfigText, lastPassword;
-    int inspections, confirmations, saves;
+    int inspections, confirmations, saves, snapshotReads;
     boolean saveSucceeds = true;
     HostProfile lastSaved;
-    HostTrust inspectHostTrust(HostProfile host) { inspections++; return trust; }
+    HostTrust inspectHostTrust(HostProfile host) { inspections++; afterInspection.run(); return trust; }
+    String readCheckSnapshot(HostProfile host) { snapshotReads++; return checkSnapshot; }
     TestResult confirmHostTrust(HostProfile host, HostTrust observed) {
         if (observed != trust) throw new AssertionError("confirmation lost inspected snapshot");
         confirmations++; return confirmation;
     }
     String getPublicKey() { return "public-fixture"; }
-    List<HostProfile> getSavedHosts() { return List.of(host()); }
+    List<HostProfile> getSavedHosts() { return hosts; }
     static HostProfile host() { return new HostProfile("fixture", "example.invalid", 22, "tester", "", ""); }
     static String validateHost(HostProfile host) { return ""; }
     String saveCustomPrivateKey(String name, String content) { return "/fixture/key"; }
@@ -273,9 +297,10 @@ class SshManager {
         configSaves++; lastConfigSnapshot = expected; lastConfigText = text; return configResult;
     }
     TestResult testConnection(HostProfile host, String password) {
-        passwordTests++; lastPassword = password; return passwordResult;
+        passwordTests++; lastPassword = password; afterConnection.run(); return passwordResult;
     }
-    String pushPublicKeyToHost(HostProfile host, String password) { keyPushes++; return "pushed-fixture"; }
+    TestResult checkEnvironment(HostProfile host) { afterEnvironment.run(); return passwordResult; }
+    String pushPublicKeyToHost(HostProfile host, String password) { keyPushes++; afterPush.run(); return "pushed-fixture"; }
     boolean savePasswordIfUnchanged(HostProfile host, String password) { passwordSaves++; return saveSucceeds; }
 }
 '''
@@ -287,7 +312,9 @@ class SshUiRegression extends FragmentStub {
     final Context context = new Context(mainHandler);
     ManualExecutor executor = new ManualExecutor();
     final SshManager sshManager = new SshManager();
-    final Map<String, String> sshCheckStatus = new HashMap<>();
+    final Map<String, SshCheckState> sshCheckStates = new HashMap<>();
+    SharedPreferences sshCheckPreferences = new SharedPreferences();
+    int sshConfigGeneration, sshStateRevision, sshRefreshSequence;
     final Set<androidx.appcompat.app.AlertDialog> sshDialogs = new HashSet<>();
     boolean sshTrustBusy;
     int sshViewGeneration = 1, actions, renders;
@@ -360,14 +387,18 @@ class SshUiRegression extends FragmentStub {
         f.start("changed"); f.idle();
         f.sshTrustDialog.content.positive.click(); f.idle();
         check(f.actions == 0 && !f.sshTrustBusy, "failed trust save executed action or remained busy");
-        check(f.sshCheckStatus.get("fixture").contains("未保存"), "failure retained successful trust status");
+        check(f.sshCheckStates.get("fixture").result(SshCheckState.Part.IDENTITY) == SshCheckState.Result.FAILED,
+            "failure retained successful trust status");
     }
     static void failedInspectionInvalidatesReadiness() {
-        SshUiRegression f = new SshUiRegression(); f.sshCheckStatus.put("fixture", "Environment ready");
+        SshUiRegression f = new SshUiRegression();
+        f.recordSshCheck(SshManager.host(), "snapshot-1", SshCheckState.Part.ENVIRONMENT, SshCheckState.Result.PASSED);
         f.start("error"); f.idle();
         check(f.actions == 0 && f.sshManager.confirmations == 0 && !f.sshTrustBusy,
             "inspection error continued action");
-        check(f.sshCheckStatus.get("fixture").contains("失败"), "inspection error preserved stale readiness");
+        check(f.sshCheckStates.get("fixture").result(SshCheckState.Part.IDENTITY) == SshCheckState.Result.FAILED
+            && f.sshCheckStates.get("fixture").result(SshCheckState.Part.ENVIRONMENT) == SshCheckState.Result.UNKNOWN,
+            "inspection error preserved stale readiness");
     }
     static void destroyedViewRejectsInspectionCallback() {
         SshUiRegression f = new SshUiRegression(); f.start("known");
@@ -488,7 +519,8 @@ class SshUiRegression extends FragmentStub {
         androidx.appcompat.app.AlertDialog dialog = f.context.lastDialog;
         SshManager.ConfigSnapshot expected = f.sshManager.configSnapshot;
         String changed = "# fixture edit\nHost fixture\n  HostName changed.invalid\n";
-        editor(dialog).setText(changed); f.sshCheckStatus.put("fixture", "stale ready");
+        editor(dialog).setText(changed);
+        f.recordSshCheck(SshManager.host(), "snapshot-1", SshCheckState.Part.ENVIRONMENT, SshCheckState.Result.PASSED);
         int renders = f.renders;
         dialog.content.positive.click(); dialog.content.positive.click(); dialog.content.negative.click();
         check(dialog.shown && !dialog.cancelable && !editor(dialog).enabled
@@ -500,7 +532,8 @@ class SshUiRegression extends FragmentStub {
             && f.sshManager.lastConfigText.equals(changed), "save lost original snapshot identity or edited text");
         check(dialog.shown && f.renders == renders, "save worker mutated UI before main callback");
         f.idle();
-        check(!dialog.shown && !f.sshDialogs.contains(dialog) && f.sshCheckStatus.isEmpty() && f.renders > renders,
+        check(!dialog.shown && !f.sshDialogs.contains(dialog)
+            && f.sshCheckStates.get("fixture").result(SshCheckState.Part.ENVIRONMENT) == SshCheckState.Result.UNKNOWN && f.renders > renders,
             "successful save failed to close editor, invalidate status or refresh hosts");
         check(f.context.lastDialog.content.title.equals("SSH 配置已保存")
             && f.context.lastDialog.content.bodyText().contains(f.sshManager.configResult.message),
@@ -511,13 +544,14 @@ class SshUiRegression extends FragmentStub {
             SshUiRegression f = new SshUiRegression(); f.sshManager.configResult = new SshManager.TestResult(false);
             f.sshManager.configResult.message = message; f.openSshConfigEditor(); f.idle();
             androidx.appcompat.app.AlertDialog dialog = f.context.lastDialog;
-            editor(dialog).setText("preserve fixture\n"); f.sshCheckStatus.put("fixture", "prior state");
+            editor(dialog).setText("preserve fixture\n");
+            f.recordSshCheck(SshManager.host(), "snapshot-1", SshCheckState.Part.ENVIRONMENT, SshCheckState.Result.PASSED);
             int renders = f.renders; dialog.content.positive.click(); f.idle();
             check(dialog.shown && dialog.cancelable && editor(dialog).enabled
                 && dialog.content.positive.enabled && dialog.content.negative.enabled,
                 "failed save left editor locked or closed");
             check(editor(dialog).text.equals("preserve fixture\n") && editorStatus(dialog).text.equals(message)
-                && f.renders == renders && f.sshCheckStatus.get("fixture").equals("prior state"),
+                && f.renders == renders && f.sshCheckStates.get("fixture").result(SshCheckState.Part.ENVIRONMENT) == SshCheckState.Result.PASSED,
                 "failed save discarded input/diagnostic or refreshed stale state");
             editor(dialog).setText("corrected fixture\n"); dialog.content.positive.click(); f.idle();
             check(f.sshManager.configSaves == 2 && f.sshManager.lastConfigText.equals("corrected fixture\n")
@@ -529,10 +563,11 @@ class SshUiRegression extends FragmentStub {
             SshUiRegression f = new SshUiRegression(); f.sshManager.configResult = new SshManager.TestResult(success);
             f.openSshConfigEditor(); f.idle(); androidx.appcompat.app.AlertDialog dialog = f.context.lastDialog;
             dialog.content.positive.click(); ManualExecutor oldExecutor = f.executor;
-            f.onDestroyView(); f.recreateView(); f.sshCheckStatus.put("new-view", "preserve");
+            f.onDestroyView(); f.recreateView();
+            SshCheckState preserved = SshCheckState.empty("preserve"); f.sshCheckStates.put("new-view", preserved);
             int renders = f.renders; oldExecutor.runAll(); f.mainHandler.runAll();
             check(f.sshManager.configSaves == 1 && !dialog.shown && f.sshDialogs.isEmpty()
-                && f.renders == renders && f.sshCheckStatus.get("new-view").equals("preserve")
+                && f.renders == renders && f.sshCheckStates.get("new-view") == preserved
                 && f.context.lastDialog == dialog, "old save callback mutated recreated view or opened result dialog");
             dialog.content.positive.enabled = true; dialog.content.positive.click(); f.idle();
             check(f.sshManager.configSaves == 1, "destroyed editor accepted old save button");
@@ -573,6 +608,134 @@ class SshUiRegression extends FragmentStub {
         check(!dialog.shown && f.sshManager.inspections == 0 && f.sshManager.passwordTests == 0,
             "destroyed password dialog accepted old button");
     }
+    static void openingAndRefreshingOnlyDisplaysHistoryWithoutProbes() {
+        SshUiRegression first = new SshUiRegression();
+        first.recordSshCheck(SshManager.host(), "snapshot-1", SshCheckState.Part.IDENTITY, SshCheckState.Result.PASSED);
+        first.recordSshCheck(SshManager.host(), "snapshot-1", SshCheckState.Part.AUTHENTICATION, SshCheckState.Result.PASSED);
+        first.recordSshCheck(SshManager.host(), "snapshot-1", SshCheckState.Part.ENVIRONMENT, SshCheckState.Result.PASSED);
+        SshUiRegression reopened = new SshUiRegression(); reopened.sshCheckPreferences = first.sshCheckPreferences;
+        reopened.refreshSshAllAsync(); reopened.idle();
+        SshCheckState restored = reopened.sshCheckStates.get("fixture");
+        check(restored.result(SshCheckState.Part.ENVIRONMENT) == SshCheckState.Result.PASSED
+            && restored.checkedAt(SshCheckState.Part.AUTHENTICATION) > 0, "new Fragment lost persisted checks/times");
+        reopened.sshManager.checkSnapshot = "snapshot-2"; reopened.refreshSshAllAsync(); reopened.idle();
+        check(reopened.sshCheckStates.get("fixture").result(SshCheckState.Part.ENVIRONMENT) == SshCheckState.Result.PASSED,
+            "refresh unexpectedly discarded historical results");
+        check(reopened.sshManager.snapshotReads == 0 && reopened.sshManager.inspections == 0
+            && reopened.sshManager.passwordTests == 0, "list refresh probed saved accounts");
+        reopened.start("known"); reopened.idle();
+        check(reopened.sshManager.snapshotReads > 0 && reopened.sshManager.inspections == 1,
+            "explicit action skipped configuration/host trust checks");
+        check(reopened.sshCheckStates.get("fixture").result(SshCheckState.Part.AUTHENTICATION) == SshCheckState.Result.UNKNOWN,
+            "explicit check retained authentication for old configuration");
+    }
+    static void deletedAliasCannotRevivePersistedResults() {
+        SshUiRegression f = new SshUiRegression();
+        f.recordSshCheck(SshManager.host(), "snapshot-1", SshCheckState.Part.ENVIRONMENT, SshCheckState.Result.PASSED);
+        f.sshManager.hosts.clear(); f.refreshSshAllAsync(); f.idle();
+        check(f.sshCheckPreferences.getAll().isEmpty(), "deleted alias retained persisted state");
+        f.sshManager.hosts.add(SshManager.host()); f.refreshSshAllAsync(); f.idle();
+        check(f.sshCheckStates.get("fixture").result(SshCheckState.Part.ENVIRONMENT) == SshCheckState.Result.UNKNOWN,
+            "recreated alias revived prior Environment result");
+    }
+    static void staleInspectionCannotTrustNewConfig() {
+        SshUiRegression f = new SshUiRegression();
+        f.sshManager.afterInspection = () -> f.sshManager.checkSnapshot = "changed";
+        f.start("known"); f.idle();
+        check(f.actions == 0 && !f.sshTrustBusy
+            && f.sshCheckStates.get("fixture").result(SshCheckState.Part.IDENTITY) == SshCheckState.Result.UNKNOWN,
+            "inspection accepted results for changed configuration");
+    }
+    static void delayedResultsRejectEditAndDeletionGeneration() {
+        for (boolean environment : new boolean[]{false, true}) {
+            SshUiRegression f = new SshUiRegression();
+            if (environment) f.checkSshEnvironmentAsync(SshManager.host());
+            else f.testTrustedSshConnectionAsync(SshManager.host());
+            f.executor.runAll(); f.invalidateSshOperations(); f.removeSshCheck("fixture");
+            f.mainHandler.runAll();
+            check(f.sshCheckStates.isEmpty() && f.sshCheckPreferences.getAll().isEmpty() && f.context.lastDialog == null,
+                "old connection/Environment callback polluted edited/deleted host");
+        }
+    }
+    static void midCheckConfigChangesDiscardAuthenticationAndEnvironment() {
+        for (boolean environment : new boolean[]{false, true}) {
+            SshUiRegression f = new SshUiRegression();
+            Runnable change = () -> f.sshManager.checkSnapshot = "changed";
+            if (environment) { f.sshManager.afterEnvironment = change; f.checkSshEnvironmentAsync(SshManager.host()); }
+            else { f.sshManager.afterConnection = change; f.testTrustedSshConnectionAsync(SshManager.host()); }
+            f.idle();
+            check(f.sshCheckStates.get("fixture").result(environment ? SshCheckState.Part.ENVIRONMENT
+                : SshCheckState.Part.AUTHENTICATION) == SshCheckState.Result.UNKNOWN && f.context.lastDialog == null,
+                "configuration changed during check but stale result was accepted");
+        }
+    }
+    static void busyTrustGivesFeedback() {
+        SshUiRegression f = new SshUiRegression(); f.start("unknown"); f.idle();
+        int notices = f.context.notices.size(); f.start("known");
+        check(f.context.notices.size() == notices + 1 && f.sshManager.inspections == 1,
+            "busy trust silently ignored repeated action or started duplicate scan");
+    }
+    static void missingSnapshotNeverSendsCredentialsOrScansHost() {
+        SshUiRegression f = new SshUiRegression(); f.sshManager.checkSnapshot = "";
+        f.start("known"); f.idle();
+        check(f.sshManager.inspections == 0 && f.actions == 0 && !f.sshTrustBusy,
+            "missing/deleted profile snapshot still initiated trust operation");
+        f.testTrustedSshConnectionAsync(SshManager.host()); f.idle();
+        check(f.sshManager.passwordTests == 0 && f.context.lastDialog == null,
+            "missing/deleted profile snapshot still sent login credentials");
+    }
+    static void pushSnapshotChangeKeepsResultWithoutReadiness() {
+        for (boolean staleGeneration : new boolean[]{false, true}) {
+            SshUiRegression f = new SshUiRegression();
+            f.recordSshCheck(SshManager.host(), "snapshot-1", SshCheckState.Part.ENVIRONMENT, SshCheckState.Result.PASSED);
+            f.sshManager.afterPush = () -> f.sshManager.checkSnapshot = "generated-default-key";
+            f.pushKeyToHostAsync(SshManager.host(), null); f.executor.runAll();
+            check(f.context.lastDialog == null, "push worker opened result before main callback");
+            if (staleGeneration) f.invalidateSshOperations();
+            f.idle();
+            if (staleGeneration) {
+                check(f.context.lastDialog == null, "old push callback opened result on changed configuration generation");
+            } else {
+                check(f.context.lastDialog.content.bodyText().contains("pushed-fixture")
+                    && f.context.lastDialog.content.bodyText().contains("未写入最近检查"),
+                    "default-key creation swallowed push result or omitted history notice");
+                check(f.sshCheckStates.get("fixture").result(SshCheckState.Part.AUTHENTICATION) == SshCheckState.Result.UNKNOWN
+                    && f.sshCheckStates.get("fixture").result(SshCheckState.Part.ENVIRONMENT) == SshCheckState.Result.UNKNOWN,
+                    "push snapshot mismatch wrote authentication/Environment readiness");
+            }
+        }
+    }
+    static void passwordPushWithoutSaveKeepsChangedSnapshotResult() {
+        for (boolean staleGeneration : new boolean[]{false, true}) {
+            SshUiRegression f = new SshUiRegression();
+            f.sshManager.afterPush = () -> f.sshManager.checkSnapshot = "generated-default-key";
+            f.showSshPasswordDialog(SshManager.host());
+            androidx.appcompat.app.AlertDialog input = f.context.lastDialog;
+            editor(input).setText("fixture-secret");
+            int checkbox = 0;
+            for (View child : input.content.body.children) {
+                if (child instanceof CheckBox && ++checkbox == 2) ((CheckBox) child).setChecked(false);
+            }
+            input.content.positive.click();
+            // Run inspection/refresh, then the password+push worker, leaving its main callback queued.
+            f.executor.runAll(); f.mainHandler.runAll(); f.executor.runAll();
+            if (staleGeneration) f.invalidateSshOperations();
+            f.idle();
+            check(f.sshManager.passwordTests == 1 && f.sshManager.keyPushes == 1 && f.sshManager.passwordSaves == 0,
+                "password/push fixture failed to exercise no-save key generation flow");
+            if (staleGeneration) {
+                check(f.context.lastDialog == input, "old password/push callback opened result after edit generation");
+            } else {
+                String text = f.context.lastDialog.content.bodyText();
+                check(text.contains("fixture diagnostic") && text.contains("pushed-fixture")
+                    && text.contains("未写入最近检查"), "password push snapshot change swallowed returned login/push results");
+                SshCheckState state = f.sshCheckStates.get("fixture");
+                check(state.result(SshCheckState.Part.AUTHENTICATION) == SshCheckState.Result.UNKNOWN
+                    && state.result(SshCheckState.Part.ENVIRONMENT) == SshCheckState.Result.UNKNOWN,
+                    "password push snapshot mismatch wrote authentication/Environment readiness");
+            }
+        }
+    }
     public static void main(String[] args) {
         Runnable[] tests = {SshUiRegression::knownHostRunsOnce, SshUiRegression::cancelNeverExecutesAction,
             SshUiRegression::delayedDismissDoesNotUnlockConfirmation, SshUiRegression::failedConfirmationDoesNotExecute,
@@ -589,7 +752,16 @@ class SshUiRegression extends FragmentStub {
             SshUiRegression::configHiddenDialogRejectsSaveResult,
             SshUiRegression::passwordEmptyAndCancelDoNotUseCredentials,
             SshUiRegression::passwordRequiresTrustBeforeCredentials,
-            SshUiRegression::destroyedPasswordDialogBlocksOldButton};
+            SshUiRegression::destroyedPasswordDialogBlocksOldButton,
+            SshUiRegression::openingAndRefreshingOnlyDisplaysHistoryWithoutProbes,
+            SshUiRegression::deletedAliasCannotRevivePersistedResults,
+            SshUiRegression::staleInspectionCannotTrustNewConfig,
+            SshUiRegression::delayedResultsRejectEditAndDeletionGeneration,
+            SshUiRegression::midCheckConfigChangesDiscardAuthenticationAndEnvironment,
+            SshUiRegression::busyTrustGivesFeedback,
+            SshUiRegression::missingSnapshotNeverSendsCredentialsOrScansHost,
+            SshUiRegression::pushSnapshotChangeKeepsResultWithoutReadiness,
+            SshUiRegression::passwordPushWithoutSaveKeepsChangedSnapshotResult};
         for (Runnable test : tests) test.run();
         System.out.println("SSH UI tests passed: " + tests.length
             + " scenarios (extracted production methods + queued Java stubs; no Android/device validation).");
@@ -606,12 +778,17 @@ def main():
         "withTrustedSshHost", "isCurrentSshView", "refreshSshAllAsync",
         "showSshDetails", "trackSshDialog", "onDestroyView", "saveSshHost", "setSshFormEnabled",
         "openSshConfigEditor", "showSshConfigEditor", "showSshPasswordDialog",
+        "isCurrentSshOperation", "sameSshSnapshot", "invalidateSshOperations", "rejectStaleSshResult",
+        "recordSshCheck", "removeSshCheck", "clearSshChecks", "checkSshEnvironmentAsync", "testTrustedSshConnectionAsync",
+        "requireSshSnapshot", "pushKeyToHostAsync", "showUnrecordedSshResult",
     )]
     java = STUBS + HARNESS.replace("__PRODUCTION_METHODS__", "\n\n".join(methods))
     with tempfile.TemporaryDirectory(prefix="dsha-ssh-ui-") as tmp:
         src = Path(tmp) / "SshUiRegression.java"
         src.write_text(java, encoding="utf-8")
-        subprocess.run(["javac", "-encoding", "UTF-8", "-d", tmp, str(src)], check=True, timeout=60)
+        state = ROOT / "app/src/main/java/com/deepseekharness/app/core/SshCheckState.java"
+        subprocess.run(["javac", "-encoding", "UTF-8", "-d", tmp, str(state), str(ROOT / "tools/SshCheckStateTest.java"), str(src)], check=True, timeout=60)
+        subprocess.run(["java", "-cp", tmp, "SshCheckStateTest"], check=True, timeout=30)
         subprocess.run(["java", "-cp", tmp, "SshUiRegression"], check=True, timeout=30)
 
 

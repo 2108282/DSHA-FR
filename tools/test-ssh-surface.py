@@ -47,6 +47,7 @@ def check_dialog_layout():
 STUBS = r'''
 import java.util.*;
 import java.util.function.Consumer;
+import com.deepseekharness.app.core.SshCheckState;
 class Context {
     Resources getResources() { return new Resources(); }
     int getColor(int value) { return value; }
@@ -57,7 +58,7 @@ class Resources {
 }
 class View {
     static final int VISIBLE = 0, GONE = 8;
-    int visibility = VISIBLE, left, right, minHeight;
+    int visibility = VISIBLE, left, right, minHeight, background;
     String description = "";
     Object params;
     Consumer<View> listener;
@@ -69,7 +70,7 @@ class View {
     int getPaddingLeft() { return left; }
     int getPaddingRight() { return right; }
     void setMinimumHeight(int value) { minHeight = value; }
-    void setBackgroundResource(int value) {}
+    void setBackgroundResource(int value) { background = value; }
     void setBackgroundTintList(Object value) {}
     void setClickable(boolean value) {}
     void setFocusable(boolean value) {}
@@ -91,7 +92,8 @@ class LinearLayout extends ViewGroup {
     LinearLayout(Context context) {}
     void addView(View value) { children.add(value); }
     void removeAllViews() { children.clear(); }
-    void setOrientation(int value) {}
+    int orientation;
+    void setOrientation(int value) { orientation = value; }
     void setGravity(int value) {}
     static class LayoutParams extends ViewGroup.LayoutParams {
         int startMargin; float weight;
@@ -199,7 +201,7 @@ class SshSurfaceRegression {
     final TextView tvEmptyHosts = new TextView(context);
     final SshManager sshManager = new SshManager();
     final Set<String> expandedSshHosts = new HashSet<>();
-    final Map<String, String> sshCheckStatus = new HashMap<>();
+    final Map<String, SshCheckState> sshCheckStates = new HashMap<>();
     int trusts, tests, copies, pushes, passwords, environment, details;
     Context requireContext() { return context; }
     void withTrustedSshHost(SshManager.HostProfile h, Runnable action) { trusts++; action.run(); }
@@ -209,12 +211,25 @@ class SshSurfaceRegression {
     void showSshPasswordDialog(SshManager.HostProfile h) { passwords++; }
     void checkSshEnvironmentAsync(SshManager.HostProfile h) { environment++; }
     void showSshDetails(String title, String message) { details++; }
+    void invalidateSshOperations() {}
+    void removeSshCheck(String name) { sshCheckStates.remove(name); }
     static void check(boolean value, String message) { if (!value) throw new AssertionError(message); }
     ModernCardView card() { return (ModernCardView) layoutHosts.children.get(0); }
     LinearLayout header() { return (LinearLayout) card().children.get(0); }
-    LinearLayout actions() { return (LinearLayout) card().children.get(2); }
+    LinearLayout detailsView() { return (LinearLayout) card().children.get(1); }
+    TextView status() { return (TextView) detailsView().children.get(0); }
     TextView action(int row, int column) {
-        return (TextView) ((LinearLayout) actions().children.get(row)).children.get(column);
+        return (TextView) ((LinearLayout) detailsView().children.get(row + 1)).children.get(column);
+    }
+    static List<String> visibleLabels(View view) {
+        List<String> labels = new ArrayList<>();
+        if (view.visibility != View.VISIBLE) return labels;
+        if (view instanceof TextView) labels.add(((TextView) view).text);
+        if (view instanceof ModernBadgeView) labels.add(((ModernBadgeView) view).label);
+        if (view instanceof LinearLayout) {
+            for (View child : ((LinearLayout) view).children) labels.addAll(visibleLabels(child));
+        }
+        return labels;
     }
     static void emptyListClearsExpansion() {
         SshSurfaceRegression f = new SshSurfaceRegression(); f.expandedSshHosts.add("removed");
@@ -225,13 +240,22 @@ class SshSurfaceRegression {
     static void hostCardExpandsWithoutRebuilding() {
         SshSurfaceRegression f = new SshSurfaceRegression(); SshManager.HostProfile host = new SshManager.HostProfile("fixture");
         f.expandedSshHosts.add("removed"); f.renderHostList(List.of(host));
-        ModernCardView card = f.card(); LinearLayout header = f.header(), actions = f.actions();
-        TextView status = (TextView) card.children.get(1);
-        check(f.tvEmptyHosts.visibility == View.GONE && actions.visibility == View.GONE && status.maxLines == 2
+        ModernCardView card = f.card(); LinearLayout header = f.header(), details = f.detailsView();
+        TextView status = f.status();
+        LinearLayout heading = (LinearLayout) header.children.get(0);
+        TextView title = (TextView) heading.children.get(0);
+        TextView endpoint = (TextView) heading.children.get(1);
+        ImageView icon = (ImageView) header.children.get(2);
+        List<String> collapsedLabels = List.of("fixture", "tester@example.invalid:22", "未存密码");
+        check(card.children.size() == 2 && header.children.size() == 3
+            && header.orientation == LinearLayout.HORIZONTAL && heading.orientation == LinearLayout.VERTICAL
+            && heading.children.size() == 2 && title.maxLines == 2 && endpoint.maxLines == 2
+            && visibleLabels(card).equals(collapsedLabels), "collapsed card must preserve original name/endpoint header, badge and arrow");
+        check(f.tvEmptyHosts.visibility == View.GONE && details.visibility == View.GONE && status.maxLines == Integer.MAX_VALUE
             && !f.expandedSshHosts.contains("removed"), "initial card state or stale expansion incorrect");
-        check(actions.children.size() == 3, "host actions must use three compact rows");
-        for (View view : actions.children) {
-            LinearLayout row = (LinearLayout) view;
+        check(details.children.size() == 4, "details must contain status and three action rows");
+        for (int i = 1; i < details.children.size(); i++) {
+            LinearLayout row = (LinearLayout) details.children.get(i);
             check(row.children.size() == 2, "host action row must have two controls");
             for (View button : row.children) {
                 LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) button.getLayoutParams();
@@ -240,25 +264,66 @@ class SshSurfaceRegression {
             }
         }
         header.click();
-        check(f.card() == card && actions.visibility == View.VISIBLE && status.maxLines == Integer.MAX_VALUE
-            && f.expandedSshHosts.contains("fixture") && header.description.contains("已展开"),
-            "expand rebuilt card, hid full status or lost accessible state");
+        List<String> visible = visibleLabels(card);
+        check(f.card() == card && details.visibility == View.VISIBLE && status.maxLines == Integer.MAX_VALUE
+            && visible.contains("tester@example.invalid:22") && visible.contains("未存密码")
+            && visible.contains(status.text) && visible.containsAll(List.of("测试连接", "复制命令", "环境检查", "主机身份", "推送公钥", "删除"))
+            && f.expandedSshHosts.contains("fixture") && header.description.contains("已展开")
+            && icon.rotation == 180f,
+            "expand rebuilt card, hid details or lost accessible state");
         header.click();
-        check(f.card() == card && actions.visibility == View.GONE && status.maxLines == 2
-            && !f.expandedSshHosts.contains("fixture"), "collapse failed to preserve card");
+        check(f.card() == card && details.visibility == View.GONE && icon.rotation == 0f
+            && visibleLabels(card).equals(collapsedLabels) && header.description.contains("点击展开")
+            && !f.expandedSshHosts.contains("fixture"), "collapse failed to hide all details or preserve card");
+    }
+    static void refreshPreservesExpandedDetailsAndHistory() {
+        SshSurfaceRegression f = new SshSurfaceRegression(); SshManager.HostProfile host = new SshManager.HostProfile("fixture");
+        host.host = "2001:db8::1"; host.port = 2200;
+        f.renderHostList(List.of(host)); f.header().click();
+        f.sshCheckStates.put(host.name, SshCheckState.empty("snapshot")
+            .with(SshCheckState.Part.IDENTITY, SshCheckState.Result.PASSED, 1000));
+        f.renderHostList(List.of(host));
+        check(f.detailsView().visibility == View.VISIBLE && f.status().text.contains("主机身份：通过")
+            && visibleLabels(f.card()).contains("tester@2001:db8::1:2200")
+            && ((ImageView) f.header().children.get(2)).rotation == 180f,
+            "refresh lost expansion or updated history");
+        f.header().click(); f.renderHostList(List.of(host));
+        check(visibleLabels(f.card()).equals(List.of("fixture", "tester@2001:db8::1:2200", "未存密码")),
+            "refresh changed original header or exposed collapsed details");
     }
     static void badgeDoesNotClaimConnectivity() {
         for (String password : new String[]{"", "fixture-secret"}) {
             SshSurfaceRegression f = new SshSurfaceRegression(); SshManager.HostProfile host = new SshManager.HostProfile("fixture");
             host.password = password; f.renderHostList(List.of(host));
             ModernBadgeView badge = (ModernBadgeView) f.header().children.get(1);
-            check(!badge.success && badge.label.equals(password.isEmpty() ? "密钥" : "密码")
+            check(!badge.success && badge.label.equals(password.isEmpty() ? "未存密码" : "已存密码")
                 && badge.description.contains("请检查"), "auth method badge claims verified connection readiness");
         }
+    }
+    static void ordinaryActionsShareExistingMonetShape() {
+        SshSurfaceRegression f = new SshSurfaceRegression(); f.renderHostList(List.of(new SshManager.HostProfile("fixture")));
+        for (int[] target : new int[][]{{0, 0}, {0, 1}, {1, 0}, {1, 1}, {2, 0}}) {
+            check(f.action(target[0], target[1]).background == R.drawable.m3_btn_tonal_small,
+                "ordinary SSH action introduced a different button shape/theme");
+        }
+        check(f.action(2, 1).background == R.drawable.bg_btn_danger_small, "delete lost existing danger style");
+    }
+    static void statusShowsSeparateHistoricalChecks() {
+        SshSurfaceRegression f = new SshSurfaceRegression();
+        f.sshCheckStates.put("fixture", SshCheckState.empty("snapshot")
+            .with(SshCheckState.Part.IDENTITY, SshCheckState.Result.PASSED, 1000)
+            .with(SshCheckState.Part.AUTHENTICATION, SshCheckState.Result.PASSED, 2000));
+        f.renderHostList(List.of(new SshManager.HostProfile("fixture")));
+        f.header().click();
+        TextView status = f.status();
+        check(status.text.contains("历史结果") && status.text.contains("主机身份：通过")
+            && status.text.contains("登录认证：通过") && status.text.contains("Environment：尚未检查"),
+            "SSH login incorrectly implied Environment readiness or hid check categories");
     }
     static void hostActionsKeepTheirTargets() {
         SshSurfaceRegression f = new SshSurfaceRegression(); SshManager.HostProfile host = new SshManager.HostProfile("fixture");
         f.sshManager.hosts.add(host); f.renderHostList(f.sshManager.hosts);
+        f.header().click();
         f.action(0, 0).click(); f.action(0, 1).click(); f.action(1, 0).click(); f.action(1, 1).click(); f.action(2, 0).click();
         check(f.tests == 1 && f.copies == 1 && f.environment == 1 && f.details == 1 && f.passwords == 1
             && f.pushes == 0 && f.trusts == 4, "host controls lost action/trust target");
@@ -284,7 +349,10 @@ class SshSurfaceRegression {
     public static void main(String[] args) {
         Runnable[] tests = {SshSurfaceRegression::emptyListClearsExpansion,
             SshSurfaceRegression::hostCardExpandsWithoutRebuilding, SshSurfaceRegression::badgeDoesNotClaimConnectivity,
-            SshSurfaceRegression::hostActionsKeepTheirTargets, SshSurfaceRegression::realDialogConstructorBindsLabelsAndOptionalCancel};
+            SshSurfaceRegression::hostActionsKeepTheirTargets, SshSurfaceRegression::realDialogConstructorBindsLabelsAndOptionalCancel,
+            SshSurfaceRegression::ordinaryActionsShareExistingMonetShape,
+            SshSurfaceRegression::statusShowsSeparateHistoricalChecks,
+            SshSurfaceRegression::refreshPreservesExpandedDetailsAndHistory};
         for (Runnable test : tests) test.run();
         System.out.println("SSH surface tests passed: " + tests.length
             + " Java scenarios + XML composition (source/view-tree stubs; no Android rendering/device validation).");
@@ -309,7 +377,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dsha-ssh-surface-") as tmp:
         src = Path(tmp) / "SshSurfaceRegression.java"
         src.write_text(java, encoding="utf-8")
-        subprocess.run(["javac", "-encoding", "UTF-8", "-d", tmp, str(src)], check=True, timeout=60)
+        state = ROOT / "app/src/main/java/com/deepseekharness/app/core/SshCheckState.java"
+        subprocess.run(["javac", "-encoding", "UTF-8", "-d", tmp, str(state), str(src)], check=True, timeout=60)
         subprocess.run(["java", "-cp", tmp, "SshSurfaceRegression"], check=True, timeout=30)
 
 

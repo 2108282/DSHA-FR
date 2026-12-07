@@ -53,6 +53,7 @@ public class ManagerCheck {
        !Modifier.isFinal(snapshot.getField(name).getModifiers())) throw new AssertionError(name);
   }
   if (SshManager.class.getMethod("readConfigSnapshot").getReturnType() != snapshot) throw new AssertionError();
+  if (SshManager.class.getMethod("readCheckSnapshot", SshManager.HostProfile.class).getReturnType() != String.class) throw new AssertionError();
   if (SshManager.class.getMethod("saveConfigIfUnchanged", snapshot, String.class).getReturnType() != SshManager.TestResult.class) throw new AssertionError();
   for (var constructor : snapshot.getDeclaredConstructors()) {
    if (!Modifier.isPrivate(constructor.getModifiers())) throw new AssertionError("snapshot is forgeable");
@@ -61,7 +62,8 @@ public class ManagerCheck {
   String command = host.getSshCommand();
   if (!command.startsWith("/usr/bin/env HOME=/root USER=root LOGNAME=root PATH=")) throw new AssertionError(command);
   if (!command.contains(" /usr/bin/ssh ") || !command.contains("StrictHostKeyChecking=yes") ||
-      !command.contains("GlobalKnownHostsFile=/dev/null") || !command.endsWith(" -- '家'")) throw new AssertionError(command);
+      !command.contains("GlobalKnownHostsFile=/dev/null") || !command.contains("KnownHostsCommand=none") ||
+      !command.contains("VerifyHostKeyDNS=no") || !command.endsWith(" -- '家'")) throw new AssertionError(command);
   if (!new SshManager.TestResult(0, "ok").isSuccess()) throw new AssertionError();
   System.out.print(command);
  }

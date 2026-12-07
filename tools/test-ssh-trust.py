@@ -65,6 +65,86 @@ class TrustTests(unittest.TestCase):
         self.assertFalse(self.known.exists())
         self.assertTrue(trust["newFingerprints"])
 
+    def test_scan_uses_one_algorithm_and_stops_after_first_usable_key(self):
+        candidate = self.key_line()
+        response = subprocess.CompletedProcess([], 0, "# server banner\n" + candidate, "")
+        with patch.object(ssh, "_ssh_config", return_value=("example.invalid", 22, "example.invalid")), \
+                patch.object(ssh, "run_local", return_value=response) as run:
+            fingerprints, lines = ssh.scan("example.invalid", 22)
+        self.assertEqual(run.call_count, 1)
+        args = run.call_args.args[0]
+        self.assertEqual(args[0], "ssh-keyscan")
+        self.assertEqual(args[args.index("-t") + 1], "ed25519")
+        self.assertNotIn(",", args[args.index("-t") + 1])
+        self.assertEqual(fingerprints, self.candidate()[0])
+        self.assertEqual(lines, [candidate.strip()])
+
+    def test_scan_fallback_is_sequential_and_stops_on_supported_algorithm(self):
+        response = subprocess.CompletedProcess([], 0, "example.invalid ecdsa-sha2-nistp256 a2V5\n", "")
+        unavailable = subprocess.CompletedProcess([], 1, "", "no matching host key type found")
+        with patch.object(ssh, "_ssh_config", return_value=("example.invalid", 22, "example.invalid")), \
+                patch.object(ssh, "run_local", side_effect=[unavailable, response]) as run:
+            fingerprints, _ = ssh.scan("example.invalid", 22)
+        algorithms = [call.args[0][call.args[0].index("-t") + 1] for call in run.call_args_list]
+        self.assertEqual(algorithms, ["ed25519", "ecdsa"])
+        self.assertTrue(fingerprints[0].startswith("ecdsa-sha2-nistp256 "))
+
+    def test_scan_prefers_saved_algorithm_to_avoid_spurious_key_change(self):
+        self.known.write_text("example.invalid ssh-rsa a2V5\n")
+        response = subprocess.CompletedProcess([], 0, self.known.read_text(), "")
+        with patch.object(ssh, "_ssh_config", return_value=("example.invalid", 22, "example.invalid")), \
+                patch.object(ssh, "run_local", return_value=response) as run:
+            trust = ssh.inspect("example.invalid", 22)
+        self.assertEqual(trust["state"], "known")
+        self.assertEqual(run.call_count, 1)
+        args = run.call_args.args[0]
+        self.assertEqual(args[args.index("-t") + 1], "rsa")
+
+    def test_scan_does_not_retry_other_algorithms_after_transport_failure(self):
+        for diagnostic in ("Connection closed by remote host", "Connection reset by peer", "Connection refused",
+                           "Connection timed out", "No route to host", "could not resolve hostname"):
+            with self.subTest(diagnostic=diagnostic), \
+                    patch.object(ssh, "_ssh_config", return_value=("example.invalid", 22, "example.invalid")), \
+                    patch.object(ssh, "run_local", return_value=subprocess.CompletedProcess([], 1, "", diagnostic)) as run:
+                with self.assertRaises(RuntimeError):
+                    ssh.scan("example.invalid", 22)
+            self.assertEqual(run.call_count, 1, "transport refusal must not trigger more unauthenticated connections")
+        self.assertFalse(self.known.exists())
+
+    def test_saved_trust_respects_hostkeyalias_port_and_marker_boundaries(self):
+        host = dict(name="profile", alias="profile", host="example.invalid", port=2222, user="tester")
+        with patch.object(ssh, "_ssh_config", return_value=("example.invalid", 2222, "key-alias")), \
+                patch.object(ssh, "scan", side_effect=AssertionError("local gate must not keyscan")):
+            for names, marker, expected in (("[key-alias]:2222", "", True), ("key-alias", "", False),
+                                            ("[example.invalid]:2222", "", False), ("[profile]:2222", "", False),
+                                            ("[key-alias]:2222", "@revoked ", False),
+                                            ("[key-alias]:2222", "@cert-authority ", False)):
+                with self.subTest(names=names, marker=marker):
+                    self.known.write_text(marker + self.key_line(names))
+                    self.assertEqual(ssh.saved_trust(host), expected)
+
+    def test_saved_trust_accepts_hashed_record_without_touching_it(self):
+        self.known.write_text(self.key_line())
+        subprocess.run(["ssh-keygen", "-q", "-H", "-f", str(self.known)],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        original = self.known.read_bytes()
+        with patch.object(ssh, "_ssh_config", return_value=("example.invalid", 22, "example.invalid")), \
+                patch.object(ssh, "scan", side_effect=AssertionError("must not scan")):
+            self.assertTrue(ssh.saved_trust(dict(name="profile", host="example.invalid", port=22, user="tester")))
+        self.assertEqual(self.known.read_bytes(), original)
+
+    def test_proxy_configuration_never_reaches_authentication_gate(self):
+        self.known.write_text(self.key_line())
+        for option in ("proxyjump gateway", "proxycommand nc remote 22"):
+            response = subprocess.CompletedProcess([], 0, "hostname example.invalid\nport 22\n" + option + "\n", "")
+            with self.subTest(option=option), patch.object(ssh, "run_local", return_value=response) as run, \
+                    patch.object(ssh, "ssh_run") as authenticate:
+                with self.assertRaisesRegex(RuntimeError, "ProxyJump/ProxyCommand"):
+                    ssh.connection("test", dict(name="profile", host="example.invalid", port=22, user="tester", password="fixture"))
+            authenticate.assert_not_called()
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][:2], ["ssh", "-G"])
+
     def test_confirm_stores_complete_key_and_repeat_is_known(self):
         trust = self.inspect()
         self.assertTrue(self.confirm(trust)["ok"])

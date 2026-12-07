@@ -36,7 +36,7 @@ public final class SshManager {
     public static final String KNOWN_HOSTS_PATH = "/data/adb/dsha/rootfs/root/.ssh/known_hosts";
     private static final String HELPER_PATH = "/data/adb/dsha/rootfs/root/.ssh/dsha-ssh.py";
     private static final String LINUX_ENV = "/usr/bin/env HOME=/root USER=root LOGNAME=root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-    private static final String STRICT_OPTIONS = "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no";
+    private static final String STRICT_OPTIONS = "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o KnownHostsCommand=none -o VerifyHostKeyDNS=no";
 
     private static volatile SshManager sInstance;
     private final Context context;
@@ -140,6 +140,12 @@ public final class SshManager {
         String error = validateHost(host);
         JSONObject response = error.isEmpty() ? invokeHelper("inspect", hostJson(host)) : errorJson(error);
         return new HostTrust(response, host == null ? "" : hostJson(host).toString());
+    }
+
+    /** Local state invalidation only. This token never grants host trust. */
+    public String readCheckSnapshot(HostProfile host) {
+        if (!validateHost(host).isEmpty()) return "";
+        return invokeHelper("check-snapshot", hostJsonWithPassword(host)).optString("snapshot", "");
     }
 
     public TestResult confirmHostTrust(HostProfile host, HostTrust trust) {

@@ -3,6 +3,7 @@ package com.deepseekharness.app.ui;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
@@ -35,6 +36,7 @@ import androidx.fragment.app.Fragment;
 import com.deepseekharness.app.R;
 import com.deepseekharness.app.core.AdbManager;
 import com.deepseekharness.app.core.SshManager;
+import com.deepseekharness.app.core.SshCheckState;
 import com.deepseekharness.app.util.ToastHelper;
 
 import java.io.ByteArrayOutputStream;
@@ -43,6 +45,7 @@ import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -63,7 +66,11 @@ public final class ExternalConnectFragment extends Fragment {
     private SshManager sshManager;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final Map<String, String> sshCheckStatus = new ConcurrentHashMap<>();
+    private final Map<String, SshCheckState> sshCheckStates = new HashMap<>();
+    private SharedPreferences sshCheckPreferences;
+    private int sshConfigGeneration;
+    private int sshStateRevision;
+    private int sshRefreshSequence;
     private final Set<String> expandedSshHosts = new HashSet<>();
     private boolean sshTrustBusy;
     private int sshViewGeneration;
@@ -167,6 +174,7 @@ public final class ExternalConnectFragment extends Fragment {
         sshViewGeneration++;
         if (executor.isShutdown()) executor = Executors.newSingleThreadExecutor();
         sshManager = SshManager.get(requireContext());
+        sshCheckPreferences = requireContext().getSharedPreferences("ssh_recent_checks", Context.MODE_PRIVATE);
 
         // 拦截系统返回手势
         requireActivity().getOnBackPressedDispatcher().addCallback(
@@ -416,11 +424,35 @@ public final class ExternalConnectFragment extends Fragment {
     /** 异步刷新 SSH 状态与主机列表 */
     private void refreshSshAllAsync() {
         final int generation = sshViewGeneration;
+        final int configGeneration = sshConfigGeneration;
+        final int stateRevision = sshStateRevision;
+        final int sequence = ++sshRefreshSequence;
         executor.execute(() -> {
             String pubKey = sshManager.getPublicKey();
             List<SshManager.HostProfile> hosts = sshManager.getSavedHosts();
+            Map<String, SshCheckState> states = new HashMap<>();
+            for (SshManager.HostProfile h : hosts) {
+                // Listing hosts only displays history. Probe configuration and
+                // credentials when the user explicitly starts an operation.
+                states.put(h.name, SshCheckState.history(sshCheckPreferences.getString(
+                        SshCheckState.storageKey(h.name), "")));
+            }
             mainHandler.post(() -> {
-                if (!isCurrentSshView(generation)) return;
+                if (!isCurrentSshOperation(generation, configGeneration)
+                        || stateRevision != sshStateRevision || sequence != sshRefreshSequence) return;
+                sshCheckStates.clear();
+                sshCheckStates.putAll(states);
+                // Remove history for deleted aliases without probing remaining accounts.
+                Set<String> validKeys = new HashSet<>();
+                SharedPreferences.Editor editor = sshCheckPreferences.edit();
+                for (Map.Entry<String, SshCheckState> entry : states.entrySet()) {
+                    String key = SshCheckState.storageKey(entry.getKey());
+                    validKeys.add(key);
+                }
+                for (String key : sshCheckPreferences.getAll().keySet()) {
+                    if (!validKeys.contains(key)) editor.remove(key);
+                }
+                editor.apply();
                 if (tvSshPubkey != null) {
                     if (TextUtils.isEmpty(pubKey)) {
                         tvSshPubkey.setText("尚未生成本机公钥，点击右侧按钮生成");
@@ -471,13 +503,17 @@ public final class ExternalConnectFragment extends Fragment {
     }
 
     private void regenSshKeyAsync() {
+        final int generation = sshViewGeneration;
+        invalidateSshOperations();
+        clearSshChecks();
         if (tvSshPubkey != null) tvSshPubkey.setText("正在生成 Ed25519 密钥对...");
         executor.execute(() -> {
             boolean ok = sshManager.generateKeyPair();
             String key = sshManager.getPublicKey();
             mainHandler.post(() -> {
-                if (!isAdded()) return;
+                if (!isCurrentSshView(generation)) return;
                 if (tvSshPubkey != null) tvSshPubkey.setText(key);
+                refreshSshAllAsync();
                 ToastHelper.show(requireContext(), ok ? "密钥对已生成" : "密钥生成失败");
             });
         });
@@ -600,6 +636,7 @@ public final class ExternalConnectFragment extends Fragment {
         }
         final byte[] importedBytes = pendingImportedKeyBytes;
         final int generation = sshViewGeneration;
+        invalidateSshOperations();
         setSshFormEnabled(false);
         executor.execute(() -> {
             String identityFile = "";
@@ -630,7 +667,7 @@ public final class ExternalConnectFragment extends Fragment {
                 if (etSshPassword != null) etSshPassword.setText("");
                 if (etSshKey != null) etSshKey.setText("");
                 if (etSshKeyContent != null) etSshKeyContent.setText("");
-                sshCheckStatus.remove(profile.name);
+                removeSshCheck(profile.name);
                 refreshSshAllAsync();
                 ToastHelper.show(requireContext(), "已保存远程主机：" + profile.name);
             });
@@ -675,7 +712,7 @@ public final class ExternalConnectFragment extends Fragment {
             lpItem.setMargins(0, 0, 0, Math.round(8f * density));
             item.setLayoutParams(lpItem);
 
-            // 插件卡片式头部：主机名、认证方式徽章和展开指示。
+            // 插件卡片式头部：主机名、已保存凭据说明和展开指示。
             LinearLayout header = new LinearLayout(ctx);
             header.setGravity(Gravity.CENTER_VERTICAL);
             header.setOrientation(LinearLayout.HORIZONTAL);
@@ -705,8 +742,10 @@ public final class ExternalConnectFragment extends Fragment {
             header.addView(heading);
 
             ModernBadgeView authBadge = new ModernBadgeView(ctx);
-            authBadge.setBadge(false, h.hasPassword() ? "密码" : "密钥");
-            authBadge.setContentDescription(h.hasPassword() ? "已保存密码，连接状态请检查" : "使用密钥，免密状态请检查");
+            authBadge.setBadge(false, h.hasPassword() ? "已存密码" : "未存密码");
+            authBadge.setContentDescription(h.hasPassword()
+                    ? "已保存密码；实际认证方式与免密状态请检查"
+                    : "未保存密码；不代表密钥可用，认证状态请检查");
             LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, Math.round(20f * density));
             badgeLp.setMarginStart(Math.round(8f * density));
@@ -726,17 +765,7 @@ public final class ExternalConnectFragment extends Fragment {
             header.setFocusable(true);
             item.addView(header);
 
-            TextView tvStatus = new TextView(ctx);
-            tvStatus.setText(sshCheckStatus.getOrDefault(h.name,
-                    "主机身份及 Environment 尚未检查；密码登录与免密就绪分别检测"));
-            tvStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            tvStatus.setTextColor(ctx.getColor(R.color.text_muted));
-            tvStatus.setMaxLines(expanded ? Integer.MAX_VALUE : 2);
-            tvStatus.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            tvStatus.setPadding(0, Math.round(8f * density), 0, 0);
-            item.addView(tvStatus);
-
-            // 操作集中在可展开详情内，避免六个大按钮长期占满主机列表。
+            // 保留原有头部，检查历史与操作一同展开。
             LinearLayout details = new LinearLayout(ctx);
             details.setOrientation(LinearLayout.VERTICAL);
             details.setBackgroundResource(R.drawable.bg_input);
@@ -747,6 +776,15 @@ public final class ExternalConnectFragment extends Fragment {
             detailsLp.setMargins(0, Math.round(10f * density), 0, 0);
             details.setLayoutParams(detailsLp);
 
+            TextView tvStatus = new TextView(ctx);
+            tvStatus.setText(sshCheckStates.getOrDefault(h.name, SshCheckState.empty("")).summary());
+            tvStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            tvStatus.setTextColor(ctx.getColor(R.color.text_muted));
+            tvStatus.setMaxLines(Integer.MAX_VALUE);
+            tvStatus.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            tvStatus.setPadding(0, Math.round(8f * density), 0, 0);
+            details.addView(tvStatus);
+
             int px = Math.round(12f * density);
             int btnH = Math.round(34f * density);
 
@@ -755,7 +793,7 @@ public final class ExternalConnectFragment extends Fragment {
             btnTest.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             btnTest.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
             btnTest.setTextColor(ctx.getColor(R.color.primary));
-            btnTest.setBackgroundResource(R.drawable.m3_btn_tonal_expressive);
+            btnTest.setBackgroundResource(R.drawable.m3_btn_tonal_small);
             btnTest.setGravity(Gravity.CENTER);
             btnTest.setLayoutParams(new LinearLayout.LayoutParams(0, btnH, 1f));
             btnTest.setPadding(px, 0, px, 0);
@@ -813,6 +851,8 @@ public final class ExternalConnectFragment extends Fragment {
             btnDel.setClickable(true);
             btnDel.setFocusable(true);
             btnDel.setOnClickListener(x -> {
+                invalidateSshOperations();
+                removeSshCheck(h.name);
                 sshManager.deleteHost(h.name);
                 expandedSshHosts.remove(h.name);
                 renderHostList(sshManager.getSavedHosts());
@@ -835,7 +875,6 @@ public final class ExternalConnectFragment extends Fragment {
                 if (open) expandedSshHosts.add(h.name);
                 else expandedSshHosts.remove(h.name);
                 details.setVisibility(open ? View.VISIBLE : View.GONE);
-                tvStatus.setMaxLines(open ? Integer.MAX_VALUE : 2);
                 expandIcon.animate().rotation(open ? 180f : 0f).setDuration(180).start();
                 header.setContentDescription(h.name + (open ? "，已展开操作" : "，点击展开操作"));
             });
@@ -1203,6 +1242,7 @@ public final class ExternalConnectFragment extends Fragment {
         content.positive.setOnClickListener(v -> {
             if (!isCurrentSshView(generation) || executor.isShutdown()) return;
             final String text = editor.getText().toString();
+            invalidateSshOperations();
             editor.setEnabled(false);
             content.positive.setEnabled(false);
             content.negative.setEnabled(false);
@@ -1217,7 +1257,7 @@ public final class ExternalConnectFragment extends Fragment {
                     content.negative.setEnabled(true);
                     dialog.setCancelable(true);
                     if (result.isSuccess()) {
-                        sshCheckStatus.clear();
+                        clearSshChecks();
                         dialog.dismiss();
                         refreshSshAllAsync();
                         showSshDetails("SSH 配置已保存", result.message);
@@ -1262,31 +1302,51 @@ public final class ExternalConnectFragment extends Fragment {
 
     /** No login credentials are sent until the user has verified an unknown/changed host. */
     private void withTrustedSshHost(SshManager.HostProfile h, Runnable action) {
-        if (!isAdded() || getView() == null || sshTrustBusy || executor.isShutdown()) return;
+        if (!isAdded() || getView() == null || executor.isShutdown()) return;
+        if (sshTrustBusy) {
+            ToastHelper.show(requireContext(), "正在校验主机身份，请等待当前检查或关闭确认窗口");
+            return;
+        }
         final int generation = sshViewGeneration;
+        final int configGeneration = sshConfigGeneration;
         sshTrustBusy = true;
-        sshCheckStatus.put(h.name, "正在重新校验主机身份，先前检查结果已失效");
-        refreshSshAllAsync();
         ToastHelper.show(requireContext(), "正在校验 " + h.name + " 的主机身份…");
         executor.execute(() -> {
+            String snapshot = sshManager.readCheckSnapshot(h);
+            if (TextUtils.isEmpty(snapshot)) {
+                mainHandler.post(() -> {
+                    if (!isCurrentSshOperation(generation, configGeneration)) return;
+                    sshTrustBusy = false;
+                    rejectStaleSshResult();
+                });
+                return;
+            }
             SshManager.HostTrust trust = sshManager.inspectHostTrust(h);
+            String after = sshManager.readCheckSnapshot(h);
             mainHandler.post(() -> {
-                if (!isCurrentSshView(generation)) return;
+                if (!isCurrentSshOperation(generation, configGeneration)) return;
+                if (!sameSshSnapshot(snapshot, after)) {
+                    sshTrustBusy = false;
+                    rejectStaleSshResult();
+                    return;
+                }
                 if ("known".equals(trust.state)) {
                     sshTrustBusy = false;
-                    sshCheckStatus.put(h.name, "主机身份已校验；Environment 请单独检查");
+                    recordSshCheck(h, snapshot, SshCheckState.Part.IDENTITY, SshCheckState.Result.PASSED);
+                    refreshSshAllAsync();
                     action.run();
                     return;
                 }
                 if (!"unknown".equals(trust.state) && !"changed".equals(trust.state)) {
                     sshTrustBusy = false;
-                    sshCheckStatus.put(h.name, "主机身份校验失败；SSH 与环境状态需要重新检查");
+                    recordSshCheck(h, snapshot, SshCheckState.Part.IDENTITY, SshCheckState.Result.FAILED);
                     refreshSshAllAsync();
                     showSshDetails("主机身份校验失败", trust.message);
                     return;
                 }
                 boolean changed = "changed".equals(trust.state);
-                sshCheckStatus.put(h.name, changed ? "主机身份已变化，等待核实" : "主机身份尚未信任");
+                recordSshCheck(h, snapshot, SshCheckState.Part.IDENTITY,
+                        changed ? SshCheckState.Result.CHANGED : SshCheckState.Result.UNTRUSTED);
                 refreshSshAllAsync();
                 String message = h.name + " · " + h.host + ":" + h.port
                         + (changed ? "\n\n服务器身份与已保存记录不同。请先确认是否重装系统或更换主机。"
@@ -1307,25 +1367,39 @@ public final class ExternalConnectFragment extends Fragment {
                 dialog.setOnDismissListener(d -> {
                     if (sshTrustDialog != dialog) return;
                     sshTrustDialog = null;
-                    if (isCurrentSshView(generation)) sshTrustBusy = false;
+                    if (isCurrentSshOperation(generation, configGeneration)) sshTrustBusy = false;
                 });
                 dialog.show();
                 content.positive.setOnClickListener(v -> {
-                            if (!isCurrentSshView(generation)) return;
+                            if (!isCurrentSshOperation(generation, configGeneration)) return;
                             // Dismiss notifications may arrive later; only the confirm callback unlocks.
                             sshTrustDialog = null;
                             sshTrustBusy = true;
                             dialog.dismiss();
                             executor.execute(() -> {
+                                if (!sameSshSnapshot(snapshot, sshManager.readCheckSnapshot(h))) {
+                                    mainHandler.post(() -> {
+                                        if (!isCurrentSshOperation(generation, configGeneration)) return;
+                                        sshTrustBusy = false;
+                                        rejectStaleSshResult();
+                                    });
+                                    return;
+                                }
                                 SshManager.TestResult result = sshManager.confirmHostTrust(h, trust);
+                                String confirmedSnapshot = sshManager.readCheckSnapshot(h);
                                 mainHandler.post(() -> {
-                                    if (!isCurrentSshView(generation)) return;
+                                    if (!isCurrentSshOperation(generation, configGeneration)) return;
                                     sshTrustBusy = false;
+                                    if (TextUtils.isEmpty(confirmedSnapshot)) {
+                                        rejectStaleSshResult();
+                                        return;
+                                    }
                                     if (result.isSuccess()) {
-                                        sshCheckStatus.put(h.name, "已保存主机身份；Environment 请单独检查");
+                                        recordSshCheck(h, confirmedSnapshot, SshCheckState.Part.IDENTITY, SshCheckState.Result.PASSED);
+                                        refreshSshAllAsync();
                                         action.run();
                                     } else {
-                                        sshCheckStatus.put(h.name, "信任未保存，需要重新核实主机身份");
+                                        recordSshCheck(h, confirmedSnapshot, SshCheckState.Part.IDENTITY, SshCheckState.Result.FAILED);
                                         refreshSshAllAsync();
                                         showSshDetails("保存信任失败", result.message);
                                     }
@@ -1340,17 +1414,82 @@ public final class ExternalConnectFragment extends Fragment {
         return generation == sshViewGeneration && isAdded() && getView() != null;
     }
 
+    private boolean isCurrentSshOperation(int generation, int configGeneration) {
+        return isCurrentSshView(generation) && configGeneration == sshConfigGeneration;
+    }
+
+    private boolean sameSshSnapshot(String before, String after) {
+        return !TextUtils.isEmpty(before) && before.equals(after);
+    }
+
+    private boolean requireSshSnapshot(String snapshot, int generation, int configGeneration) {
+        if (!TextUtils.isEmpty(snapshot)) return true;
+        mainHandler.post(() -> {
+            if (isCurrentSshOperation(generation, configGeneration)) rejectStaleSshResult();
+        });
+        return false;
+    }
+
+    private void invalidateSshOperations() {
+        sshConfigGeneration++;
+        sshTrustBusy = false;
+        if (sshTrustDialog != null) {
+            sshTrustDialog.dismiss();
+            sshTrustDialog = null;
+        }
+    }
+
+    private void rejectStaleSshResult() {
+        clearSshChecks();
+        refreshSshAllAsync();
+        ToastHelper.show(requireContext(), "主机配置已变化或无法读取快照，请重新检查；旧结果未保存");
+    }
+
+    private void showUnrecordedSshResult(String title, String message) {
+        clearSshChecks();
+        refreshSshAllAsync();
+        showSshDetails(title, message + "\n\n凭据或配置在操作期间发生变化（例如首次生成本机密钥），"
+                + "本次结果未写入最近检查。请重新检查认证与 Environment 状态。");
+    }
+
+    private void recordSshCheck(SshManager.HostProfile h, String snapshot,
+                                SshCheckState.Part part, SshCheckState.Result result) {
+        if (TextUtils.isEmpty(snapshot)) return;
+        String key = SshCheckState.storageKey(h.name);
+        SshCheckState state = SshCheckState.restore(sshCheckPreferences.getString(key, ""), snapshot)
+                .with(part, result, System.currentTimeMillis());
+        sshCheckStates.put(h.name, state);
+        sshStateRevision++;
+        sshCheckPreferences.edit().putString(key, state.encode()).apply();
+    }
+
+    private void removeSshCheck(String name) {
+        sshCheckStates.remove(name);
+        sshStateRevision++;
+        sshCheckPreferences.edit().remove(SshCheckState.storageKey(name)).apply();
+    }
+
+    private void clearSshChecks() {
+        sshCheckStates.clear();
+        sshStateRevision++;
+        sshCheckPreferences.edit().clear().apply();
+    }
+
     private void checkSshEnvironmentAsync(SshManager.HostProfile h) {
         if (!isAdded() || getView() == null) return;
         final int generation = sshViewGeneration;
+        final int configGeneration = sshConfigGeneration;
         ToastHelper.show(requireContext(), "正在检查 " + h.name + " 的 Environment 条件…");
         executor.execute(() -> {
+            String snapshot = sshManager.readCheckSnapshot(h);
+            if (!requireSshSnapshot(snapshot, generation, configGeneration)) return;
             SshManager.TestResult result = sshManager.checkEnvironment(h);
+            String after = sshManager.readCheckSnapshot(h);
             mainHandler.post(() -> {
-                if (!isCurrentSshView(generation)) return;
-                sshCheckStatus.put(h.name, result.isSuccess()
-                        ? "主机身份已校验；Environment 基础条件通过（详见检查结果）"
-                        : "Environment 检查未通过，请查看身份、认证或运行条件的诊断");
+                if (!isCurrentSshOperation(generation, configGeneration)) return;
+                if (!sameSshSnapshot(snapshot, after)) { rejectStaleSshResult(); return; }
+                recordSshCheck(h, snapshot, SshCheckState.Part.ENVIRONMENT,
+                        result.isSuccess() ? SshCheckState.Result.PASSED : SshCheckState.Result.FAILED);
                 refreshSshAllAsync();
                 showSshDetails("Environment 检查 · " + h.name, result.message);
             });
@@ -1360,11 +1499,21 @@ public final class ExternalConnectFragment extends Fragment {
     private void pushKeyToHostAsync(SshManager.HostProfile h, String overridePassword) {
         if (!isAdded() || getView() == null) return;
         final int generation = sshViewGeneration;
+        final int configGeneration = sshConfigGeneration;
         ToastHelper.show(requireContext(), "正在向 " + h.name + " 推送本机公钥并配对...");
         executor.execute(() -> {
+            String snapshot = sshManager.readCheckSnapshot(h);
+            if (!requireSshSnapshot(snapshot, generation, configGeneration)) return;
             String res = sshManager.pushPublicKeyToHost(h, overridePassword);
+            String after = sshManager.readCheckSnapshot(h);
             mainHandler.post(() -> {
-                if (!isCurrentSshView(generation)) return;
+                if (!isCurrentSshOperation(generation, configGeneration)) return;
+                if (!sameSshSnapshot(snapshot, after)) {
+                    showUnrecordedSshResult("推送公钥 · " + h.name, res);
+                    return;
+                }
+                // Push is not an authentication/Environment check; recheck after remote changes.
+                recordSshCheck(h, snapshot, SshCheckState.Part.AUTHENTICATION, SshCheckState.Result.UNKNOWN);
                 showSshDetails("推送公钥 · " + h.name, res);
                 refreshSshAllAsync();
             });
@@ -1378,21 +1527,26 @@ public final class ExternalConnectFragment extends Fragment {
     private void testTrustedSshConnectionAsync(SshManager.HostProfile h) {
         if (!isAdded() || getView() == null) return;
         final int generation = sshViewGeneration;
+        final int configGeneration = sshConfigGeneration;
         ToastHelper.show(requireContext(), "正在测试与 " + h.name + " 的连接...");
         executor.execute(() -> {
+            String snapshot = sshManager.readCheckSnapshot(h);
+            if (!requireSshSnapshot(snapshot, generation, configGeneration)) return;
             SshManager.TestResult res = sshManager.testConnection(h, null);
+            String after = sshManager.readCheckSnapshot(h);
             mainHandler.post(() -> {
-                if (!isCurrentSshView(generation)) return;
+                if (!isCurrentSshOperation(generation, configGeneration)) return;
+                if (!sameSshSnapshot(snapshot, after)) { rejectStaleSshResult(); return; }
                 if (res.isSuccess()) {
-                    sshCheckStatus.put(h.name, "主机身份已校验；SSH 登录通过，Environment 请单独检查");
+                    recordSshCheck(h, snapshot, SshCheckState.Part.AUTHENTICATION, SshCheckState.Result.PASSED);
                     refreshSshAllAsync();
                     showSshDetails("SSH 登录测试通过", res.message);
                 } else if (res.isNeedPassword()) {
-                    sshCheckStatus.put(h.name, "密钥登录未通过；可用密码登录并配置免密");
+                    recordSshCheck(h, snapshot, SshCheckState.Part.AUTHENTICATION, SshCheckState.Result.NEED_PASSWORD);
                     refreshSshAllAsync();
                     showSshPasswordDialog(h);
                 } else {
-                    sshCheckStatus.put(h.name, "SSH 登录未通过；先前就绪状态已失效");
+                    recordSshCheck(h, snapshot, SshCheckState.Part.AUTHENTICATION, SshCheckState.Result.FAILED);
                     refreshSshAllAsync();
                     showSshDetails("SSH 登录测试失败", res.message);
                 }
@@ -1403,6 +1557,7 @@ public final class ExternalConnectFragment extends Fragment {
     private void showSshPasswordDialog(SshManager.HostProfile h) {
         if (!isAdded() || getView() == null) return;
         final int generation = sshViewGeneration;
+        final int configGeneration = sshConfigGeneration;
         Context ctx = requireContext();
         float density = ctx.getResources().getDisplayMetrics().density;
 
@@ -1454,7 +1609,7 @@ public final class ExternalConnectFragment extends Fragment {
         dialog.show();
 
         content.positive.setOnClickListener(view -> {
-            if (!isCurrentSshView(generation)) return;
+            if (!isCurrentSshOperation(generation, configGeneration)) return;
             String password = etPassword.getText().toString();
             if (TextUtils.isEmpty(password)) {
                 ToastHelper.show(ctx, "请输入远程主机密码");
@@ -1465,7 +1620,17 @@ public final class ExternalConnectFragment extends Fragment {
             final boolean pushKey = cbPushKey.isChecked();
             final boolean savePassword = cbSave.isChecked();
             withTrustedSshHost(h, () -> executor.execute(() -> {
+                String snapshot = sshManager.readCheckSnapshot(h);
+                if (!requireSshSnapshot(snapshot, generation, configGeneration)) return;
                 SshManager.TestResult res = sshManager.testConnection(h, password);
+                if (!sameSshSnapshot(snapshot, sshManager.readCheckSnapshot(h))) {
+                    mainHandler.post(() -> {
+                        if (!isCurrentSshOperation(generation, configGeneration)) return;
+                        showUnrecordedSshResult("SSH 登录结果 · " + h.name,
+                                res.message + "\n后续公钥推送与密码保存未执行。");
+                    });
+                    return;
+                }
                 String pushResult = res.isSuccess() && pushKey
                         ? sshManager.pushPublicKeyToHost(h, password) : "";
                 boolean saved = false;
@@ -1474,17 +1639,25 @@ public final class ExternalConnectFragment extends Fragment {
                     if (saved) h.password = password;
                 }
                 final boolean passwordSaved = saved;
+                String after = sshManager.readCheckSnapshot(h);
                 mainHandler.post(() -> {
-                    if (!isCurrentSshView(generation)) return;
+                    if (!isCurrentSshOperation(generation, configGeneration)) return;
+                    String message = res.message
+                            + (savePassword ? (passwordSaved ? "\n密码已保存。" : "\n密码未保存。") : "")
+                            + (pushKey && !TextUtils.isEmpty(pushResult) ? "\n" + pushResult : "");
+                    if (!sameSshSnapshot(snapshot, after)) {
+                        showUnrecordedSshResult("SSH 登录与配对结果 · " + h.name, message);
+                        return;
+                    }
                     if (res.isSuccess()) {
-                        sshCheckStatus.put(h.name, "SSH 登录通过；Environment 请单独检查免密与运行条件");
+                        // OpenSSH may succeed with a key even when a password was supplied.
+                        recordSshCheck(h, after, SshCheckState.Part.AUTHENTICATION, SshCheckState.Result.PASSED);
+                        recordSshCheck(h, after, SshCheckState.Part.ENVIRONMENT, SshCheckState.Result.UNKNOWN);
                         refreshSshAllAsync();
-                        showSshDetails("SSH 登录测试通过", res.message
-                                + (savePassword ? (passwordSaved ? "\n密码已保存。" : "\n密码保存失败，请重试。") : "")
-                                + (pushKey ? "\n" + pushResult : "")
+                        showSshDetails("SSH 登录测试通过", message
                                 + "\nEnvironment 请使用主机卡片上的检查按钮单独检测。");
                     } else {
-                        sshCheckStatus.put(h.name, "SSH 登录未通过；先前就绪状态已失效");
+                        recordSshCheck(h, after, SshCheckState.Part.AUTHENTICATION, SshCheckState.Result.FAILED);
                         refreshSshAllAsync();
                         showSshDetails("SSH 登录测试失败", res.message);
                     }

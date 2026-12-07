@@ -28,8 +28,10 @@ class CoreTests(unittest.TestCase):
         self.known = self.directory / "known_hosts"
         self.config = self.directory / "config"
         self.passwords = self.directory / "passwords.json"
+        self.system_config = self.directory / "system_ssh_config"
         paths = patch.multiple(ssh, KNOWN_HOSTS=str(self.known), CONFIG=str(self.config),
-                               PASSWORDS=str(self.passwords), ASKPASS=str(self.directory / "askpass"))
+                               PASSWORDS=str(self.passwords), ASKPASS=str(self.directory / "askpass"),
+                               SYSTEM_CONFIG=str(self.system_config), create=True)
         paths.start()
         self.addCleanup(paths.stop)
         self.host = dict(name="家", alias="家", host="example.invalid", port=2222,
@@ -208,13 +210,77 @@ class CoreTests(unittest.TestCase):
             with self.subTest(version=version):
                 self.assertEqual(ssh.node_supported(version), supported)
 
-    def test_unknown_and_changed_hosts_never_receive_credentials(self):
-        for state in ("unknown", "changed", "error"):
-            with patch.object(ssh, "inspect", return_value=dict(state=state, message="untrusted")), \
-                    patch.object(ssh, "ssh_run") as run:
-                for mode in ("test", "key-test", "push", "environment"):
-                    self.assertNotEqual(ssh.connection(mode, self.host)["code"], 0)
-                run.assert_not_called()
+    def test_missing_saved_trust_never_starts_credential_operation(self):
+        with patch.object(ssh, "saved_trust", return_value=False), \
+                patch.object(ssh, "ssh_run") as run:
+            for mode in ("test", "key-test", "push", "environment"):
+                self.assertNotEqual(ssh.connection(mode, self.host)["code"], 0)
+            run.assert_not_called()
+
+    def test_unknown_endpoint_cannot_be_authorized_by_ui_flags(self):
+        with patch.object(ssh, "_ssh_config", return_value=("example.invalid", 2222, "example.invalid")), \
+                patch.object(ssh, "scan", side_effect=AssertionError("no network preflight")), \
+                patch.object(ssh, "ssh_run") as run:
+            for mode in ("test", "key-test", "push", "environment"):
+                response = ssh.connection(mode, dict(self.host, trusted=True, state="known"))
+                self.assertNotEqual(response["code"], 0)
+                self.assertIn("指纹", response["message"])
+            run.assert_not_called()
+
+    def test_known_operation_uses_strict_ssh_without_repeating_keyscan(self):
+        self.known.write_text("[example.invalid]:2222 ssh-ed25519 a2V5\n")
+        complete = subprocess.CompletedProcess([], 0, "__DSHA_SSH_TEST_OK__\n", "")
+        with patch.object(ssh, "_ssh_config", return_value=("example.invalid", 2222, "example.invalid")), \
+                patch.object(ssh, "inspect", side_effect=AssertionError("must not inspect again")), \
+                patch.object(ssh, "scan", side_effect=AssertionError("must not scan again")), \
+                patch.object(ssh.subprocess, "run", return_value=complete) as run:
+            response = ssh.connection("test", self.host)
+        self.assertEqual(response["code"], 0)
+        self.assertEqual(run.call_count, 1)
+        args = run.call_args.args[0]
+        self.assertEqual(args[0], "ssh")
+        self.assertIn("StrictHostKeyChecking=yes", args)
+        self.assertIn("UserKnownHostsFile=" + str(self.known), args)
+        self.assertIn("GlobalKnownHostsFile=/dev/null", args)
+        self.assertIn("KnownHostsCommand=none", args)
+        self.assertIn("VerifyHostKeyDNS=no", args)
+        self.assertEqual(run.call_args.kwargs["env"]["SSHPASS"], self.host["password"])
+
+    def test_changed_or_revoked_live_key_is_rejected_by_strict_ssh(self):
+        # No local sshd is required: model OpenSSH's pre-authentication refusal,
+        # while invoking the real saved-trust gate, ssh_run and strict argv.
+        # This verifies routing/options, not a real cryptographic handshake.
+        for diagnostic in ("REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.",
+                           "WARNING: REVOKED HOST KEY DETECTED!\nHost key verification failed."):
+            with self.subTest(diagnostic=diagnostic):
+                self.known.write_text("[example.invalid]:2222 ssh-ed25519 a2V5\n")
+                original = self.known.read_bytes()
+                denied = subprocess.CompletedProcess([], 255, "", diagnostic)
+                with patch.object(ssh, "_ssh_config", return_value=("example.invalid", 2222, "example.invalid")), \
+                        patch.object(ssh, "scan", side_effect=AssertionError("must not rediscover or trust a changed key")), \
+                        patch.object(ssh.subprocess, "run", return_value=denied) as run:
+                    response = ssh.connection("test", self.host)
+                self.assertNotEqual(response["code"], 0)
+                self.assertIn("指纹", response["message"])
+                self.assertNotEqual(response["code"], 1, "host-key refusal must not request a password")
+                self.assertIn("StrictHostKeyChecking=yes", run.call_args.args[0])
+                self.assertEqual(run.call_count, 1, "host-key refusal must not retry authentication")
+                self.assertEqual(self.known.read_bytes(), original)
+
+    def test_failed_account_does_not_poison_next_account_or_saved_trust(self):
+        self.known.write_text("[example.invalid]:2222 ssh-ed25519 a2V5\n")
+        original = self.known.read_bytes()
+        responses = [subprocess.CompletedProcess([], 255, "", "Permission denied (publickey)."),
+                     subprocess.CompletedProcess([], 0, "__DSHA_SSH_TEST_OK__\n", "")]
+        with patch.object(ssh, "_ssh_config", return_value=("example.invalid", 2222, "example.invalid")), \
+                patch.object(ssh, "scan", side_effect=AssertionError("must not scan after failed authentication")), \
+                patch.object(ssh.subprocess, "run", side_effect=responses) as run:
+            failed = ssh.connection("key-test", dict(self.host, name="wrong-account", user="invalid"))
+            passed = ssh.connection("key-test", self.host)
+        self.assertNotEqual(failed["code"], 0)
+        self.assertEqual(passed["code"], 0)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(self.known.read_bytes(), original)
 
     def test_proxy_configuration_is_explicitly_rejected_without_keyscan(self):
         for option in ("proxyjump gateway", "proxycommand nc remote 22"):
@@ -249,6 +315,13 @@ class CoreTests(unittest.TestCase):
             self.assertIn("UserKnownHostsFile=" + str(self.known), args)
             self.assertIn("ControlPath=none", args)
             self.assertIn("UpdateHostKeys=no", args)
+            self.assertIn("GlobalKnownHostsFile=/dev/null", args)
+            self.assertIn("KnownHostsCommand=none", args)
+            self.assertIn("VerifyHostKeyDNS=no", args)
+            if not password:
+                self.assertIn("PreferredAuthentications=publickey", args)
+                self.assertIn("PasswordAuthentication=no", args)
+                self.assertIn("KbdInteractiveAuthentication=no", args)
             self.assertEqual(args[-2:], ["--", "家"])
             self.assertNotIn(self.host["password"], " ".join(args))
 
@@ -304,7 +377,7 @@ class CoreTests(unittest.TestCase):
         for returncode in (0, 1):
             fixture = self.byte_output_fixture(b"__DSHA_KEY_DEPLOY_OK__\r\n", stderr, returncode)
             with self.subTest(returncode=returncode):
-                with patch.object(ssh, "inspect", return_value=dict(state="known", message="trusted")), \
+                with patch.object(ssh, "saved_trust", return_value=True), \
                         patch.object(ssh, "run_local", side_effect=fixture) as run:
                     response = ssh.connection("push", host)
                 if returncode == 0:
@@ -347,9 +420,8 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(json.loads(self.passwords.read_text())["家"], self.host["password"])
 
     def test_environment_requires_posix_and_never_installs(self):
-        trusted = dict(state="known", message="trusted")
         proc = subprocess.CompletedProcess([], 127, "", "sh is not recognized")
-        with patch.object(ssh, "inspect", return_value=trusted), patch.object(ssh, "ssh_run", return_value=proc) as run:
+        with patch.object(ssh, "saved_trust", return_value=True), patch.object(ssh, "ssh_run", return_value=proc) as run:
             response = ssh.connection("environment", self.host)
         self.assertNotEqual(response["code"], 0)
         self.assertIn("POSIX", response["message"])
@@ -357,13 +429,167 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[2], "")
 
     def test_missing_bwrap_warns_but_supported_node_passes(self):
-        trusted = dict(state="known", message="trusted")
         responses = [subprocess.CompletedProcess([], 0, "__DSHA_POSIX_OK__\n", ""),
                      subprocess.CompletedProcess([], 0, "__DSHA_ENV_OK__\nv24.22.3\n__DSHA_BWRAP_MISSING__\n", "")]
-        with patch.object(ssh, "inspect", return_value=trusted), patch.object(ssh, "ssh_run", side_effect=responses):
+        with patch.object(ssh, "saved_trust", return_value=True), patch.object(ssh, "ssh_run", side_effect=responses):
             response = ssh.connection("environment", self.host)
         self.assertEqual(response["code"], 0)
         self.assertIn("SANDBOX_UNAVAILABLE", response["message"])
+
+    def test_environment_transport_failures_are_not_reported_as_missing_posix(self):
+        for diagnostic, code in (("Connection refused", 3), ("Connection timed out", 4),
+                                 ("Connection closed by remote host", 5),
+                                 ("Host key verification failed.", 5)):
+            with self.subTest(diagnostic=diagnostic), \
+                    patch.object(ssh, "saved_trust", return_value=True), \
+                    patch.object(ssh, "ssh_run", return_value=subprocess.CompletedProcess([], 255, "", diagnostic)) as run:
+                response = ssh.connection("environment", self.host)
+            self.assertEqual(response["code"], code)
+            self.assertNotIn("POSIX", response["message"])
+            self.assertEqual(run.call_count, 1)
+
+    def test_check_snapshot_invalidates_on_local_revisions_without_key_reads(self):
+        identity = self.directory / "identity-fixture"
+        identity.write_bytes(b"temporary private fixture must never leave this test")
+        host = dict(self.host, identityFile=str(identity))
+        ssh.config_dispatch("config-update", host)
+        self.known.write_text("[example.invalid]:2222 ssh-ed25519 a2V5\n")
+        dump = subprocess.CompletedProcess([], 0, "hostname example.invalid\nidentityfile " + str(identity) + "\n", "")
+
+        def token():
+            with patch.object(ssh, "run_local", return_value=dump) as run:
+                value = ssh.check_snapshot(host)["snapshot"]
+            self.assertEqual(run.call_args.args[0][:2], ["ssh", "-G"])
+            self.assertRegex(value, r"^[0-9a-f]{64}$")
+            self.assertNotIn(host["password"], value)
+            return value
+
+        previous = token()
+        self.assertEqual(token(), previous, "unchanged local inputs must remain stable")
+        self.config.write_text(self.config.read_text() + "# changed local configuration\n")
+        changed = token()
+        self.assertNotEqual(previous, changed)
+        previous = changed
+        self.known.write_text(self.known.read_text() + "other.invalid ssh-ed25519 b3RoZXI=\n")
+        changed = token()
+        self.assertNotEqual(previous, changed)
+        previous = changed
+        info = self.passwords.stat()
+        os.utime(self.passwords, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000))
+        changed = token()
+        self.assertNotEqual(previous, changed, "password-store stat changes must invalidate the result")
+        previous = changed
+        replacement = self.directory / "replacement-fixture"
+        replacement.write_bytes(b"same path now holds a different temporary key")
+        replacement.replace(identity)
+        self.assertNotEqual(previous, token(), "private-key replacement must invalidate without reading its contents")
+
+    def test_check_snapshot_rejects_deleted_or_outdated_profile_before_ssh_dump(self):
+        ssh.config_dispatch("config-update", self.host)
+        for field, value in (("name", "missing"), ("host", "changed.invalid"), ("port", 22),
+                             ("user", "other"), ("identityFile", "/temporary/changed-key"), ("password", "changed")):
+            with self.subTest(field=field), patch.object(ssh, "run_local") as run:
+                self.assertEqual(ssh.check_snapshot(dict(self.host, **{field: value})), {"snapshot": ""})
+                run.assert_not_called()
+        self.config.write_text("# profile removed\n")
+        with patch.object(ssh, "run_local") as run:
+            self.assertEqual(ssh.check_snapshot(self.host), {"snapshot": ""})
+            run.assert_not_called()
+
+    def test_check_snapshot_rejects_top_level_match_exec_before_ssh_dump(self):
+        ssh.config_dispatch("config-update", self.host)
+        original = self.config.read_text()
+        marker = self.directory / "snapshot-command-must-not-run"
+        for match in ("Match exec", "Match !exec", "mAtCh=exec", "Match EXEC=", 'Match ex""ec'):
+            with self.subTest(match=match):
+                text = original + f'\n{match} "touch {marker}"\n'
+                self.config.write_text(text)
+                with patch.object(ssh, "run_local") as run:
+                    self.assertEqual(ssh.check_snapshot(self.host), {"snapshot": ""})
+                    run.assert_not_called()
+                self.assertFalse(marker.exists())
+                self.assertEqual(self.config.read_text(), text, "snapshot checks must not rewrite configuration")
+
+    def test_check_snapshot_rejects_nested_include_match_exec_without_running_commands(self):
+        ssh.config_dispatch("config-update", self.host)
+        original = self.config.read_text()
+        first = self.directory / "include-first"
+        second = self.directory / "include-second"
+        marker = self.directory / "included-command-must-not-run"
+        first.write_text(f'Include "{second}"\n')
+        second.write_text(f'Match exec "touch {marker}"\n')
+        self.config.write_text(f'Include "{first}"\n' + original)
+        before = {path: path.read_bytes() for path in (self.config, first, second)}
+        with patch.object(ssh, "run_local") as run:
+            self.assertEqual(ssh.check_snapshot(self.host), {"snapshot": ""})
+            run.assert_not_called()
+        self.assertFalse(marker.exists())
+        for path, content in before.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_check_snapshot_rejects_match_exec_in_system_include_graph(self):
+        ssh.config_dispatch("config-update", self.host)
+        included = self.directory / "system-included"
+        marker = self.directory / "system-command-must-not-run"
+        self.system_config.write_text(f'Include "{included}"\n')
+        included.write_text(f'Match exec "touch {marker}"\n')
+        with patch.object(ssh, "run_local") as run:
+            self.assertEqual(ssh.check_snapshot(self.host), {"snapshot": ""})
+            run.assert_not_called()
+        self.assertFalse(marker.exists())
+
+    def test_check_snapshot_preserves_ordinary_include_and_allows_safe_dump(self):
+        ssh.config_dispatch("config-update", self.host)
+        original = self.config.read_text()
+        included = self.directory / "ordinary-include"
+        included.write_text("# normal shared SSH preferences\nHost *\n  ServerAliveInterval 20\n")
+        self.config.write_text(f'Include "{included}"\n' + original)
+        self.system_config.write_text("# isolated system configuration\n")
+        before = {path: path.read_bytes() for path in (self.config, included, self.system_config)}
+        dump = subprocess.CompletedProcess([], 0, "hostname example.invalid\nidentityfile " + str(self.directory / "key") + "\n", "")
+        with patch.object(ssh, "run_local", return_value=dump) as run:
+            result = ssh.check_snapshot(self.host)
+        self.assertRegex(result["snapshot"], r"^[0-9a-f]{64}$")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0][:2], ["ssh", "-G"])
+        for path, content in before.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_check_snapshot_rejects_dynamic_include_before_ssh_dump(self):
+        ssh.config_dispatch("config-update", self.host)
+        original = self.config.read_text()
+        for pattern in ("/temporary/%n/config", "/temporary/${DSHA_INCLUDE}/config"):
+            with self.subTest(pattern=pattern):
+                self.config.write_text(f'Include "{pattern}"\n' + original)
+                with patch.object(ssh, "run_local") as run:
+                    self.assertEqual(ssh.check_snapshot(self.host), {"snapshot": ""})
+                    run.assert_not_called()
+
+    def test_check_snapshot_rejects_unexpanded_identity_or_certificate_paths(self):
+        ssh.config_dispatch("config-update", self.host)
+        for keyword in ("identityfile", "certificatefile"):
+            for suffix in ("%C", "${DSHA_KEY}"):
+                with self.subTest(keyword=keyword, suffix=suffix):
+                    dump = subprocess.CompletedProcess([], 0, f"hostname example.invalid\n{keyword} /temporary/key-{suffix}\n", "")
+                    with patch.object(ssh, "run_local", return_value=dump) as run:
+                        self.assertEqual(ssh.check_snapshot(self.host), {"snapshot": ""})
+                    self.assertEqual(run.call_count, 1)
+
+    def test_check_snapshot_expands_alias_and_port_before_stating_identity(self):
+        ssh.config_dispatch("config-update", self.host)
+        identity = self.directory / ("key-" + self.host["name"] + "-" + str(self.host["port"]))
+        identity.write_bytes(b"temporary identity fixture")
+        template = str(self.directory / "key-%n-%p")
+        dump = subprocess.CompletedProcess([], 0, "hostname example.invalid\nidentityfile " + template + "\n", "")
+        original_revision = ssh.file_revision
+        with patch.object(ssh, "run_local", return_value=dump), \
+                patch.object(ssh, "file_revision", wraps=original_revision) as revision:
+            before = ssh.check_snapshot(self.host)["snapshot"]
+            self.assertRegex(before, r"^[0-9a-f]{64}$")
+            revision.assert_any_call(str(identity))
+            identity.write_bytes(b"replaced temporary identity fixture")
+            after = ssh.check_snapshot(self.host)["snapshot"]
+        self.assertNotEqual(before, after, "expanded actual key path must participate in invalidation")
 
 
 if __name__ == "__main__":

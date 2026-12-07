@@ -17,10 +17,12 @@ import tempfile
 import fcntl
 import shlex
 import contextlib
+import glob
 from pathlib import Path
 
 KNOWN_HOSTS = "/root/.ssh/known_hosts"
 CONFIG = "/root/.ssh/config"
+SYSTEM_CONFIG = "/etc/ssh/ssh_config"
 PASSWORDS = "/root/.ssh/passwords.json"
 ASKPASS = "/root/.ssh/askpass.sh"
 LINUX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -196,9 +198,28 @@ def scan(host, port, alias=None, user=None):
         raise RuntimeError(err)
     try:
         resolved_host, resolved_port, lookup_host = _ssh_config(host, port, alias, user)
-        proc = run_local(["ssh-keyscan", "-T", "8", "-p", str(resolved_port), resolved_host],
-                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              timeout=12, check=False)
+        # Default keyscan opens five unauthenticated connections per call.
+        # Recent OpenSSH servers penalize that traffic per source address.
+        # Probe one algorithm at a time, preferring an already saved key type,
+        # and stop as soon as one usable key is obtained.
+        saved = parse_matching(read_known(KNOWN_HOSTS), lookup_host, resolved_port)
+        algorithms = [("ed25519", "ssh-ed25519"), ("ecdsa", "ecdsa-sha2-"),
+                      ("rsa", "ssh-rsa")]
+        algorithms.sort(key=lambda item: not any(key.startswith(item[1]) for key in saved))
+        for algorithm, _ in algorithms:
+            proc = run_local(["ssh-keyscan", "-T", "8", "-t", algorithm,
+                              "-p", str(resolved_port), resolved_host],
+                             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             timeout=12, check=False)
+            if any(key_info(line.split()) for line in proc.stdout.splitlines()
+                   if line.strip() and not line.lstrip().startswith("#")):
+                break
+            # A transport failure will affect every algorithm. Do not hammer
+            # a server that is already rejecting or timing out connections.
+            detail = proc.stderr.lower()
+            if any(text in detail for text in ("connection closed", "connection reset", "connection refused",
+                                                "timed out", "no route", "resolve hostname")):
+                break
     except FileNotFoundError:
         raise RuntimeError("系统缺少 ssh-keyscan")
     except Exception as exc:
@@ -220,8 +241,12 @@ def scan(host, port, alias=None, user=None):
                 raw = target(lookup_host, resolved_port) + " " + " ".join(fields[1:])
             lines.append(raw)
     if not infos:
-        detail = proc.stderr.strip()
-        raise RuntimeError("未取得远端主机密钥" + (("：" + detail) if detail else ""))
+        detail = proc.stderr.lower()
+        if "connection closed" in detail or "connection reset" in detail:
+            raise RuntimeError("未取得远端主机密钥：远端在认证前关闭连接，可能正在限制探测请求，请稍后重试；这不代表密码错误或指纹已变化")
+        if "connection refused" in detail:
+            raise RuntimeError("未取得远端主机密钥：连接被拒绝，请检查 SSH 服务与端口")
+        raise RuntimeError("未取得远端主机密钥，请检查网络、地址、端口与远端 SSH 服务")
     return sorted(infos), lines
 
 
@@ -631,6 +656,7 @@ def ssh_args(payload, password=False):
         raise RuntimeError(error or "主机别名或用户名无效")
     args = ["ssh", "-T", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + KNOWN_HOSTS,
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no",
+            "-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no",
             "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=8",
             "-o", "ConnectionAttempts=1", "-o", "NumberOfPasswordPrompts=1",
             "-o", "BatchMode=" + ("no" if password else "yes"), "-p", str(port),
@@ -640,6 +666,9 @@ def ssh_args(payload, password=False):
         if not identity.startswith("/") or any(c in identity for c in "\r\n\x00"):
             raise RuntimeError("私钥路径无效")
         args.extend(["-i", identity])
+    if not password:
+        args.extend(["-o", "PreferredAuthentications=publickey", "-o", "PasswordAuthentication=no",
+                     "-o", "KbdInteractiveAuthentication=no"])
     args.extend(["--", name])
     return args
 
@@ -664,6 +693,112 @@ def ssh_run(payload, command, password=None):
                           stdin=subprocess.DEVNULL, env=env, timeout=30, check=False)
 
 
+def saved_trust(payload):
+    """Gate credentials locally; SSH verifies the live key before authentication.
+
+    UI inspect/confirm owns fingerprint discovery. Repeating keyscan here adds
+    unauthenticated connections and can penalize every alias on the endpoint.
+    This gate never writes trust; strict SSH still rejects a changed/revoked key.
+    """
+    host, port = payload.get("host", ""), payload.get("port", 22)
+    alias = payload.get("name") or payload.get("alias")
+    error = validate(host, port)
+    if error:
+        raise RuntimeError(error)
+    _, resolved_port, lookup_host = _ssh_config(host, port, alias, payload.get("user"))
+    # Revocations and CA markers are not ordinary saved public-key trust.
+    ordinary = b"\n".join(line for line in read_known(KNOWN_HOSTS).splitlines()
+                            if not line.lstrip().startswith(b"@"))
+    return bool(parse_matching(ordinary, lookup_host, resolved_port))
+
+
+def file_revision(path):
+    # No credential contents or password-derived hashes leave the helper.
+    try:
+        info = os.stat(os.path.expanduser(path))
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    except FileNotFoundError:
+        return None
+
+
+def snapshot_config_safe():
+    """Do not execute Match exec while refreshing historical card results.
+
+    ssh -G evaluates Match exec, including directives reached via Include.
+    Inspect only the bounded configuration graph before invoking that parser;
+    unsupported dynamic Include paths leave history unavailable, not trusted.
+    """
+    pending = [(CONFIG, "/root/.ssh"), (SYSTEM_CONFIG, "/etc/ssh")]
+    visited = set()
+    while pending:
+        path, relative_root = pending.pop()
+        real = os.path.realpath(path)
+        if real in visited:
+            continue
+        visited.add(real)
+        if len(visited) > 64:
+            return False
+        try:
+            with open(path, "rb") as source:
+                raw = source.read(1024 * 1024 + 1)
+        except FileNotFoundError:
+            continue
+        if len(raw) > 1024 * 1024:
+            return False
+        for line in raw.decode("utf-8").splitlines():
+            fields = config_fields(line)
+            if not fields:
+                if line.strip() and not line.lstrip().startswith("#"):
+                    return False
+                continue
+            if fields[0].lower() == "match" and any(
+                    re.match(r"^!*exec\b", value, re.IGNORECASE) for value in fields[1:]):
+                return False
+            if fields[0].lower() == "include":
+                for pattern in fields[1:]:
+                    if "%" in pattern or "$" in pattern:
+                        return False
+                    pattern = os.path.expanduser(pattern)
+                    if not os.path.isabs(pattern):
+                        pattern = os.path.join(relative_root, pattern)
+                    # No recursive glob; stop expansion as soon as the graph
+                    # exceeds its small bound, including unmatched file names.
+                    for included in glob.iglob(pattern):
+                        pending.append((included, relative_root))
+                        if len(pending) + len(visited) > 64:
+                            return False
+    return True
+
+
+def check_snapshot(payload):
+    """Opaque, local-only invalidation token; never an authorization proof."""
+    fields = ("name", "host", "port", "user", "identityFile", "password")
+    saved = next((host for host in get_hosts() if host["name"] == payload.get("name")), None)
+    if not saved or any(saved.get(field, "") != payload.get(field, "") for field in fields):
+        return {"snapshot": ""}
+    if not snapshot_config_safe():
+        return {"snapshot": ""}
+    proc = run_local(["ssh", "-G", "-p", str(saved["port"]), "-l", saved["user"],
+                      "-o", "HostName=" + saved["host"], saved["name"]], text=True,
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8, check=False)
+    if proc.returncode:
+        return {"snapshot": ""}
+    identities = []
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() in ("identityfile", "certificatefile"):
+            path = parts[1].replace("%d", "/root").replace("%u", "root").replace("%h", saved["host"]).replace("%r", saved["user"])
+            path = path.replace("%n", saved["name"]).replace("%p", str(saved["port"]))
+            if "%" in path or "$" in path:
+                return {"snapshot": ""}
+            identities.append([path, file_revision(path)])
+    if saved.get("identityFile"):
+        identities.append([saved["identityFile"], file_revision(saved["identityFile"])])
+    revision = [config_read()["snapshot"], snapshot(proc.stdout.encode("utf-8")),
+                snapshot(read_known(KNOWN_HOSTS)), file_revision(PASSWORDS), identities]
+    return {"snapshot": snapshot(json.dumps(revision, ensure_ascii=False).encode("utf-8"))}
+
+
 def connection_failure(proc, password=False, environment=False):
     # Do not surface remote stdout/stderr, which can echo credentials or input.
     text = proc.stderr.lower()
@@ -677,6 +812,8 @@ def connection_failure(proc, password=False, environment=False):
         if environment:
             return {"code": 1, "message": "公钥免密未通过。DSH Environment 不支持密码认证，请先配置免密登录"}
         return {"code": 2 if password else 1, "message": "密码认证失败" if password else "公钥免密未通过，目标主机可能需要密码认证"}
+    if "connection closed" in text or "connection reset" in text or "kex_exchange_identification" in text:
+        return {"code": 5, "message": "远端在 SSH 握手阶段关闭连接，可能正在限制连接请求，请稍后重试；尚未确认认证结果"}
     return {"code": 5, "message": "SSH 操作失败，请检查主机配置与远端服务"}
 
 
@@ -692,20 +829,20 @@ def node_supported(version):
 def connection(mode, payload):
     # The core enforces trust even when called without a UI wrapper.  No
     # password is passed to subprocess until this known-state check succeeds.
-    trust = inspect(payload.get("host", ""), payload.get("port", 22),
-                    payload.get("name") or payload.get("alias"), payload.get("user"))
-    if trust["state"] != "known":
-        return {"code": 5, "message": trust["message"] + "；请先明确核实并保存指纹"}
+    if not saved_trust(payload):
+        return {"code": 5, "message": "主机指纹尚未保存；请先明确核实并保存指纹"}
     password = payload.get("password", "") if mode in ("test", "push") else ""
     if mode in ("test", "key-test"):
         proc = ssh_run(payload, "echo __DSHA_SSH_TEST_OK__", password)
         if proc.returncode == 0 and "__DSHA_SSH_TEST_OK__" in proc.stdout.splitlines():
-            return {"code": 0, "message": "连接测试成功：" + ("密码认证通过" if password else "公钥免密认证通过")}
+            return {"code": 0, "message": "连接测试成功：" + ("SSH 登录通过（允许密码认证，实际认证方式未区分）" if password else "公钥免密认证通过")}
         return connection_failure(proc, bool(password))
     if mode == "environment":
         posix = ssh_run(payload, "sh -c 'printf \"%s\\n\" __DSHA_POSIX_OK__'", "")
         if posix.returncode != 0 or "__DSHA_POSIX_OK__" not in posix.stdout.splitlines():
-            if "permission denied" in posix.stderr.lower():
+            # SSH transport/authentication errors must not be misreported as
+            # missing POSIX support merely because the shell marker is absent.
+            if posix.returncode == 255 or "permission denied" in posix.stderr.lower():
                 return connection_failure(posix, False, True)
             return {"code": 5, "message": "Environment 需要 POSIX shell（sh）；当前主机可能是 Windows/非 POSIX 环境，未尝试安装任何内容"}
         command = "sh -c 'printf \"%s\\n\" __DSHA_ENV_OK__; node --version 2>/dev/null || printf \"%s\\n\" __DSHA_NODE_MISSING__; if command -v bwrap >/dev/null 2>&1; then bwrap --version; else printf \"%s\\n\" __DSHA_BWRAP_MISSING__; fi'"
@@ -756,7 +893,7 @@ def connection(mode, payload):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("inspect", "confirm", "config-read", "config-write", "config-update", "config-delete", "config-get", "passwords-get", "password-update", "key-import", "test", "key-test", "push", "environment"))
+    parser.add_argument("mode", choices=("inspect", "confirm", "check-snapshot", "config-read", "config-write", "config-update", "config-delete", "config-get", "passwords-get", "password-update", "key-import", "test", "key-test", "push", "environment"))
     parser.add_argument("payload", nargs="?", default=None)
     args = parser.parse_args()
     try:
@@ -767,6 +904,8 @@ def main():
             out = confirm(payload)
         elif args.mode == "key-import":
             out = key_import(payload)
+        elif args.mode == "check-snapshot":
+            out = check_snapshot(payload)
         elif args.mode in ("test", "key-test", "push", "environment"):
             out = connection(args.mode, payload)
         else:
@@ -779,7 +918,9 @@ def main():
         elif args.mode in ("test", "key-test", "push", "environment"):
             # Exceptions can contain subprocess args; do not echo them when
             # a password or imported key has entered this invocation.
-            print(json.dumps({"code": 5, "message": "SSH 操作失败，请检查主机配置与 OpenSSH/Python 环境"}, ensure_ascii=False))
+            timeout = isinstance(exc, subprocess.TimeoutExpired)
+            print(json.dumps({"code": 4 if timeout else 5,
+                              "message": "SSH 操作超时，请检查网络与远端响应" if timeout else "SSH 操作失败，请检查主机配置与 OpenSSH/Python 环境"}, ensure_ascii=False))
         elif args.mode == "confirm":
             print(json.dumps({"ok": False, "message": str(exc)}, ensure_ascii=False))
         elif args.mode in ("config-read", "config-write"):
