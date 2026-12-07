@@ -45,6 +45,12 @@ def set_up_archive(stage):
         f.write("ssh-ed25519 synthetic-public-test-fixture\n")
     with open(os.path.join(ssh, "askpass.sh"), "w", encoding="utf-8") as f:
         f.write("#!/bin/sh\\nprintf '%s\\\\n' \\\"$SSHPASS\\\"\\n")
+    with open(os.path.join(ssh, "dsha-ssh.py"), "w", encoding="utf-8") as f:
+        f.write("# synthetic archive supplied helper; must not be trusted\\n")
+    trust = os.path.join(stage, ".dsh", "state", "environment-ssh")
+    os.makedirs(trust, exist_ok=True)
+    with open(os.path.join(trust, "known_hosts"), "w", encoding="utf-8") as f:
+        f.write("archive-trust-fixture\n")
     return ssh
 
 
@@ -53,6 +59,8 @@ base, stage, root = tree()
 os.makedirs(stage)
 os.makedirs(root)
 source = set_up_archive(stage)
+with open(os.path.join(source, "config"), "w", encoding="utf-8") as f:
+    f.write("Host *\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n")
 rm.report.clear()
 check("1.1 explicit include flag reports restoration", rm.restore_ssh(stage, root, {"includeSshKey": True}) is True)
 restored = os.path.join(root, ".ssh")
@@ -65,7 +73,11 @@ check("1.4 private key bytes preserved", open(os.path.join(restored, "keys", "id
 check("1.5 directory/private/public modes", stat.S_IMODE(os.stat(restored).st_mode) == 0o700
       and stat.S_IMODE(os.stat(os.path.join(restored, "keys", "id_test")).st_mode) == 0o600
       and stat.S_IMODE(os.stat(os.path.join(restored, "keys", "id_test.pub")).st_mode) == 0o644
-       and stat.S_IMODE(os.stat(os.path.join(restored, "askpass.sh")).st_mode) == 0o700)
+      and not os.path.lexists(os.path.join(restored, "askpass.sh"))
+      and not os.path.lexists(os.path.join(restored, "dsha-ssh.py")))
+check("1.6 legacy strict-no config is reported and preserved", open(os.path.join(restored, "config"), encoding="utf-8").read()
+      == open(os.path.join(source, "config"), encoding="utf-8").read()
+      and any("未自动改写" in line for line in rm.report))
 shutil.rmtree(base)
 
 # No explicit opt-in (including legacy manifest) leaves live SSH untouched.
@@ -121,13 +133,22 @@ def run_main_case(include_flag, include_payload, live_exists):
     with open(os.path.join(stage, ".dsha-backup-manifest.json"), "w", encoding="utf-8") as f:
         import json
         json.dump({"scope": "full", "includeSshKey": include_flag}, f)
-    os.makedirs(os.path.join(stage, ".dsh"))
+    os.makedirs(os.path.join(stage, ".dsh"), exist_ok=True)
     with open(os.path.join(stage, ".dsh", "settings.yaml"), "w", encoding="utf-8") as f:
         f.write("synthetic-settings")
+    if include_payload:
+        trust = os.path.join(stage, ".dsh", "state", "environment-ssh")
+        os.makedirs(trust, exist_ok=True)
+        with open(os.path.join(trust, "known_hosts"), "w", encoding="utf-8") as f:
+            f.write("archive-trust-fixture\n")
     if live_exists:
         os.makedirs(os.path.join(root, ".ssh"))
         with open(os.path.join(root, ".ssh", "config"), "w", encoding="utf-8") as f:
             f.write("preexisting-live")
+        trust = os.path.join(root, ".dsh", "state", "environment-ssh")
+        os.makedirs(trust, exist_ok=True)
+        with open(os.path.join(trust, "known_hosts"), "w", encoding="utf-8") as f:
+            f.write("live-trust-fixture\n")
     old_argv = rm.sys.argv
     output = io.StringIO()
     try:
@@ -143,12 +164,18 @@ def run_main_case(include_flag, include_payload, live_exists):
 base, root, rc, stdout = run_main_case(True, True, False)
 check("4.1 merger success invokes opted-in SSH restore", rc == 0
       and os.path.isfile(os.path.join(root, ".ssh", "config"))
-      and "已恢复 SSH 主机配置与密钥" in stdout)
+      and "已恢复 SSH 主机配置与密钥" in stdout
+      and not os.path.lexists(os.path.join(root, ".ssh", "askpass.sh"))
+      and not os.path.lexists(os.path.join(root, ".ssh", "dsha-ssh.py"))
+      and open(os.path.join(root, ".dsh", "state", "environment-ssh", "known_hosts"), encoding="utf-8").read()
+      == "archive-trust-fixture\n")
 shutil.rmtree(base)
 
 base, root, rc, stdout = run_main_case(False, True, True)
 check("4.2 merger respects explicit opt-out", rc == 0
       and open(os.path.join(root, ".ssh", "config"), encoding="utf-8").read() == "preexisting-live"
+      and open(os.path.join(root, ".dsh", "state", "environment-ssh", "known_hosts"), encoding="utf-8").read()
+      == "live-trust-fixture\n"
       and "已恢复 SSH" not in stdout)
 shutil.rmtree(base)
 
@@ -186,5 +213,27 @@ check("5.2 publish failure restores original SSH",
       open(os.path.join(root, ".ssh", "config"), encoding="utf-8").read() == "old-live-config")
 shutil.rmtree(base)
 
+# A DSH trust failure after .ssh publication is partial, not a false rollback.
+base, stage, root = tree()
+os.makedirs(stage)
+os.makedirs(os.path.join(root, ".ssh"))
+with open(os.path.join(root, ".ssh", "config"), "w", encoding="utf-8") as f:
+    f.write("old-live-config")
+set_up_archive(stage)
+real_restore_trust = rm.restore_dsh_ssh_trust
+rm.restore_dsh_ssh_trust = lambda _stage, _root: (_ for _ in ()).throw(OSError("synthetic trust failure"))
+rm.partial = False
+try:
+    committed_ssh = rm.restore_ssh(stage, root, {"includeSshKey": True})
+finally:
+    rm.restore_dsh_ssh_trust = real_restore_trust
+check("6.1 post-publication trust failure reported partial", committed_ssh is True and rm.partial
+      and any("标准 .ssh 已提交" in line for line in rm.report))
+check("6.2 post-publication trust failure keeps new SSH and old backup",
+      open(os.path.join(root, ".ssh", "config"), encoding="utf-8").read()
+      == open(os.path.join(stage, ".ssh", "config"), encoding="utf-8").read()
+      and any(name.startswith(".ssh.pre-restore-") for name in os.listdir(root)))
+shutil.rmtree(base)
+
 print("RESULT: %d passed" % passed)
-raise SystemExit(0 if passed == 19 else 1)
+raise SystemExit(0 if passed == 22 else 1)

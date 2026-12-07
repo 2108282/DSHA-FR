@@ -41,6 +41,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -59,7 +60,12 @@ public final class ExternalConnectFragment extends Fragment {
     private final AdbManager adbManager = AdbManager.get();
     private SshManager sshManager;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final Map<String, String> sshCheckStatus = new ConcurrentHashMap<>();
+    private boolean sshTrustBusy;
+    private int sshViewGeneration;
+    private androidx.appcompat.app.AlertDialog sshTrustDialog;
+    private final List<androidx.appcompat.app.AlertDialog> sshDialogs = new ArrayList<>();
 
     // 顶部公共组件
     private ModernSegmentedView segProtocol;
@@ -155,6 +161,8 @@ public final class ExternalConnectFragment extends Fragment {
     @Override
     public void onViewCreated(@NonNull View v, @Nullable Bundle savedInstanceState) {
         super.onViewCreated(v, savedInstanceState);
+        sshViewGeneration++;
+        if (executor.isShutdown()) executor = Executors.newSingleThreadExecutor();
         sshManager = SshManager.get(requireContext());
 
         // 拦截系统返回手势
@@ -404,11 +412,12 @@ public final class ExternalConnectFragment extends Fragment {
 
     /** 异步刷新 SSH 状态与主机列表 */
     private void refreshSshAllAsync() {
+        final int generation = sshViewGeneration;
         executor.execute(() -> {
             String pubKey = sshManager.getPublicKey();
             List<SshManager.HostProfile> hosts = sshManager.getSavedHosts();
             mainHandler.post(() -> {
-                if (!isAdded()) return;
+                if (!isCurrentSshView(generation)) return;
                 if (tvSshPubkey != null) {
                     if (TextUtils.isEmpty(pubKey)) {
                         tvSshPubkey.setText("尚未生成本机公钥，点击右侧按钮生成");
@@ -554,7 +563,7 @@ public final class ExternalConnectFragment extends Fragment {
         String host = etSshHost != null ? etSshHost.getText().toString().trim() : "";
         String user = etSshUser != null ? etSshUser.getText().toString().trim() : "root";
         String portStr = etSshPort != null ? etSshPort.getText().toString().trim() : "22";
-        String pwd = etSshPassword != null ? etSshPassword.getText().toString().trim() : "";
+        String pwd = etSshPassword != null ? etSshPassword.getText().toString() : "";
         String keyPath = etSshKey != null ? etSshKey.getText().toString().trim() : "";
         String keyContent = etSshKeyContent != null ? etSshKeyContent.getText().toString().trim() : "";
 
@@ -570,32 +579,66 @@ public final class ExternalConnectFragment extends Fragment {
         }
         int port = 22;
         try {
-            port = Integer.parseInt(portStr);
-        } catch (Throwable ignored) {}
-
-        String identityFile = "";
-        if (!TextUtils.isEmpty(keyContent)) {
-            // 用户在文本框内直接粘贴/输入了私钥
-            identityFile = sshManager.saveCustomPrivateKey(name, keyContent);
-        } else if (pendingImportedKeyBytes != null && pendingImportedKeyBytes.length > 0) {
-            // 用户通过文件选择器导入了私钥
-            identityFile = sshManager.importPrivateKeyFromBytes(name, pendingImportedKeyBytes);
-        } else if (!TextUtils.isEmpty(keyPath)) {
-            // 用户填写的现存路径
-            identityFile = keyPath;
+            port = TextUtils.isEmpty(portStr) ? 22 : Integer.parseInt(portStr);
+        } catch (NumberFormatException invalidPort) {
+            ToastHelper.show(requireContext(), "端口必须为 1–65535 的整数");
+            return;
         }
+        if (port < 1 || port > 65535) {
+            ToastHelper.show(requireContext(), "端口必须为 1–65535 的整数");
+            return;
+        }
+        final SshManager.HostProfile profile = new SshManager.HostProfile(name, host, port, user, "", pwd);
+        // 验证主机字段后再导入私钥，避免无效主机生成托管文件。
+        String validation = SshManager.validateHost(profile);
+        if (!TextUtils.isEmpty(validation)) {
+            ToastHelper.show(requireContext(), validation);
+            return;
+        }
+        final byte[] importedBytes = pendingImportedKeyBytes;
+        final int generation = sshViewGeneration;
+        setSshFormEnabled(false);
+        executor.execute(() -> {
+            String identityFile = "";
+            if (!TextUtils.isEmpty(keyContent)) {
+                // 用户在文本框内直接粘贴/输入了私钥
+                identityFile = sshManager.saveCustomPrivateKey(profile.name, keyContent);
+            } else if (importedBytes != null && importedBytes.length > 0) {
+                // 用户通过文件选择器导入了私钥
+                identityFile = sshManager.importPrivateKeyFromBytes(profile.name, importedBytes);
+            } else if (!TextUtils.isEmpty(keyPath)) {
+                // 用户填写的现存路径
+                identityFile = keyPath;
+            }
+            boolean keyRequired = !TextUtils.isEmpty(keyContent)
+                    || (importedBytes != null && importedBytes.length > 0);
+            profile.identityFile = identityFile;
+            boolean saved = (!keyRequired || !TextUtils.isEmpty(identityFile)) && sshManager.saveHost(profile);
+            mainHandler.post(() -> {
+                if (!isCurrentSshView(generation)) return;
+                setSshFormEnabled(true);
+                if (!saved) {
+                    ToastHelper.show(requireContext(), "保存失败，请检查主机配置、私钥与文件权限；输入已保留");
+                    return;
+                }
+                pendingImportedKeyBytes = null;
+                if (etSshName != null) etSshName.setText("");
+                if (etSshHost != null) etSshHost.setText("");
+                if (etSshPassword != null) etSshPassword.setText("");
+                if (etSshKey != null) etSshKey.setText("");
+                if (etSshKeyContent != null) etSshKeyContent.setText("");
+                sshCheckStatus.remove(profile.name);
+                refreshSshAllAsync();
+                ToastHelper.show(requireContext(), "已保存远程主机：" + profile.name);
+            });
+        });
+    }
 
-        SshManager.HostProfile profile = new SshManager.HostProfile(name, host, port, user, identityFile, pwd);
-        sshManager.saveHost(profile);
-
-        pendingImportedKeyBytes = null;
-        if (etSshName != null) etSshName.setText("");
-        if (etSshHost != null) etSshHost.setText("");
-        if (etSshPassword != null) etSshPassword.setText("");
-        if (etSshKey != null) etSshKey.setText("");
-        if (etSshKeyContent != null) etSshKeyContent.setText("");
-        ToastHelper.show(requireContext(), "已保存远程主机：" + name);
-        renderHostList(sshManager.getSavedHosts());
+    private void setSshFormEnabled(boolean enabled) {
+        for (View field : new View[]{etSshName, etSshHost, etSshUser, etSshPort,
+                etSshPassword, etSshKey, etSshKeyContent, btnSaveHost}) {
+            if (field != null) field.setEnabled(enabled);
+        }
     }
 
     private void renderHostList(List<SshManager.HostProfile> hosts) {
@@ -640,13 +683,21 @@ public final class ExternalConnectFragment extends Fragment {
             tvCmd.setPadding(0, Math.round(2f * density), 0, Math.round(8f * density));
             item.addView(tvCmd);
 
-            // 按钮操作行: [测试连接] [复制命令] [删除]
+            TextView tvStatus = new TextView(ctx);
+            tvStatus.setText(sshCheckStatus.getOrDefault(h.name,
+                    "主机身份及 Environment 尚未检查；密码登录与免密就绪分别检测"));
+            tvStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            tvStatus.setTextColor(ctx.getColor(R.color.text_muted));
+            tvStatus.setPadding(0, 0, 0, Math.round(8f * density));
+            item.addView(tvStatus);
+
+            // 操作分为三行，每行两个等宽按钮，适配窄屏和大字体。
             LinearLayout rowBtns = new LinearLayout(ctx);
             rowBtns.setOrientation(LinearLayout.HORIZONTAL);
             rowBtns.setGravity(Gravity.CENTER_VERTICAL);
 
             int px = Math.round(12f * density);
-            int btnH = Math.round(30f * density);
+            int btnH = Math.round(48f * density);
 
             TextView btnTest = new TextView(ctx);
             btnTest.setText("测试连接");
@@ -655,7 +706,7 @@ public final class ExternalConnectFragment extends Fragment {
             btnTest.setTextColor(ctx.getColor(R.color.accent_on));
             btnTest.setBackgroundResource(R.drawable.m3_btn_primary_expressive);
             btnTest.setGravity(Gravity.CENTER);
-            btnTest.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, btnH));
+            btnTest.setLayoutParams(new LinearLayout.LayoutParams(0, btnH, 1f));
             btnTest.setPadding(px, 0, px, 0);
             btnTest.setClickable(true);
             btnTest.setFocusable(true);
@@ -668,14 +719,19 @@ public final class ExternalConnectFragment extends Fragment {
             btnCopy.setTextColor(ctx.getColor(R.color.primary));
             btnCopy.setBackgroundResource(R.drawable.m3_btn_tonal_small);
             btnCopy.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams lpCopy = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, btnH);
+            LinearLayout.LayoutParams lpCopy = new LinearLayout.LayoutParams(0, btnH, 1f);
             lpCopy.setMarginStart(Math.round(8f * density));
             btnCopy.setLayoutParams(lpCopy);
             btnCopy.setPadding(px, 0, px, 0);
             btnCopy.setClickable(true);
             btnCopy.setFocusable(true);
-            btnCopy.setOnClickListener(x -> copyToClipboard(h.getSshCommand()));
+            btnCopy.setOnClickListener(x -> withTrustedSshHost(h,
+                    () -> copyToClipboard(h.getSshCommand())));
             rowBtns.addView(btnCopy);
+
+            LinearLayout rowManage = new LinearLayout(ctx);
+            rowManage.setOrientation(LinearLayout.HORIZONTAL);
+            rowManage.setPadding(0, Math.round(8f * density), 0, 0);
 
             TextView btnPush = new TextView(ctx);
             btnPush.setText("推送公钥");
@@ -683,23 +739,21 @@ public final class ExternalConnectFragment extends Fragment {
             btnPush.setTextColor(ctx.getColor(R.color.primary));
             btnPush.setBackgroundResource(R.drawable.m3_btn_tonal_small);
             btnPush.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams lpPush = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, btnH);
-            lpPush.setMarginStart(Math.round(8f * density));
+            LinearLayout.LayoutParams lpPush = new LinearLayout.LayoutParams(0, btnH, 1f);
             btnPush.setLayoutParams(lpPush);
             btnPush.setPadding(px, 0, px, 0);
             btnPush.setClickable(true);
             btnPush.setFocusable(true);
             btnPush.setOnClickListener(x -> {
-                if (h.hasPassword()) {
-                    pushKeyToHostAsync(h, null);
-                } else {
-                    showSshPasswordDialog(h);
-                }
+                withTrustedSshHost(h, () -> {
+                    if (h.hasPassword()) {
+                        pushKeyToHostAsync(h, null);
+                    } else {
+                        showSshPasswordDialog(h);
+                    }
+                });
             });
-            rowBtns.addView(btnPush);
-
-            View spacer = new View(ctx);
-            rowBtns.addView(spacer, new LinearLayout.LayoutParams(0, 0, 1f));
+            rowManage.addView(btnPush);
 
             TextView btnDel = new TextView(ctx);
             btnDel.setText("删除");
@@ -707,7 +761,9 @@ public final class ExternalConnectFragment extends Fragment {
             btnDel.setTextColor(ctx.getColor(R.color.err));
             btnDel.setBackgroundResource(R.drawable.bg_btn_danger_small);
             btnDel.setGravity(Gravity.CENTER);
-            btnDel.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, btnH));
+            LinearLayout.LayoutParams lpDelete = new LinearLayout.LayoutParams(0, btnH, 1f);
+            lpDelete.setMarginStart(Math.round(8f * density));
+            btnDel.setLayoutParams(lpDelete);
             btnDel.setPadding(px, 0, px, 0);
             btnDel.setClickable(true);
             btnDel.setFocusable(true);
@@ -716,11 +772,44 @@ public final class ExternalConnectFragment extends Fragment {
                 renderHostList(sshManager.getSavedHosts());
                 ToastHelper.show(ctx, "已删除主机：" + h.name);
             });
-            rowBtns.addView(btnDel);
+            rowManage.addView(btnDel);
 
             item.addView(rowBtns);
+            item.addView(rowManage);
+
+            LinearLayout rowChecks = new LinearLayout(ctx);
+            rowChecks.setOrientation(LinearLayout.HORIZONTAL);
+            rowChecks.setPadding(0, Math.round(8f * density), 0, 0);
+            TextView btnEnvironment = sshSecondaryButton(ctx, "环境检查", btnH, px);
+            btnEnvironment.setOnClickListener(x -> withTrustedSshHost(h,
+                    () -> checkSshEnvironmentAsync(h)));
+            rowChecks.addView(btnEnvironment);
+            TextView btnIdentity = sshSecondaryButton(ctx, "主机身份", btnH, px);
+            LinearLayout.LayoutParams lpIdentity = new LinearLayout.LayoutParams(
+                    0, btnH, 1f);
+            lpIdentity.setMarginStart(Math.round(8f * density));
+            btnIdentity.setLayoutParams(lpIdentity);
+            btnIdentity.setOnClickListener(x -> withTrustedSshHost(h, () ->
+                    showSshDetails("主机身份已信任", h.host + ":" + h.port
+                            + "\n已使用本机保存的主机公钥完成校验。SSH 与 Environment 共用此信任记录。")));
+            rowChecks.addView(btnIdentity);
+            item.addView(rowChecks);
             layoutHosts.addView(item);
         }
+    }
+
+    private TextView sshSecondaryButton(Context ctx, String label, int height, int padding) {
+        TextView button = new TextView(ctx);
+        button.setText(label);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        button.setTextColor(ctx.getColor(R.color.primary));
+        button.setBackgroundResource(R.drawable.m3_btn_tonal_small);
+        button.setGravity(Gravity.CENTER);
+        button.setPadding(padding, 0, padding, 0);
+        button.setLayoutParams(new LinearLayout.LayoutParams(0, height, 1f));
+        button.setClickable(true);
+        button.setFocusable(true);
+        return button;
     }
 
     private void checkUsbAsync(boolean showToast) {
@@ -999,38 +1088,176 @@ public final class ExternalConnectFragment extends Fragment {
         });
     }
 
+    private TextView sshDialogBody(String message) {
+        Context ctx = requireContext();
+        TextView body = new TextView(ctx);
+        int padding = Math.round(8f * ctx.getResources().getDisplayMetrics().density);
+        body.setPadding(padding, padding, padding, padding);
+        body.setText(message);
+        body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        body.setTextColor(ctx.getColor(R.color.text));
+        body.setTextIsSelectable(true);
+        return body;
+    }
+
+    private void showSshDetails(String title, String message) {
+        if (!isAdded() || getView() == null) return;
+        androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(requireContext())
+                .setTitle(title)
+                .setView(sshDialogBody(message))
+                .setPositiveButton("关闭", null)
+                .create();
+        trackSshDialog(dialog);
+        dialog.show();
+    }
+
+    private void trackSshDialog(androidx.appcompat.app.AlertDialog dialog) {
+        sshDialogs.add(dialog);
+        dialog.setOnDismissListener(d -> sshDialogs.remove(dialog));
+    }
+
+    /** No login credentials are sent until the user has verified an unknown/changed host. */
+    private void withTrustedSshHost(SshManager.HostProfile h, Runnable action) {
+        if (!isAdded() || getView() == null || sshTrustBusy || executor.isShutdown()) return;
+        final int generation = sshViewGeneration;
+        sshTrustBusy = true;
+        sshCheckStatus.put(h.name, "正在重新校验主机身份，先前检查结果已失效");
+        refreshSshAllAsync();
+        ToastHelper.show(requireContext(), "正在校验 " + h.name + " 的主机身份…");
+        executor.execute(() -> {
+            SshManager.HostTrust trust = sshManager.inspectHostTrust(h);
+            mainHandler.post(() -> {
+                if (!isCurrentSshView(generation)) return;
+                if ("known".equals(trust.state)) {
+                    sshTrustBusy = false;
+                    sshCheckStatus.put(h.name, "主机身份已校验；Environment 请单独检查");
+                    action.run();
+                    return;
+                }
+                if (!"unknown".equals(trust.state) && !"changed".equals(trust.state)) {
+                    sshTrustBusy = false;
+                    sshCheckStatus.put(h.name, "主机身份校验失败；SSH 与环境状态需要重新检查");
+                    refreshSshAllAsync();
+                    showSshDetails("主机身份校验失败", trust.message);
+                    return;
+                }
+                boolean changed = "changed".equals(trust.state);
+                sshCheckStatus.put(h.name, changed ? "主机身份已变化，等待核实" : "主机身份尚未信任");
+                refreshSshAllAsync();
+                String message = h.name + " · " + h.host + ":" + h.port
+                        + (changed ? "\n\n服务器身份与已保存记录不同。请先确认是否重装系统或更换主机。"
+                                   : "\n\n首次连接，需要先核对服务器身份。")
+                        + (TextUtils.isEmpty(trust.oldFingerprints) ? ""
+                                : "\n\n已保存指纹：\n" + trust.oldFingerprints)
+                        + "\n\n本次指纹：\n" + trust.newFingerprints
+                        + "\n\n请通过可信的服务器控制台核对以上指纹。核对一致后才能确认；仅能收到指纹不代表已验证身份。";
+                androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(requireContext())
+                        .setTitle(changed ? "服务器身份发生变化" : "确认服务器身份")
+                        .setView(sshDialogBody(message))
+                        .setPositiveButton(changed ? "已核对，更新信任" : "已核对，信任并继续", null)
+                        .setNegativeButton("取消", null)
+                        .create();
+                sshTrustDialog = dialog;
+                dialog.setOnDismissListener(d -> {
+                    if (sshTrustDialog != dialog) return;
+                    sshTrustDialog = null;
+                    if (isCurrentSshView(generation)) sshTrustBusy = false;
+                });
+                dialog.show();
+                dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)
+                        .setOnClickListener(v -> {
+                            if (!isCurrentSshView(generation)) return;
+                            // Dismiss notifications may arrive later; only the confirm callback unlocks.
+                            sshTrustDialog = null;
+                            sshTrustBusy = true;
+                            dialog.dismiss();
+                            executor.execute(() -> {
+                                SshManager.TestResult result = sshManager.confirmHostTrust(h, trust);
+                                mainHandler.post(() -> {
+                                    if (!isCurrentSshView(generation)) return;
+                                    sshTrustBusy = false;
+                                    if (result.isSuccess()) {
+                                        sshCheckStatus.put(h.name, "已保存主机身份；Environment 请单独检查");
+                                        action.run();
+                                    } else {
+                                        sshCheckStatus.put(h.name, "信任未保存，需要重新核实主机身份");
+                                        refreshSshAllAsync();
+                                        showSshDetails("保存信任失败", result.message);
+                                    }
+                                });
+                            });
+                        });
+            });
+        });
+    }
+
+    private boolean isCurrentSshView(int generation) {
+        return generation == sshViewGeneration && isAdded() && getView() != null;
+    }
+
+    private void checkSshEnvironmentAsync(SshManager.HostProfile h) {
+        if (!isAdded() || getView() == null) return;
+        final int generation = sshViewGeneration;
+        ToastHelper.show(requireContext(), "正在检查 " + h.name + " 的 Environment 条件…");
+        executor.execute(() -> {
+            SshManager.TestResult result = sshManager.checkEnvironment(h);
+            mainHandler.post(() -> {
+                if (!isCurrentSshView(generation)) return;
+                sshCheckStatus.put(h.name, result.isSuccess()
+                        ? "主机身份已校验；Environment 基础条件通过（详见检查结果）"
+                        : "Environment 检查未通过，请查看身份、认证或运行条件的诊断");
+                refreshSshAllAsync();
+                showSshDetails("Environment 检查 · " + h.name, result.message);
+            });
+        });
+    }
+
     private void pushKeyToHostAsync(SshManager.HostProfile h, String overridePassword) {
+        if (!isAdded() || getView() == null) return;
+        final int generation = sshViewGeneration;
         ToastHelper.show(requireContext(), "正在向 " + h.name + " 推送本机公钥并配对...");
         executor.execute(() -> {
             String res = sshManager.pushPublicKeyToHost(h, overridePassword);
             mainHandler.post(() -> {
-                if (!isAdded()) return;
-                ToastHelper.show(requireContext(), res);
+                if (!isCurrentSshView(generation)) return;
+                showSshDetails("推送公钥 · " + h.name, res);
                 refreshSshAllAsync();
             });
         });
     }
 
     private void testSshConnectionAsync(SshManager.HostProfile h) {
-        if (!isAdded()) return;
+        withTrustedSshHost(h, () -> testTrustedSshConnectionAsync(h));
+    }
+
+    private void testTrustedSshConnectionAsync(SshManager.HostProfile h) {
+        if (!isAdded() || getView() == null) return;
+        final int generation = sshViewGeneration;
         ToastHelper.show(requireContext(), "正在测试与 " + h.name + " 的连接...");
         executor.execute(() -> {
             SshManager.TestResult res = sshManager.testConnection(h, null);
             mainHandler.post(() -> {
-                if (!isAdded()) return;
+                if (!isCurrentSshView(generation)) return;
                 if (res.isSuccess()) {
-                    ToastHelper.show(requireContext(), res.message);
+                    sshCheckStatus.put(h.name, "主机身份已校验；SSH 登录通过，Environment 请单独检查");
+                    refreshSshAllAsync();
+                    showSshDetails("SSH 登录测试通过", res.message);
                 } else if (res.isNeedPassword()) {
+                    sshCheckStatus.put(h.name, "密钥登录未通过；可用密码登录并配置免密");
+                    refreshSshAllAsync();
                     showSshPasswordDialog(h);
                 } else {
-                    ToastHelper.show(requireContext(), res.message);
+                    sshCheckStatus.put(h.name, "SSH 登录未通过；先前就绪状态已失效");
+                    refreshSshAllAsync();
+                    showSshDetails("SSH 登录测试失败", res.message);
                 }
             });
         });
     }
 
     private void showSshPasswordDialog(SshManager.HostProfile h) {
-        if (!isAdded()) return;
+        if (!isAdded() || getView() == null) return;
+        final int generation = sshViewGeneration;
         Context ctx = requireContext();
         float density = ctx.getResources().getDisplayMetrics().density;
 
@@ -1087,39 +1314,46 @@ public final class ExternalConnectFragment extends Fragment {
                 .setNegativeButton("取消", null)
                 .create();
 
+        trackSshDialog(dialog);
         dialog.show();
 
         dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            String password = etPassword.getText().toString().trim();
+            if (!isCurrentSshView(generation)) return;
+            String password = etPassword.getText().toString();
             if (TextUtils.isEmpty(password)) {
                 ToastHelper.show(ctx, "请输入远程主机密码");
                 return;
             }
             dialog.dismiss();
             ToastHelper.show(ctx, "正在验证 " + h.name + " 连接...");
-            executor.execute(() -> {
+            final boolean pushKey = cbPushKey.isChecked();
+            final boolean savePassword = cbSave.isChecked();
+            withTrustedSshHost(h, () -> executor.execute(() -> {
                 SshManager.TestResult res = sshManager.testConnection(h, password);
+                String pushResult = res.isSuccess() && pushKey
+                        ? sshManager.pushPublicKeyToHost(h, password) : "";
+                boolean saved = false;
+                if (res.isSuccess() && savePassword) {
+                    saved = sshManager.savePasswordIfUnchanged(h, password);
+                    if (saved) h.password = password;
+                }
+                final boolean passwordSaved = saved;
                 mainHandler.post(() -> {
-                    if (!isAdded()) return;
+                    if (!isCurrentSshView(generation)) return;
                     if (res.isSuccess()) {
-                        String pushNotice = "";
-                        if (cbPushKey.isChecked()) {
-                            String pushResult = sshManager.pushPublicKeyToHost(h, password);
-                            if (pushResult.contains("成功") || pushResult.contains("已完成") || pushResult.contains("已存在")) {
-                                pushNotice = "，且已完成公钥免密配对！";
-                            }
-                        }
-                        if (cbSave.isChecked()) {
-                            h.password = password;
-                            sshManager.saveHost(h);
-                        }
+                        sshCheckStatus.put(h.name, "SSH 登录通过；Environment 请单独检查免密与运行条件");
                         refreshSshAllAsync();
-                        ToastHelper.show(requireContext(), "连接测试成功！" + (cbSave.isChecked() ? "密码已保存" : "") + pushNotice);
+                        showSshDetails("SSH 登录测试通过", res.message
+                                + (savePassword ? (passwordSaved ? "\n密码已保存。" : "\n密码保存失败，请重试。") : "")
+                                + (pushKey ? "\n" + pushResult : "")
+                                + "\nEnvironment 请使用主机卡片上的检查按钮单独检测。");
                     } else {
-                        ToastHelper.show(requireContext(), res.message);
+                        sshCheckStatus.put(h.name, "SSH 登录未通过；先前就绪状态已失效");
+                        refreshSshAllAsync();
+                        showSshDetails("SSH 登录测试失败", res.message);
                     }
                 });
-            });
+            }));
         });
     }
 
@@ -1319,6 +1553,14 @@ public final class ExternalConnectFragment extends Fragment {
 
     @Override
     public void onDestroyView() {
+        sshViewGeneration++;
+        sshTrustBusy = false;
+        if (sshTrustDialog != null) {
+            sshTrustDialog.dismiss();
+            sshTrustDialog = null;
+        }
+        for (androidx.appcompat.app.AlertDialog dialog : new ArrayList<>(sshDialogs)) dialog.dismiss();
+        sshDialogs.clear();
         super.onDestroyView();
         stopNsdDiscovery();
         syncActivityTitle(false);

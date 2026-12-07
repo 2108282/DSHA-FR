@@ -5,19 +5,24 @@ import android.text.TextUtils;
 import android.util.Base64;
 
 import org.json.JSONObject;
+import org.json.JSONArray;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStreamReader;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * SSH 远程主机与本机密钥管理器：
  * 1. 唯一真实源 (Single Source of Truth)：直接读写容器内物理文件 /data/adb/dsha/rootfs/root/.ssh/config；
  * 2. 密码安全托管：伴生物理文件 /data/adb/dsha/rootfs/root/.ssh/passwords.json (600 权限)；
- * 3. 双轨自适应直连：填了密码走 sshpass 全自动注入，留空走系统 Ed25519 或指定私钥公钥免密；
- * 4. 支持一键推送公钥 (ssh-copy-id) 快速免密绑定。
+ * 3. 密码以 stdin 传给 helper，再通过 SSH_ASKPASS 注入；留空使用公钥免密；
+ * 4. 所有连接先核实主机指纹，使用标准 known_hosts 与严格检查。
  */
 public final class SshManager {
 
@@ -28,6 +33,9 @@ public final class SshManager {
     public static final String CONTAINER_KEYS_DIR = "/root/.ssh/keys";
     public static final String SSH_ASKPASS_PATH = "/data/adb/dsha/rootfs/root/.ssh/askpass.sh";
     public static final String CONTAINER_ASKPASS = "/root/.ssh/askpass.sh";
+    public static final String KNOWN_HOSTS_PATH = "/data/adb/dsha/rootfs/root/.ssh/known_hosts";
+    private static final String HELPER_PATH = "/data/adb/dsha/rootfs/root/.ssh/dsha-ssh.py";
+    private static final String STRICT_OPTIONS = "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no";
 
     private static volatile SshManager sInstance;
     private final Context context;
@@ -67,7 +75,7 @@ public final class SshManager {
             this.port = port <= 0 ? 22 : port;
             this.user = TextUtils.isEmpty(user) ? "root" : user;
             this.identityFile = identityFile != null ? identityFile.trim() : "";
-            this.password = password != null ? password.trim() : "";
+            this.password = password != null ? password : "";
         }
 
         public boolean hasPassword() {
@@ -75,38 +83,88 @@ public final class SshManager {
         }
 
         public String getSshCommand() {
-            StringBuilder sb = new StringBuilder();
-            if (hasPassword()) {
-                sb.append("sshpass -p '").append(password.replace("'", "'\''")).append("' ");
-            }
-            sb.append("ssh ");
-            if (!TextUtils.isEmpty(identityFile)) {
-                sb.append("-i ").append(identityFile).append(" ");
-            }
-            if (port != 22) {
-                sb.append("-p ").append(port).append(" ");
-            }
-            sb.append(user).append("@").append(host);
-            return sb.toString();
+            if (!validateHost(this).isEmpty()) return "";
+            return "ssh " + STRICT_OPTIONS + " -- " + shellQuote(name);
         }
+    }
+
+    /** 不允许配置指令、通配符或 shell 语法，中文别名可正常保存。 */
+    public static String validateHost(HostProfile h) {
+        if (h == null) return "目标主机配置无效";
+        if (!validAlias(h.name)) return "主机别名不得为空或包含空白、通配符与命令字符";
+        if (h.host == null || !h.host.matches("[A-Za-z0-9_.:\\[\\]-]+") || h.host.startsWith("-")) return "主机地址无效";
+        if (h.port < 1 || h.port > 65535) return "端口必须在 1–65535 之间";
+        if (h.user == null || !h.user.matches("[A-Za-z0-9_.-]+") || h.user.startsWith("-")) return "用户名无效";
+        if (h.identityFile != null && (h.identityFile.matches("(?s).*[\\r\\n\\u0000'\"`;$|&<>\\\\].*") || (!h.identityFile.isEmpty() && !h.identityFile.startsWith("/")))) return "私钥路径必须是安全的绝对路径";
+        return "";
+    }
+
+    private static boolean validAlias(String name) {
+        return name != null && !name.isEmpty() && !name.startsWith("-")
+                && !name.matches("(?s).*[\\s\\p{Cntrl}*?!,\\\\/\"'`;$|&<>\\[\\]{}()].*");
+    }
+
+    private static String shellQuote(String value) {
+        return "'" + value.replace("'", "'\\''") + "'";
+    }
+
+    /** 只有 inspect 返回的原始对象可交给 confirm；私有字段不允许 UI 构造候选。 */
+    public static final class HostTrust {
+        public final String state;
+        public final String oldFingerprints;
+        public final String newFingerprints;
+        public final String message;
+        private final JSONObject candidate;
+        private final String profile;
+        private HostTrust(JSONObject data, String profile) {
+            this.state = data.optString("state", "error");
+            this.oldFingerprints = fingerprints(data.optJSONArray("oldFingerprints"));
+            this.newFingerprints = fingerprints(data.optJSONArray("newFingerprints"));
+            this.message = data.optString("message", "主机指纹检查失败");
+            this.candidate = data;
+            this.profile = profile;
+        }
+        private static String fingerprints(JSONArray values) {
+            if (values == null) return "";
+            StringBuilder out = new StringBuilder();
+            for (int i = 0; i < values.length(); i++) {
+                if (out.length() > 0) out.append('\n');
+                out.append(values.optString(i));
+            }
+            return out.toString();
+        }
+    }
+
+    public HostTrust inspectHostTrust(HostProfile host) {
+        String error = validateHost(host);
+        JSONObject response = error.isEmpty() ? invokeHelper("inspect", hostJson(host)) : errorJson(error);
+        return new HostTrust(response, host == null ? "" : hostJson(host).toString());
+    }
+
+    public TestResult confirmHostTrust(HostProfile host, HostTrust trust) {
+        String error = validateHost(host);
+        if (!error.isEmpty()) return new TestResult(TestResult.CODE_FAILED, error);
+        if (trust == null || !("unknown".equals(trust.state) || "changed".equals(trust.state))
+                || !trust.profile.equals(hostJson(host).toString())) return new TestResult(TestResult.CODE_FAILED, "主机或待确认候选已变化，请重新检查指纹");
+        try {
+            JSONObject payload = new JSONObject(trust.candidate.toString());
+            payload.put("host", host.host).put("port", host.port).put("alias", host.name).put("user", host.user);
+            JSONObject out = invokeHelper("confirm", payload);
+            return new TestResult(out.optBoolean("ok", false) ? TestResult.CODE_SUCCESS : TestResult.CODE_FAILED, out.optString("message", "保存主机指纹失败"));
+        } catch (Exception e) { return new TestResult(TestResult.CODE_FAILED, "保存主机指纹失败"); }
     }
 
     private void ensureConfigFileExists() {
         execRoot("mkdir -p " + SSH_KEYS_DIR + " && chmod 700 /data/adb/dsha/rootfs/root/.ssh && chmod 700 " + SSH_KEYS_DIR);
         String check = execRoot("test -f " + SSH_CONFIG_PATH + " && echo 1 || echo 0").trim();
         if (!"1".equals(check)) {
-            String initContent = "# DSHA 外部连接配置文件\nHost *\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n";
-            execRoot("printf '" + initContent + "' > " + SSH_CONFIG_PATH + " && chmod 600 " + SSH_CONFIG_PATH);
+            execRoot("printf '%s\\n' '# DSHA 外部连接配置文件' > " + SSH_CONFIG_PATH + " && chmod 600 " + SSH_CONFIG_PATH);
         }
         String checkPwd = execRoot("test -f " + PASSWORDS_JSON_PATH + " && echo 1 || echo 0").trim();
         if (!"1".equals(checkPwd)) {
             execRoot("echo '{}' > " + PASSWORDS_JSON_PATH + " && chmod 600 " + PASSWORDS_JSON_PATH);
         }
-        // 初始化轻量级原生 SSH_ASKPASS 注入脚本，彻底脱离 PTY / /dev/pts 约束
-        String checkAskpass = execRoot("test -f " + SSH_ASKPASS_PATH + " && echo 1 || echo 0").trim();
-        if (!"1".equals(checkAskpass)) {
-            execRoot("printf '#!/bin/sh\\nprintf \"%%s\\\\n\" \"$SSHPASS\"\\n' > " + SSH_ASKPASS_PATH + " && chmod 700 " + SSH_ASKPASS_PATH);
-        }
+        // 实际连接前由受信 helper 原子覆盖固定 askpass 模板。
     }
 
     /**
@@ -144,68 +202,7 @@ public final class SshManager {
      * 向远程主机推送本机公钥 (自适应兼容 Linux 与 Windows OpenSSH)
      */
     public String pushPublicKeyToHost(HostProfile host, String overridePassword) {
-        if (host == null || TextUtils.isEmpty(host.host)) {
-            return "目标主机配置无效";
-        }
-        String pwd = (overridePassword != null) ? overridePassword.trim() : host.password;
-        if (TextUtils.isEmpty(pwd)) {
-            return "该主机未设置密码，无法自动推送公钥";
-        }
-        if (TextUtils.isEmpty(getPublicKey())) {
-            generateKeyPair();
-        }
-        String pubKey = getPublicKey();
-        if (TextUtils.isEmpty(pubKey)) {
-            return "本地公钥不存在且生成失败";
-        }
-        if (!TextUtils.isEmpty(host.identityFile)) {
-            String customPubPath = host.identityFile.endsWith(".pub") ? host.identityFile : (host.identityFile + ".pub");
-            String customPub = execRoot("cat " + customPubPath + " 2>/dev/null").trim();
-            if (!TextUtils.isEmpty(customPub) && (customPub.startsWith("ssh-") || customPub.startsWith("ecdsa-"))) {
-                pubKey = customPub;
-            }
-        }
-
-        String b64Pwd = Base64.encodeToString(pwd.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-        String b64Key = Base64.encodeToString(pubKey.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-        String user = TextUtils.isEmpty(host.user) ? "root" : host.user;
-        int port = host.port > 0 ? host.port : 22;
-
-        // 阶段 1: 优先尝试 Windows OpenSSH (PowerShell 无侵入写入与管理员 ACL 继承修复)
-        String winCmd = "chroot /data/adb/dsha/rootfs /bin/bash -c '"
-                + "export HOME=/root USER=root PATH=/usr/local/bin:/usr/bin:/bin:$PATH; "
-                + "export SSH_ASKPASS_REQUIRE=force DISPLAY=:0 SSH_ASKPASS=/root/.ssh/askpass.sh; "
-                + "export SSHPASS=$(printf \"%s\" \"" + b64Pwd + "\" | base64 -d); "
-                + "PUB=$(printf \"%s\" \"" + b64Key + "\" | base64 -d); "
-                + "ssh -o BatchMode=no -o ConnectTimeout=8 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p " + port + " " + user + "@" + host.host + " "
-                + "\"powershell -NoProfile -Command \\\"\\$k = '\\$PUB'; \\$u = \\\\\\\"\\$HOME\\\\.ssh\\\\authorized_keys\\\\\\\"; \\$a = 'C:\\\\ProgramData\\\\ssh\\\\administrators_authorized_keys'; New-Item -ItemType Directory -Force -Path \\\\\\\"\\$HOME\\\\.ssh\\\\\\\" | Out-Null; Add-Content -Force -Path \\$u -Value \\$k; Add-Content -Force -Path \\$a -Value \\$k; & icacls.exe \\$a /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null; Write-Output __DSHA_KEY_DEPLOY_OK__\\\"\" 2>&1'";
-
-        String winOut = execRoot(winCmd).trim();
-        if (winOut.contains("__DSHA_KEY_DEPLOY_OK__")) {
-            return "公钥推送成功！目标主机 (Windows) 已完成免密配对";
-        }
-
-        // 阶段 2: 回退至 Linux/Unix 标准 Shell 追加模式
-        String linuxCmd = "chroot /data/adb/dsha/rootfs /bin/bash -c '"
-                + "export HOME=/root USER=root PATH=/usr/local/bin:/usr/bin:/bin:$PATH; "
-                + "export SSH_ASKPASS_REQUIRE=force DISPLAY=:0 SSH_ASKPASS=/root/.ssh/askpass.sh; "
-                + "export SSHPASS=$(printf \"%s\" \"" + b64Pwd + "\" | base64 -d); "
-                + "PUB=$(printf \"%s\" \"" + b64Key + "\" | base64 -d); "
-                + "ssh -o BatchMode=no -o ConnectTimeout=8 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p " + port + " " + user + "@" + host.host + " "
-                + "\"sh -c \\\"mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '\\$PUB' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && echo __DSHA_KEY_DEPLOY_OK__\\\"\" 2>&1'";
-
-        String linuxOut = execRoot(linuxCmd).trim();
-        if (linuxOut.contains("__DSHA_KEY_DEPLOY_OK__")) {
-            return "公钥推送成功！目标主机 (Linux) 已完成免密配对";
-        } else if (linuxOut.contains("Permission denied")) {
-            return "推送失败：密码错误或被远程主机拒绝";
-        } else if (linuxOut.contains("Connection refused")) {
-            return "推送失败：连接被拒绝，请检查主机地址与端口";
-        } else if (linuxOut.contains("timed out")) {
-            return "推送失败：连接超时，请检查主机网络连通性";
-        }
-
-        return linuxOut.isEmpty() ? (winOut.isEmpty() ? "公钥推送完成" : winOut) : linuxOut;
+        return connectionOperation("push", host, overridePassword).message;
     }
 
     /**
@@ -242,270 +239,181 @@ public final class SshManager {
      * @param overridePassword 可选传入的临时密码（若为 null 则使用 host 自身保存的密码或公钥免密）
      */
     public TestResult testConnection(HostProfile host, String overridePassword) {
-        if (host == null || TextUtils.isEmpty(host.host)) {
-            return new TestResult(TestResult.CODE_FAILED, "目标主机配置无效");
-        }
+        return connectionOperation("test", host, overridePassword);
+    }
 
-        String pwd = (overridePassword != null) ? overridePassword.trim() : host.password;
-        boolean hasPwd = !TextUtils.isEmpty(pwd);
+    public TestResult testConnection(HostProfile host) {
+        return testConnection(host, null);
+    }
 
-        StringBuilder sb = new StringBuilder();
-        sb.append("chroot /data/adb/dsha/rootfs /bin/bash -c '");
-        sb.append("export HOME=/root USER=root PATH=/usr/local/bin:/usr/bin:/bin:$PATH; ");
+    public TestResult testKeyConnection(HostProfile host) {
+        return connectionOperation("key-test", host, "");
+    }
 
-        if (hasPwd) {
-            String b64 = Base64.encodeToString(pwd.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-            sb.append("export SSH_ASKPASS_REQUIRE=force DISPLAY=:0 SSH_ASKPASS=/root/.ssh/askpass.sh; ");
-            sb.append("export SSHPASS=$(printf \"%s\" \"").append(b64).append("\" | base64 -d); ");
-            sb.append("ssh -o BatchMode=no -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ");
-        } else {
-            sb.append("ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ");
-        }
+    /** 仅诊断，不安装或修改远程系统。Environment 只支持公钥免密的 POSIX 主机。 */
+    public TestResult checkEnvironment(HostProfile host) {
+        return connectionOperation("environment", host, "");
+    }
 
-        if (!TextUtils.isEmpty(host.identityFile)) {
-            sb.append("-i \"").append(host.identityFile).append("\" ");
-        }
-        if (host.port > 0) {
-            sb.append("-p ").append(host.port).append(" ");
-        }
-        sb.append(TextUtils.isEmpty(host.user) ? "root" : host.user).append("@").append(host.host);
-        sb.append(" \"echo __DSHA_SSH_TEST_OK__\" 2>&1'");
-
-        String out = execRoot(sb.toString()).trim();
-
-        if (out.contains("__DSHA_SSH_TEST_OK__")) {
-            return new TestResult(TestResult.CODE_SUCCESS, "连接测试成功！" + (hasPwd ? "密码验证通过" : "公钥免密认证通过"));
-        }
-
-        if (out.contains("Connection refused")) {
-            return new TestResult(TestResult.CODE_REFUSED, "连接失败：目标端口 " + host.port + " 拒绝连接（SSH 服务可能未开启）");
-        }
-
-        if (out.contains("Connection timed out") || out.contains("Operation timed out") || out.contains("timed out")) {
-            return new TestResult(TestResult.CODE_TIMEOUT, "连接失败：连接超时，请检查主机 IP/端口与网络连通性");
-        }
-
-        if (out.contains("Could not resolve hostname") || out.contains("Name or service not known")) {
-            return new TestResult(TestResult.CODE_FAILED, "连接失败：无法解析目标主机名/IP：" + host.host);
-        }
-
-        if (out.contains("Permission denied")) {
-            if (!hasPwd) {
-                return new TestResult(TestResult.CODE_NEED_PASSWORD, "公钥免密未通过，目标主机需要密码认证");
-            } else {
-                return new TestResult(TestResult.CODE_AUTH_FAILED, "认证失败：登录密码错误或被远程主机拒绝");
-            }
-        }
-
-        return new TestResult(TestResult.CODE_FAILED, "连接失败：" + (out.isEmpty() ? "目标主机未响应" : out));
+    private TestResult connectionOperation(String mode, HostProfile host, String password) {
+        String error = validateHost(host);
+        if (!error.isEmpty()) return new TestResult(TestResult.CODE_FAILED, error);
+        JSONObject payload = hostJson(host);
+        try { payload.put("password", password != null ? password : host.password); }
+        catch (Exception ignored) { return new TestResult(TestResult.CODE_FAILED, "目标主机配置无效"); }
+        JSONObject response = invokeHelper(mode, payload);
+        return new TestResult(response.optInt("code", TestResult.CODE_FAILED), response.optString("message", "SSH 操作失败"));
     }
 
     /**
      * 从物理文件 ~/.ssh/config 全量解析所有已保存的远程主机列表
      */
     public synchronized List<HostProfile> getSavedHosts() {
-        List<HostProfile> list = new ArrayList<>();
-        String content = execRoot("cat " + SSH_CONFIG_PATH + " 2>/dev/null");
-        if (TextUtils.isEmpty(content)) {
-            return list;
+        List<HostProfile> hosts = new ArrayList<>();
+        JSONArray data = invokeHelper("config-get", new JSONObject()).optJSONArray("hosts");
+        if (data == null) return hosts;
+        for (int i = 0; i < data.length(); i++) {
+            JSONObject h = data.optJSONObject(i);
+            if (h == null) continue;
+            hosts.add(new HostProfile(h.optString("name"), h.optString("host"),
+                    h.optInt("port", 22), h.optString("user", "root"),
+                    h.optString("identityFile"), h.optString("password")));
         }
-
-        JSONObject pwdMap = loadPasswordMap();
-        String[] lines = content.split("\n");
-        HostProfile current = null;
-
-        for (String line : lines) {
-            String trimmed = line.trim();
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-                continue;
-            }
-
-            if (trimmed.startsWith("Host ") || trimmed.startsWith("host ")) {
-                String hostPattern = trimmed.substring(5).trim();
-                if ("*".equals(hostPattern)) {
-                    current = null;
-                    continue;
-                }
-                current = new HostProfile(hostPattern, "", 22, "root", null, pwdMap.optString(hostPattern, ""));
-                list.add(current);
-            } else if (current != null) {
-                String[] parts = trimmed.split("\s+", 2);
-                if (parts.length == 2) {
-                    String key = parts[0].toLowerCase();
-                    String val = parts[1].trim();
-                    if ("hostname".equals(key)) {
-                        current.host = val;
-                    } else if ("user".equals(key)) {
-                        current.user = val;
-                    } else if ("port".equals(key)) {
-                        try {
-                            current.port = Integer.parseInt(val);
-                        } catch (Throwable ignored) {}
-                    } else if ("identityfile".equals(key)) {
-                        current.identityFile = val;
-                    }
-                }
-            }
-        }
-        return list;
+        return hosts;
     }
 
     /**
      * 保存或更新远程主机配置 (直接回写物理文件 ~/.ssh/config 与 passwords.json)
      */
-    public synchronized void saveHost(HostProfile host) {
-        if (host == null || TextUtils.isEmpty(host.name) || TextUtils.isEmpty(host.host)) {
-            return;
-        }
-
-        List<HostProfile> hosts = getSavedHosts();
-        boolean found = false;
-        for (int i = 0; i < hosts.size(); i++) {
-            if (hosts.get(i).name.equals(host.name)) {
-                hosts.set(i, host);
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            hosts.add(0, host);
-        }
-        rewriteConfigFile(hosts);
-
-        // 同步密码映射
-        JSONObject pwdMap = loadPasswordMap();
-        try {
-            if (host.hasPassword()) {
-                pwdMap.put(host.name, host.password);
-            } else {
-                pwdMap.remove(host.name);
-            }
-            savePasswordMap(pwdMap);
-        } catch (Throwable ignored) {}
+    public synchronized boolean saveHost(HostProfile host) {
+        if (!validateHost(host).isEmpty()) return false;
+        JSONObject out = invokeHelper("config-update", hostJsonWithPassword(host));
+        return out.optBoolean("ok", false);
     }
 
-    /**
-     * 物理删除一个远程主机配置 (从 ~/.ssh/config 与 passwords.json 中彻底抹除，并清理专属私钥)
-     */
-    public synchronized void deleteHost(String hostName) {
-        if (TextUtils.isEmpty(hostName)) return;
-        List<HostProfile> hosts = getSavedHosts();
-        String keyToDelete = null;
-        for (int i = 0; i < hosts.size(); i++) {
-            if (hosts.get(i).name.equals(hostName)) {
-                keyToDelete = hosts.get(i).identityFile;
-                hosts.remove(i);
-                break;
+    /** 密码测试在后台执行后，仅在原主机快照仍存在且未修改时写回。 */
+    public synchronized boolean savePasswordIfUnchanged(HostProfile expected, String password) {
+        if (!validateHost(expected).isEmpty()) return false;
+        for (HostProfile current : getSavedHosts()) {
+            if (Objects.equals(current.name, expected.name)
+                    && Objects.equals(current.host, expected.host) && current.port == expected.port
+                    && Objects.equals(current.user, expected.user)
+                    && Objects.equals(current.identityFile, expected.identityFile)
+                    && Objects.equals(current.password, expected.password)) {
+                JSONObject request = hostJsonWithPassword(expected);
+                try { request.put("newPassword", password == null ? "" : password); }
+                catch (Exception ignored) { return false; }
+                return invokeHelper("password-update", request).optBoolean("ok", false);
             }
         }
-        rewriteConfigFile(hosts);
+        return false;
+    }
 
-        JSONObject pwdMap = loadPasswordMap();
-        pwdMap.remove(hostName);
-        savePasswordMap(pwdMap);
-
-        // 如果该主机使用的是专属托管私钥 (位于 CONTAINER_KEYS_DIR)，同步删除物理文件及关联公钥
-        if (!TextUtils.isEmpty(keyToDelete) && keyToDelete.startsWith(CONTAINER_KEYS_DIR)) {
-            String cmd = "chroot /data/adb/dsha/rootfs /bin/bash -c '"
-                    + "export PATH=/usr/local/bin:/usr/bin:/bin:$PATH; "
-                    + "rm -f \"" + keyToDelete + "\" \"" + keyToDelete + ".pub\"' 2>&1";
-            execRoot(cmd);
-        }
+    public synchronized void deleteHost(String hostName) {
+        if (!validAlias(hostName)) return;
+        JSONObject request = new JSONObject();
+        try { request.put("name", hostName); }
+        catch (Exception ignored) { return; }
+        invokeHelper("config-delete", request);
     }
 
     /**
      * 生成安全的主机私钥文件名
      */
     public static String getSafeKeyFileName(String hostName) {
-        if (TextUtils.isEmpty(hostName)) {
-            return "id_custom_" + System.currentTimeMillis();
-        }
-        String safe = hostName.trim().replaceAll("[^a-zA-Z0-9_\\-]", "_");
-        if (safe.isEmpty()) {
-            safe = "custom_" + System.currentTimeMillis();
-        }
-        return "id_" + safe;
+        // Hash the full Unicode alias to avoid two Chinese names overwriting
+        // each other's managed private key after ASCII sanitisation.
+        String name = hostName == null ? "" : hostName;
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(name.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder("id_");
+            for (byte b : digest) hex.append(String.format(java.util.Locale.ROOT, "%02x", b & 255));
+            return hex.toString();
+        } catch (Exception ignored) { return "id_" + java.util.UUID.randomUUID().toString(); }
     }
 
-    /**
-     * 将第三方私钥文本安全落盘至容器内 /root/.ssh/keys/ 目录，赋予严格的 600 权限
-     * @return 容器内的绝对路径 (例如 /root/.ssh/keys/id_aliyun)
-     */
+    /** 私钥只经 stdin 传入；helper 原子落盘，不在 argv 中暴露密钥内容。 */
     public synchronized String saveCustomPrivateKey(String hostName, String keyContent) {
         if (TextUtils.isEmpty(keyContent)) return "";
-        String fileName = getSafeKeyFileName(hostName);
-        String containerTarget = CONTAINER_KEYS_DIR + "/" + fileName;
-
-        String normalized = keyContent.trim() + "\n";
-        String b64 = Base64.encodeToString(normalized.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-
-        // 统一在 chroot 原生 Linux 环境内完成目录创建、base64解码写入与权限修正，确保 Magisk/KernelSU 零差异
-        String cmd = "chroot /data/adb/dsha/rootfs /bin/bash -c '"
-                + "export HOME=/root USER=root PATH=/usr/local/bin:/usr/bin:/bin:$PATH; "
-                + "mkdir -p /root/.ssh/keys && chmod 700 /root/.ssh && chmod 700 /root/.ssh/keys; "
-                + "printf \"%s\" \"" + b64 + "\" | base64 -d > \"" + containerTarget + "\" && chmod 600 \"" + containerTarget + "\"; "
-                + "ssh-keygen -y -f \"" + containerTarget + "\" > \"" + containerTarget + ".pub\" 2>/dev/null && chmod 644 \"" + containerTarget + ".pub\" 2>/dev/null || true' 2>&1";
-        execRoot(cmd);
-
-        return containerTarget;
+        return importPrivateKeyFromBytes(hostName, (keyContent.trim() + "\n").getBytes(StandardCharsets.UTF_8));
     }
 
-    /**
-     * 将选择的文件字节流安全落盘至容器内 /root/.ssh/keys/ 目录，赋予严格的 600 权限
-     * @return 容器内的绝对路径 (例如 /root/.ssh/keys/id_aliyun)
-     */
     public synchronized String importPrivateKeyFromBytes(String hostName, byte[] keyBytes) {
-        if (keyBytes == null || keyBytes.length == 0) return "";
-        String fileName = getSafeKeyFileName(hostName);
-        String containerTarget = CONTAINER_KEYS_DIR + "/" + fileName;
-
-        String b64 = Base64.encodeToString(keyBytes, Base64.NO_WRAP);
-
-        String cmd = "chroot /data/adb/dsha/rootfs /bin/bash -c '"
-                + "export HOME=/root USER=root PATH=/usr/local/bin:/usr/bin:/bin:$PATH; "
-                + "mkdir -p /root/.ssh/keys && chmod 700 /root/.ssh && chmod 700 /root/.ssh/keys; "
-                + "printf \"%s\" \"" + b64 + "\" | base64 -d > \"" + containerTarget + "\" && chmod 600 \"" + containerTarget + "\"; "
-                + "ssh-keygen -y -f \"" + containerTarget + "\" > \"" + containerTarget + ".pub\" 2>/dev/null && chmod 644 \"" + containerTarget + ".pub\" 2>/dev/null || true' 2>&1";
-        execRoot(cmd);
-
-        return containerTarget;
-    }
-
-    private JSONObject loadPasswordMap() {
-        String jsonStr = execRoot("cat " + PASSWORDS_JSON_PATH + " 2>/dev/null").trim();
+        if (!validAlias(hostName) || keyBytes == null || keyBytes.length == 0) return "";
+        JSONObject payload = new JSONObject();
         try {
-            if (!TextUtils.isEmpty(jsonStr) && jsonStr.startsWith("{")) {
-                return new JSONObject(jsonStr);
-            }
-        } catch (Throwable ignored) {}
-        return new JSONObject();
+            payload.put("name", hostName).put("fileName", getSafeKeyFileName(hostName))
+                    .put("key", Base64.encodeToString(keyBytes, Base64.NO_WRAP));
+        } catch (Exception ignored) { return ""; }
+        return invokeHelper("key-import", payload).optString("path", "");
     }
 
-    private void savePasswordMap(JSONObject map) {
-        String safeContent = (map != null ? map.toString() : "{}").replace("'", "'\''");
-        execRoot("printf '%s' '" + safeContent + "' > " + PASSWORDS_JSON_PATH + " && chmod 600 " + PASSWORDS_JSON_PATH);
+    private static JSONObject hostJson(HostProfile host) {
+        JSONObject value = new JSONObject();
+        if (host != null) try {
+            value.put("name", host.name).put("alias", host.name).put("host", host.host)
+                    .put("port", host.port).put("user", host.user)
+                    .put("identityFile", host.identityFile == null ? "" : host.identityFile);
+        } catch (Exception ignored) { }
+        return value;
     }
 
-    private synchronized void rewriteConfigFile(List<HostProfile> hosts) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("# DSHA 外部连接配置文件\n");
-        sb.append("Host *\n");
-        sb.append("    StrictHostKeyChecking no\n");
-        sb.append("    UserKnownHostsFile /dev/null\n\n");
+    private static JSONObject hostJsonWithPassword(HostProfile host) {
+        JSONObject value = hostJson(host);
+        try { value.put("password", host.password == null ? "" : host.password); }
+        catch (Exception ignored) { }
+        return value;
+    }
 
-        for (HostProfile h : hosts) {
-            sb.append("Host ").append(h.name).append("\n");
-            sb.append("    HostName ").append(h.host).append("\n");
-            sb.append("    User ").append(h.user).append("\n");
-            sb.append("    Port ").append(h.port).append("\n");
-            if (!TextUtils.isEmpty(h.identityFile)) {
-                sb.append("    IdentityFile ").append(h.identityFile).append("\n");
+    private static JSONObject errorJson(String message) {
+        JSONObject value = new JSONObject();
+        try { value.put("state", "error").put("ok", false).put("message", message); }
+        catch (Exception ignored) { }
+        return value;
+    }
+
+    /** 所有可变用户数据通过 stdin 进入 Python，密码不出现在 su/chroot argv。 */
+    private synchronized JSONObject invokeHelper(String mode, JSONObject payload) {
+        Process process = null;
+        try {
+            byte[] trusted;
+            try (InputStream input = context.getAssets().open("dsha-ssh.py")) {
+                trusted = readBytes(input);
             }
-            sb.append("\n");
+            String encoded = Base64.encodeToString(trusted, Base64.NO_WRAP);
+            // APK asset 是唯一执行脚本来源，不能执行备份恢复出来的任意脚本。
+            String deploy = "mkdir -p " + SSH_KEYS_DIR + " && chmod 700 " + SSH_KEYS_DIR
+                    + " /data/adb/dsha/rootfs/root/.ssh && stage=$(mktemp /data/adb/dsha/rootfs/root/.ssh/.dsha-ssh-XXXXXX)"
+                    + " && printf '%s' " + shellQuote(encoded) + " | base64 -d > \"$stage\""
+                    + " && chmod 700 \"$stage\" && mv -f \"$stage\" " + HELPER_PATH
+                    + " && chroot /data/adb/dsha/rootfs /usr/bin/python3 /root/.ssh/dsha-ssh.py " + shellQuote(mode);
+            process = new ProcessBuilder("su", "-c", deploy).redirectErrorStream(true).start();
+            try (OutputStream input = process.getOutputStream()) {
+                input.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+                input.write('\n');
+            }
+            String output;
+            try (InputStream stream = process.getInputStream()) {
+                output = new String(readBytes(stream), StandardCharsets.UTF_8).trim();
+            }
+            process.waitFor();
+            // Never echo raw stderr or malformed helper output: it could include
+            // terminal banners, remote commands or confidential user input.
+            if (output.startsWith("{")) return new JSONObject(output);
+            return errorJson("SSH 工具执行失败，请检查 Root 与 Python/OpenSSH 是否可用");
+        } catch (Exception e) {
+            return errorJson("SSH 工具不可用，请检查 Root 与容器运行状态");
+        } finally {
+            if (process != null) process.destroy();
         }
+    }
 
-        String safeContent = sb.toString();
-        execRoot("printf '" + safeContent + "' > " + SSH_CONFIG_PATH + " && chmod 600 " + SSH_CONFIG_PATH);
+    private static byte[] readBytes(InputStream input) throws java.io.IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int count;
+        while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+        return output.toByteArray();
     }
 
     public String execRoot(String cmd) {

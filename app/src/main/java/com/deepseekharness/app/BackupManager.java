@@ -337,17 +337,23 @@ public final class BackupManager {
                 }
             }
         }
+        if (includeSshKey && scope != BackupScope.FULL) {
+            sb.append("[ -f .dsh/state/environment-ssh/known_hosts ] && set -- \"$@\" .dsh/state/environment-ssh/known_hosts\n");
+        }
         if (includeSshKey) {
             sb.append("[ -d .ssh ] && set -- \"$@\" .ssh\n");
         }
         sb.append("[ -f .dsha-backup-manifest.json ] && set -- \"$@\" .dsha-backup-manifest.json\n")
           .append("[ $# -gt 0 ] || { echo NOTHING_TO_PACK; exit 1; }\n");
 
-        if (includeApiKey) {
-            sb.append("tar -czf .dsha-backup.tar.gz --ignore-failed-read \"$@\" || { echo TAR_FAIL; exit 1; }\n");
-        } else {
-            sb.append("tar -czf .dsha-backup.tar.gz --exclude='.env' --exclude='*/.env' --exclude='*.env' --ignore-failed-read \"$@\" || { echo TAR_FAIL; exit 1; }\n");
+        sb.append("tar -czf .dsha-backup.tar.gz --exclude='.ssh/askpass.sh' --exclude='.ssh/dsha-ssh.py' ");
+        if (!includeSshKey) {
+            sb.append("--exclude='.dsh/state/environment-ssh/known_hosts' ");
         }
+        if (!includeApiKey) {
+            sb.append("--exclude='.env' --exclude='*/.env' --exclude='*.env' ");
+        }
+        sb.append("--ignore-failed-read \"$@\" || { echo TAR_FAIL; exit 1; }\n");
         sb.append("rm -rf .dsha-workspaces .dsha-tools .dsha-backup-manifest.json\n")
           .append("test -s .dsha-backup.tar.gz || { echo EMPTY; exit 1; }\n")
           .append("CNT=$(tar -tzf .dsha-backup.tar.gz 2>/dev/null | wc -l)\n")

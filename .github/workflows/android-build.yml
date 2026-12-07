@@ -70,6 +70,13 @@ jobs:
       - name: 验证 WebView 麦克风来源策略
         run: ./gradlew :app:testWebMicrophone --stacktrace
 
+      - name: 验证 SSH 信任与备份恢复
+        run: |
+          python3 tools/test-ssh-trust.py
+          python3 tools/test-ssh-ui.py
+          python3 tools/test-restore-merge-ssh.py
+          python3 tools/test-dialog-layout.py
+
       - name: 执行 Release 编译打包 (:app:assembleStandardRelease)
         run: |
           if ! ./gradlew :app:assembleStandardRelease --stacktrace > /tmp/build_all.log 2>&1; then

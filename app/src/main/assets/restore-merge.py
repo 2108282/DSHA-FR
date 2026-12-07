@@ -332,7 +332,61 @@ def _copy_candidate_to_parent(src, root, alpha=False):
         raise
 
 
-def restore_dsh(stage, root, alpha=False):
+SSH_TRUST_REL = os.path.join("state", "environment-ssh", "known_hosts")
+
+
+def _prepare_ssh_trust_parent(dsh_dir):
+    """Create an ordinary candidate path without following archive symlinks."""
+    parent = dsh_dir
+    for component in ("state", "environment-ssh"):
+        parent = os.path.join(parent, component)
+        if os.path.islink(parent) or (os.path.lexists(parent) and not os.path.isdir(parent)):
+            if os.path.isdir(parent) and not os.path.islink(parent):
+                shutil.rmtree(parent)
+            else:
+                os.unlink(parent)
+        os.makedirs(parent, exist_ok=True)
+    return parent
+
+
+def _validate_ssh_trust_parent(dsh_dir):
+    """Reject a live trust path whose ancestors redirect outside .dsh."""
+    if os.path.islink(dsh_dir):
+        raise ValueError("DSH 主目录是软链，已拒绝恢复 SSH known_hosts")
+    parent = dsh_dir
+    for component in ("state", "environment-ssh"):
+        parent = os.path.join(parent, component)
+        if os.path.islink(parent):
+            raise ValueError("DSH SSH known_hosts 父目录是软链，已拒绝恢复")
+        if os.path.lexists(parent) and not os.path.isdir(parent):
+            raise ValueError("DSH SSH known_hosts 父路径不是目录，已拒绝恢复")
+
+
+def preserve_ssh_trust(candidate, root, include_ssh=False):
+    """Keep existing DSH trust; import archive trust only with explicit consent."""
+    rel = SSH_TRUST_REL
+    _prepare_ssh_trust_parent(candidate)
+    _validate_ssh_trust_parent(os.path.join(root, ".dsh"))
+    staged = os.path.join(candidate, rel)
+    live = os.path.join(root, ".dsh", rel)
+    staged_is_file = os.path.isfile(staged) and not os.path.islink(staged)
+    preserve_live = not include_ssh or not staged_is_file
+    if preserve_live:
+        if os.path.lexists(staged):
+            if os.path.isdir(staged) and not os.path.islink(staged):
+                shutil.rmtree(staged)
+            else:
+                os.unlink(staged)
+    if preserve_live and os.path.lexists(live):
+        if os.path.islink(live) or not os.path.isfile(live):
+            raise ValueError("现有 DSH SSH known_hosts 不是普通文件，已拒绝覆盖")
+        os.makedirs(os.path.dirname(staged), exist_ok=True)
+        shutil.copy2(live, staged)
+    if os.path.isfile(staged) and not os.path.islink(staged):
+        os.chmod(staged, 0o600)
+
+
+def restore_dsh(stage, root, alpha=False, include_ssh=False):
     global partial, retain_stage, restore_committed
     src = find_dsh_dir(stage)
     if src is None:
@@ -346,6 +400,7 @@ def restore_dsh(stage, root, alpha=False):
         # 最终 rename 必须发生在 root 下；直接从 stage move 会把解压暂存目录
         # 变成半消费状态，且跨文件系统时会退化为非原子复制。
         staged, quarantine = _copy_candidate_to_parent(src, root, alpha=alpha)
+        preserve_ssh_trust(staged, root, include_ssh)
         if quarantine:
             say("· Alpha 已隔离旧 web profile/plugin/bundle 到 %s，未激活旧 patch"
                 % os.path.basename(quarantine))
@@ -829,15 +884,65 @@ def _validate_ssh_source(src):
     return True
 
 
-def restore_ssh(stage, root, manifest):
+def restore_dsh_ssh_trust(stage, root):
+    """Restore DSH's separate known_hosts file for explicitly opted-in partial backups."""
+    src_dsh = find_dsh_dir(stage)
+    src = os.path.join(src_dsh, SSH_TRUST_REL) if src_dsh else ""
+    if not src or not os.path.lexists(src):
+        return False
+    _validate_ssh_trust_parent(src_dsh)
+    if os.path.islink(src) or not os.path.isfile(src):
+        raise ValueError("归档中的 DSH SSH known_hosts 不是普通文件")
+    dst = os.path.join(root, ".dsh", SSH_TRUST_REL)
+    if os.path.lexists(dst) and (os.path.islink(dst) or not os.path.isfile(dst)):
+        raise ValueError("现有 DSH SSH known_hosts 不是普通文件，已拒绝覆盖")
+    _validate_ssh_trust_parent(os.path.join(root, ".dsh"))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    temp = dst + ".restore-stage-%s-%s" % (TS, os.getpid())
+    if os.path.lexists(temp):
+        raise ValueError("DSH SSH known_hosts 暂存文件已存在，拒绝覆盖")
+    backup = None
+    try:
+        with open(src, "rb") as sf, open(temp, "xb") as tf:
+            shutil.copyfileobj(sf, tf)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.chmod(temp, 0o600)
+        backup = move_aside(dst)
+        try:
+            os.rename(temp, dst)
+        except BaseException:
+            if backup:
+                _restore_backup_at_path(backup, dst)
+            raise
+        say("· 已恢复 DSH SSH known_hosts（权限 600）"
+            + ("；原文件保留在 " + os.path.basename(backup) if backup else ""))
+        return True
+    except BaseException:
+        if backup and not os.path.lexists(dst):
+            _restore_backup_at_path(backup, dst)
+        if os.path.lexists(temp):
+            os.unlink(temp)
+        raise
+
+
+def restore_ssh(stage, root, manifest, full_restore=False):
     """Restore explicitly opted-in SSH data transactionally, preserving old keys."""
+    global partial, retain_stage
     if not isinstance(manifest, dict) or manifest.get("includeSshKey") is not True:
         return False
     src = os.path.join(stage, ".ssh")
     dst = os.path.join(root, ".ssh")
     temp = os.path.join(root, ".ssh.restore-stage-%s-%s" % (TS, os.getpid()))
     if not os.path.lexists(src):
-        raise ValueError("清单声明包含 SSH，但归档中缺少 .ssh")
+        src_dsh = find_dsh_dir(stage)
+        trust_src = os.path.join(src_dsh, SSH_TRUST_REL) if src_dsh else ""
+        if trust_src and os.path.isfile(trust_src) and not os.path.islink(trust_src):
+            if not full_restore:
+                restore_dsh_ssh_trust(stage, root)
+            say("· 备份只包含 DSH SSH known_hosts，没有标准 .ssh 目录")
+            return True
+        raise ValueError("清单声明包含 SSH，但归档中缺少 .ssh 与 DSH known_hosts")
     _validate_ssh_source(src)
     if os.path.lexists(dst) and (os.path.islink(dst) or not os.path.isdir(dst)):
         raise ValueError("现有 .ssh 不是独立目录，已拒绝覆盖")
@@ -845,13 +950,15 @@ def restore_ssh(stage, root, manifest):
         raise ValueError("SSH 暂存目录已存在，拒绝覆盖")
 
     backup = None
+    ssh_committed = False
     try:
-        shutil.copytree(src, temp, symlinks=False)
+        shutil.copytree(src, temp, symlinks=False,
+                        ignore=shutil.ignore_patterns("askpass.sh", "dsha-ssh.py"))
         for base, dirs, files in os.walk(temp):
             os.chmod(base, 0o700)
             for name in files:
                 path = os.path.join(base, name)
-                mode = 0o644 if name.endswith(".pub") else 0o700 if name == "askpass.sh" else 0o600
+                mode = 0o644 if name.endswith(".pub") else 0o600
                 os.chmod(path, mode)
         validate_temp = os.path.isdir(temp) and not os.path.islink(temp)
         if not validate_temp:
@@ -863,10 +970,28 @@ def restore_ssh(stage, root, manifest):
             if backup:
                 _restore_backup_at_path(backup, dst)
             raise
-        say("· 已恢复 SSH 主机配置与密钥，权限已收紧为目录 700、私钥 600、公钥 644"
+        ssh_committed = True
+        say("· 已恢复 SSH 主机配置与密钥，归档 askpass.sh / dsha-ssh.py 已丢弃，权限已收紧为目录 700、私钥 600、公钥 644"
             + ("；原 .ssh 保留在 " + os.path.basename(backup) if backup else ""))
+        if not full_restore:
+            restore_dsh_ssh_trust(stage, root)
+        config = os.path.join(dst, "config")
+        if os.path.isfile(config):
+            with open(config, "r", encoding="utf-8", errors="replace") as fh:
+                legacy = any(("stricthostkeychecking no" in line.lower()
+                              or "userknownhostsfile /dev/null" in line.lower())
+                             for line in fh)
+            if legacy:
+                say("· SSH 配置仍含旧版 StrictHostKeyChecking no / UserKnownHostsFile /dev/null；未自动改写，请用户检查")
         return True
     except BaseException as e:
+        if ssh_committed:
+            partial = True
+            retain_stage = True
+            say("· 标准 .ssh 已提交，但 DSH SSH known_hosts 或配置诊断失败；原 .ssh 备份仍保留：%s" % e)
+            if isinstance(e, KeyboardInterrupt):
+                raise
+            return True
         if backup and not os.path.lexists(dst):
             if not _restore_backup_at_path(backup, dst):
                 raise OSError("SSH 发布失败；原数据仍保留在 %s；原因：%s"
@@ -1449,7 +1574,8 @@ def main():
             fix_profiles(root, landed)
             ok_dsh = ok_dsh or bool(landed)
     else:
-        ok_dsh = restore_dsh(stage, root, alpha=alpha)
+        ok_dsh = restore_dsh(stage, root, alpha=alpha,
+                             include_ssh=bool(man and man.get("includeSshKey") is True))
         if ok_dsh:
             restore_env(stage, root, workdir)
             if alpha:
@@ -1478,7 +1604,7 @@ def main():
     if man and man.get("includeSshKey") is True:
         if ok_dsh:
             try:
-                restore_ssh(stage, root, man)
+                restore_ssh(stage, root, man, full_restore=(scope == "full"))
             except BaseException as e:
                 partial = True
                 retain_stage = True
