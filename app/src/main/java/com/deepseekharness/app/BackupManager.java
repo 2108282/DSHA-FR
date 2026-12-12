@@ -74,7 +74,8 @@ public final class BackupManager {
                 }
                 boolean isKsu = "ksu_chroot".equals(c.proot().runtime().id());
                 // 1. rootfs 内打包 + 验证条目数并直接就地输出
-                String out = c.proot().execChecked(buildTarScript(scope, includeApiKey, c.config().getApiKey(), includeSshKey));
+                String dshVersion = c.proot().execAndRead("dsh --version 2>/dev/null || true", 3000);
+                String out = c.proot().execChecked(buildTarScript(scope, includeApiKey, c.config().getApiKey(), includeSshKey, dshVersion));
 
                 int entries = parseEntries(out);
                 if (entries <= 0) {
@@ -148,16 +149,22 @@ public final class BackupManager {
         }
     }
 
-    private static String manifestJson(int scope, boolean includeApiKey, boolean includeSshKey) {
+    private static String coreVersion(String output) {
+        String version = output == null ? "" : output.trim();
+        return version.matches("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?")
+                ? version : "unknown";
+    }
+
+    private static String manifestJson(int scope, boolean includeApiKey, boolean includeSshKey, String dshVersion) {
         return "{\"formatVersion\":1,\"scope\":\"" + BackupScope.id(scope)
                 + "\",\"includeApiKey\":" + includeApiKey
                 + ",\"includeSshKey\":" + includeSshKey
-                + ",\"appVersion\":\"1.2.0-native\",\"dshVersion\":\"0.1.5-rc.2\","
+                + ",\"appVersion\":\"" + BuildConfig.VERSION_NAME + "\",\"dshVersion\":\"" + coreVersion(dshVersion) + "\","
                 + "\"createdAt\":\"" + new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(new Date())
                 + "\"}";
     }
 
-    private static String buildTarScript(int scope, boolean includeApiKey, String apiKey, boolean includeSshKey) {
+    private static String buildTarScript(int scope, boolean includeApiKey, String apiKey, boolean includeSshKey, String dshVersion) {
         String[] paths = BackupScope.dshPaths(scope);
         String prefix = BackupScope.fileNamePrefix(scope);
         String latestName = prefix + "latest.tar.gz";
@@ -168,7 +175,7 @@ public final class BackupManager {
           .append("[ -d .dsh ] || { echo NO_DSH_DIR; exit 1; }\n");
 
         // 写入 manifest 文件
-        sb.append("printf '%s' '").append(manifestJson(scope, includeApiKey, includeSshKey)).append("' > /root/.dsha-backup-manifest.json\n");
+        sb.append("printf '%s' ").append(ShellQuote.arg(manifestJson(scope, includeApiKey, includeSshKey, dshVersion))).append(" > /root/.dsha-backup-manifest.json\n");
 
         if (includeApiKey && apiKey != null && !apiKey.trim().isEmpty()) {
             sb.append("mkdir -p /root/.dsh\n")

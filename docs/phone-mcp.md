@@ -1,6 +1,6 @@
 # 手机操作 MCP：功能与扩展契约
 
-适用源码版本：0.2.2-rc.3-phone-tasks-1 / versionCode 161。安装该版本APK并重新连接phone MCP后才生效；旧APK不会因Node指南更新自动获得新工具。
+适用源码版本：0.3.0-alpha.1-u1 / versionCode 162。安装该版本APK并重新连接phone MCP后才生效；旧APK不会因Node指南更新自动获得新工具。
 
 ## 定位与架构
 

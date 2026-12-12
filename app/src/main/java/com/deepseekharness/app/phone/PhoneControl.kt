@@ -20,6 +20,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import com.deepseekharness.app.ui.MainActivity
+import com.deepseekharness.app.BuildConfig
 import com.deepseekharness.app.R
 import com.deepseekharness.app.phone.a11y.A11yKeeper
 import com.deepseekharness.app.phone.a11y.PhoneA11yService
@@ -681,7 +682,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     }
 
     companion object {
-        const val SERVER_VERSION = "1"
+        const val SERVER_VERSION = BuildConfig.VERSION_NAME
         private const val PREFS = "dsh_phone"
         private const val K_ENABLED = "enabled"
         private const val K_POLICIES = "policies"
