@@ -92,15 +92,18 @@ def digest_stream(stream, capture=False):
     return digest.hexdigest(), size, bytes(data) if data is not None else None
 
 
-def read_tar(raw):
+def read_tar(raw, allow_repeated_base_paths=False):
     entries, captures = {}, {}
     # gzip.GzipFile validates the gzip trailer, unlike tarfile's r|gz adapter.
     with gzip.GzipFile(fileobj=raw, mode="rb") as compressed:
         with tarfile.open(fileobj=compressed, mode="r|") as archive:
             for member in archive:
                 path = canonical(member.name)
-                if path in entries:
+                if path in entries and not allow_repeated_base_paths:
                     raise ValueError("duplicate tar path: " + path)
+                # Published export archives can append a corrected link later.
+                # Match extraction semantics: the last base entry is authoritative.
+                captures.pop(path, None)
                 kind = ("file" if member.isreg() else "hardlink" if member.islnk()
                         else "symlink" if member.issym() else "directory" if member.isdir()
                         else "special")
@@ -364,7 +367,7 @@ def overlay_manifest(report, archive, members, base, overlay):
 def verify(base_path, zip_path, report):
     print("Reading and hashing base tar...", file=sys.stderr, flush=True)
     with base_path.open("rb") as stream:
-        base, base_captures = read_tar(stream)
+        base, base_captures = read_tar(stream, allow_repeated_base_paths=True)
     with zipfile.ZipFile(zip_path) as archive:
         members, overlay = {}, {}
         for info in archive.infolist():
@@ -441,6 +444,10 @@ def main():
         check(report, "archive_read", [{"reason": type(exc).__name__, "error": str(exc)}])
     report["passed"] = bool(report["checks"]) and all(c["passed"] for c in report["checks"].values())
     report["failure_count"] = sum(c["failure_count"] for c in report["checks"].values())
+    for name, result in report["checks"].items():
+        if not result["passed"]:
+            print(json.dumps({"failed_check": name, "failures": result["failures"][:20]},
+                             ensure_ascii=False), file=sys.stderr, flush=True)
     args.REPORT_JSON.parent.mkdir(parents=True, exist_ok=True)
     args.REPORT_JSON.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(json.dumps({"passed": report["passed"], "failure_count": report["failure_count"],
