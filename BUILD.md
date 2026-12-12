@@ -107,6 +107,7 @@ bash tools/export-rootfs.sh --clone
 ```
 * **导出边界**：脚本只读检查已安装的 DSH，将脱敏配置、依赖链接和清单写入临时导出目录及产物，不修补官方安装目录、运行插件或仓库 overlay；`--full` 另生成本地构建产物，不部署到设备；
 * **解耦修复**：打包纯净底包时动态排除 `plugin-src/*`，并自动注入纯净版 `profiles/web/package.json`，确保新设备刷入后无死软链、健康自愈启动。
+* **公开精简版必须另行验收**：`--clean` 是脱敏导出，不会自动裁掉本机后装的 FFmpeg、Tesseract OCR、aapt 及专用依赖。按 [导出指南的精简规则与步骤](docs/HOW_TO_UPDATE_ROOTFS.md#四公开精简版的固定规则与步骤) 完成离线裁剪、包登记同步、依赖检查和运行验证后，才可交付或作为 Full 输入；不要用 `--full` 跳过这一过程。当前方案保留 Node 开发头文件及 smooth-stream。
 
 在 `dsh-magisk` 分支根目录下，执行 `scripts/build-module.sh`：
 

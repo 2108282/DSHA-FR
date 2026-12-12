@@ -18,6 +18,7 @@ DEFAULT_OUTPUT="/sdcard/Download/DSHA/rootfs.tar.gz"
 MODE="clean"
 OUTPUT_TAR="$DEFAULT_OUTPUT"
 TRIGGER_FULL_BUILD=0
+INCLUDE_SMOOTH_STREAM=0
 
 # 解析参数
 while [ $# -gt 0 ]; do
@@ -34,6 +35,10 @@ while [ $# -gt 0 ]; do
             TRIGGER_FULL_BUILD=1
             shift
             ;;
+        --include-smooth-stream)
+            INCLUDE_SMOOTH_STREAM=1
+            shift
+            ;;
         -o|--output)
             OUTPUT_TAR="$2"
             shift 2
@@ -44,6 +49,7 @@ while [ $# -gt 0 ]; do
             echo "  --clean        [默认] 导出公开发布的纯净脱敏底包 (排除后装插件与私有数据，修复依赖)"
             echo "  --clone        导出完整克隆镜像 (保留所有后装插件、配置与会话，仅排除系统虚拟挂载)"
             echo "  --full         底包导出完成后，自动调用 scripts/build-module.sh 生成完整刷机包"
+            echo "  --include-smooth-stream  附加已安装 smooth-stream 的生产文件及默认配置"
             echo "  -o, --output   指定底包输出路径 (默认: /sdcard/Download/DSHA/rootfs.tar.gz)"
             echo "  -h, --help     显示此帮助信息"
             exit 0
@@ -226,6 +232,51 @@ EOF_PKG
     fontSize: 15
 EOF_CORDIS
 
+    if [ "$INCLUDE_SMOOTH_STREAM" -eq 1 ]; then
+        # 只复制发行清单中的文件；不携带 profile 内的开发依赖或个人配置。
+        python3 - "$STAGE_DIR" <<'PY_SMOOTH'
+import fnmatch, json, pathlib, shutil, sys
+source = pathlib.Path('/root/.dsh/profiles/web/node_modules/dsh-smooth-stream')
+stage = pathlib.Path(sys.argv[1])
+manifest = json.loads((source / 'package.json').read_text())
+assert manifest['name'] == 'dsh-smooth-stream'
+target = stage / 'root/dsh-smooth-stream'
+patterns = list(manifest['files'])
+# npm 的 **/ 也匹配零级目录；fnmatch 需显式补齐该情况。
+for pattern in list(patterns):
+    while '**/' in pattern:
+        pattern = pattern.replace('**/', '', 1)
+        patterns.append(pattern)
+selected = [source / 'package.json']
+for child in source.iterdir():
+    if child.name in ('node_modules', '.git'):
+        continue
+    candidates = child.rglob('*') if child.is_dir() else [child]
+    for item in candidates:
+        relative = item.relative_to(source).as_posix()
+        if item.is_file() and any(fnmatch.fnmatch(relative, p) or pathlib.PurePosixPath(relative).match(p) for p in patterns):
+            assert not item.is_symlink(), relative
+            selected.append(item)
+for item in selected:
+    dest = target / item.relative_to(source)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(item, dest)
+for required in ('lib/index.js', 'lib/client.js', 'cordis.patch.yml', 'LICENSE'):
+    assert (target / required).is_file(), required
+deps = target / 'node_modules/@deepseek-ai'
+deps.mkdir(parents=True)
+deps.joinpath('schemastery').symlink_to('/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery')
+profile = stage / 'root/.dsh/profiles/web/package.json'
+pkg = json.loads(profile.read_text())
+pkg['dependencies']['dsh-smooth-stream'] = 'link:/root/dsh-smooth-stream'
+pkg['dsh']['profile']['bundles'].append('dsh-smooth-stream')
+profile.write_text(json.dumps(pkg, ensure_ascii=False, indent=2) + '\n')
+print('    ✓ 附加 smooth-stream ' + manifest['version'] + '，发行文件 ' + str(len(selected)))
+PY_SMOOTH
+        node --check "$STAGE_DIR/root/dsh-smooth-stream/lib/index.js"
+        node --check "$STAGE_DIR/root/dsh-smooth-stream/lib/client.js"
+    fi
+
     # 2. 收集需要排除的死链 (profiles/web/node_modules, /usr/local/lib/node_modules, /usr/local/bin 中所有指向 plugin-src/、外部存储或悬空的软链)
     SYMLINK_EXCLUDES=()
     for scan_dir in "/root/.dsh/profiles/web/node_modules" "/usr/local/lib/node_modules" "/usr/local/bin"; do
@@ -314,6 +365,7 @@ EOF_CORDIS
         # classic-chat 已改为按需安装的普通插件，公开导出不携带旧预装副本。
         "--exclude=./root/dsh-classic-chat"
         "--exclude=./root/dsh-classic-chat-installed"
+        "--exclude=./root/dsh-smooth-stream"
         "--exclude=./usr/local/lib/node_modules/dsh-classic-chat"
         "--exclude=./root/dsha-builtin.txt"
         "--exclude=./root/.dsh/plugin-migration-backups"
@@ -400,6 +452,12 @@ EOF_CORDIS
         "--exclude=./root/.dsh/profiles/*/.npmrc"
         # 排除部署备份、自测状态、私人技能副本和后装模型/临时工具。
         "--exclude=./root/.dsh/maintenance"
+        "--exclude=./root/.dsh/maintenance-backups"
+        "--exclude=./root/.dsh/backups"
+        "--exclude=./root/.dsh/browser-hub-data"
+        "--exclude=./root/.dsh/state"
+        "--exclude=./root/.dsh/.dsh-mobile-lite"
+        "--exclude=./root/.dsh/AGENTS.md.bak*"
         "--exclude=./root/.dsh/skill-backups"
         "--exclude=./root/.dsh/fujiang-skills"
         "--exclude=./root/.dsh/guard-selftest-*"
@@ -410,7 +468,9 @@ EOF_CORDIS
         "--exclude=./root/.dsh/speech-to-text"
         "--exclude=./root/obscura"
         "--exclude=./root/.java"
+        "--exclude=./root/.android"
         "--exclude=./root/.android/cache"
+        "--exclude=./root/.guard-rm-test"
         # n 的下载副本不是活动 Node 运行时（活动二进制仍保留在 usr/local/bin）。
         "--exclude=./usr/local/n"
         # 排除用户 SSH 个人公私钥、资产密码与主机指纹 (绝不外泄，确保每机独立性)
@@ -434,6 +494,9 @@ EOF_CORDIS
         "--exclude=./root/.dsh/plugin-src/*"
         "--exclude=./root/.dsh/plugin-previews/*"
         "--exclude=./root/.dsh/plugin-history/*"
+        "--exclude=./root/.dsh/plugin-archives"
+        "--exclude=./root/.dsh/plugin-retired"
+        "--exclude=./root/.dsh/plugin-transactions"
         "--exclude=./root/.dsh/plugin-sources.json"
         "--exclude=./root/.dsh/plugin-updates.json"
         "--exclude=./root/.dsh/logs/*"
@@ -524,9 +587,15 @@ EOF_CORDIS
         "dsh-mobile-lite"
         "dsh-quickchat-gesture"
     )
+    if [ "$INCLUDE_SMOOTH_STREAM" -eq 1 ]; then
+        BUILTIN_PLUGINS+=("dsh-smooth-stream")
+        EXTRA_STAGE_INJECTS+=("./root/dsh-smooth-stream")
+        touch "$STAGE_DIR/root/dsh-smooth-stream-installed"
+        EXTRA_STAGE_INJECTS+=("./root/dsh-smooth-stream-installed")
+    fi
     printf '%s\n' "${BUILTIN_PLUGINS[@]}" > "$STAGE_DIR/root/dsha-builtin.txt"
     for p in "${BUILTIN_PLUGINS[@]}"; do
-        if [ "$p" = "dsh-mobile-lite" ] || [ "$p" = "dsh-quickchat-gesture" ]; then
+        if [ "$p" = "dsh-mobile-lite" ] || [ "$p" = "dsh-quickchat-gesture" ] || [ "$p" = "dsh-smooth-stream" ]; then
             tgt="/root/$p"
         else
             tgt="/root/dsha-${p#dsh-}"

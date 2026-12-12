@@ -31,6 +31,18 @@ class PublicRootfsExportTest(unittest.TestCase):
             'root/.dsh/plugin-src/dsh-classic-chat/lib/index.js',
             'root/.dsh/plugin-upload-demo.bin',
             'root/.dsh/maintenance/backup/config.yml',
+            'root/.dsh/maintenance-backups/deploy/config.yml',
+            'root/.dsh/backups/approval/config.yml',
+            'root/.dsh/browser-hub-data/history.json',
+            'root/.dsh/state/environment-ssh/connection.json',
+            'root/.dsh/.dsh-mobile-lite/session/prefs.json',
+            'root/.dsh/AGENTS.md.bak',
+            'root/.dsh/plugin-archives/private.tgz',
+            'root/.dsh/plugin-retired/private/package.json',
+            'root/.dsh/plugin-transactions/install/journal.json',
+            'root/.android/debug.keystore',
+            'root/.android/analytics.settings',
+            'root/.guard-rm-test/t2.txt',
             'root/.dsh/skill-backups/private/SKILL.md',
             'root/.dsh/fujiang-skills/private/SKILL.md',
             'root/.dsh/speech-to-text/sensevoice/model.onnx',
@@ -98,6 +110,37 @@ class PublicRootfsExportTest(unittest.TestCase):
                          ' printf excluded; else printf kept; fi'
                 value = subprocess.check_output(['bash', '-c', script, 'fixture', target, str(link)], text=True)
                 self.assertEqual(value, expected, target)
+
+    def test_smooth_stream_injection_keeps_distribution_and_links(self):
+        script = SOURCE.split("<<'PY_SMOOTH'\n", 1)[1].split('\nPY_SMOOTH', 1)[0]
+        with tempfile.TemporaryDirectory(prefix='dsha-export-smooth-') as temp:
+            source = pathlib.Path(temp) / 'source'
+            stage = pathlib.Path(temp) / 'stage'
+            source.mkdir()
+            (source / 'package.json').write_text(json.dumps({
+                'name': 'dsh-smooth-stream', 'version': '0.12.2',
+                'files': ['lib/**/*.js', 'cordis.patch.yml', 'LICENSE'],
+            }))
+            for name in ['lib/index.js', 'lib/client.js', 'lib/nested/chunk.js',
+                         'cordis.patch.yml', 'LICENSE', 'node_modules/private/key',
+                         'tests/private.txt']:
+                item = source / name
+                item.parent.mkdir(parents=True, exist_ok=True)
+                item.write_text('fixture')
+            profile = stage / 'root/.dsh/profiles/web/package.json'
+            profile.parent.mkdir(parents=True)
+            profile.write_text(json.dumps({'dependencies': {}, 'dsh': {'profile': {'bundles': []}}}))
+            script = script.replace("pathlib.Path('/root/.dsh/profiles/web/node_modules/dsh-smooth-stream')",
+                                    'pathlib.Path(' + repr(str(source)) + ')')
+            subprocess.run(['python3', '-c', script, str(stage)], check=True, capture_output=True)
+            target = stage / 'root/dsh-smooth-stream'
+            for name in ['lib/index.js', 'lib/client.js', 'lib/nested/chunk.js', 'LICENSE']:
+                self.assertTrue((target / name).is_file(), name)
+            self.assertFalse((target / 'tests').exists())
+            self.assertFalse((target / 'node_modules/private').exists())
+            self.assertTrue((target / 'node_modules/@deepseek-ai/schemastery').is_symlink())
+            self.assertEqual(json.loads(profile.read_text())['dependencies']['dsh-smooth-stream'],
+                             'link:/root/dsh-smooth-stream')
 
     def test_script_syntax_and_guarded_cleanup(self):
         subprocess.run(['bash', '-n', str(EXPORTER)], check=True)
