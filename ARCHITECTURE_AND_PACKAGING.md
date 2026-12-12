@@ -20,11 +20,11 @@ dsh-magisk 分支仓库根目录
 │   ├── META-INF/                     # 刷机脚本入口
 │   ├── module.prop                   # 模块元数据 (版本号、名称、描述)
 │   ├── customize.sh                  # Full 包完整安装器 (含底包解压与音量键覆盖确认)
-│   ├── customize.lite.sh             # Lite 包两步更新安装器 (音量键控制：第1步执行补丁，第2步覆盖脚本)
+│   ├── customize.lite.sh             # Lite 按载荷询问安装器，空载荷不等待按键
 │   ├── service.sh                    # 开机守护 (幽灵进程解除限制)
 │   ├── action.sh / uninstall.sh      # 操作按钮与卸载清理
-│   ├── patches/                      # Lite 专用现场迁移脚本，与根 patches/ 同步维护
-│   └── scripts/                      # 基础运行时控制脚本，不放现场补丁
+│   ├── patches/                      # 历史现场迁移脚本，仅供审计，不打包
+│   └── scripts/                      # Full 的全部基础运行时控制脚本，不放现场补丁
 │       ├── start.sh                  # 服务启动与挂载
 │       ├── stop.sh                   # 服务停止；--umount 显式卸载挂载
 │       ├── status.sh                 # 状态与 Token 探针
@@ -32,6 +32,9 @@ dsh-magisk 分支仓库根目录
 │       ├── lan-proxy.sh              # 局域网代理
 │       ├── idle-freezer.sh           # 闲置休眠控制
 │       └── block-guard.sh            # 块设备隔离控制
+├── lite-update/                      # Lite 显式新载荷；当前两个子目录仅有 .gitkeep
+│   ├── scripts/                      # 手工选择需要热更的宿主基础脚本
+│   └── rootfs-overlay/               # 手工选择需要热更的容器文件，保持 1:1 路径
 ├── rootfs-overlay/                   # 👈 【Full底包直接装入层】：1:1 反射式动态镜像层
 │   └── root/
 │       ├── dsh-mobile-lite/          # 当前移动端轻量界面
@@ -66,11 +69,11 @@ dsh-magisk 分支仓库根目录
 
 ## 三、 【核心开发铁律】：双轨修补原则（重要！必须严格遵守）
 
-容器文件通过 `rootfs-overlay/` 同时进入 Full 与 Lite；只有需要现场执行的迁移动作，才另写 Lite 幂等补丁。现行规则以 [BUILD.md](./BUILD.md) 为准。
+Full 的完整文件集与 Lite 的显式更新载荷分别维护。共享 `rootfs-overlay/` 与 `magisk-module/scripts/` 仅作为 Full 输入；Lite 只读取 `lite-update/` 中手工选择的新载荷。现行规则以 [BUILD.md](./BUILD.md) 为准。
 
 ### 🎯 为什么要双轨？
-* **新用户 / 完整刷机用户（Full 包）**：直接刷 200MB 的完整底包，代码必须**在打包编译时直接装入底包**，解压即生效；
-* **老用户 / 已有环境热更新用户（Lite 包）**：经用户确认后覆盖同一份 overlay；额外的现场迁移动作放进 `magisk-module/patches/`，并同步根目录 `patches/` 镜像。基础控制脚本与迁移补丁分开打包。
+* **新用户 / 完整刷机用户（Full 包）**：使用约 694MiB 的完整模块包，容器代码**在打包时直接装入底包**，并附带全部宿主基础控制脚本；
+* **老用户 / 已有环境热更新用户（Lite 包）**：只分发本次明确选择的文件；有载荷才经用户确认应用，避免重复覆盖整个共享文件集。当前无更新载荷，仅保留 KB 级外壳。
 
 ---
 
@@ -83,82 +86,41 @@ dsh-magisk 分支仓库根目录
   - 例如修改系统 hosts：直接放入 `rootfs-overlay/etc/hosts`；
 - **效果**：云端流水线编译 Full 包时，引擎会自动把这些文件熔铸到底包原位置中，全新刷机者开箱即带。
 
-#### 轨道 2：写一个“单独用来 Lite 现场执行”的脚本（面向 Lite 包）
-- **存放位置**：`magisk-module/patches/`，同步根目录 `patches/` 镜像。构建优先选择模块补丁目录，只有该目录无 `.sh` 时才回退根目录；二者不会合并。
-- **命名规范**：使用描述迁移目的的 `.sh` 文件名，例如 `patch-fix-web.sh`；不要放进 `scripts/` 基础控制脚本目录；
-- **编写规范**：必须写成标准的 Shell 执行脚本，安装器会给它传入 `$ROOTFS_DIR`（宿主下的 chroot 根目录路径，即 `/data/adb/dsha/rootfs`）和 `$DATA_DIR`（`/data/adb/dsha`）：
-  ```bash
-  #!/system/bin/sh
-  # 示例增量补丁脚本：magisk-module/patches/patch-update-something.sh
-  set -euo pipefail
-  ROOTFS="${1:-/data/adb/dsha/rootfs}"
-
-  echo "==> 正在对已有环境执行增量热更新..."
-  # 在这里写你需要在手机现场执行的操作，例如修改文件、追加配置、修权限等：
-  # sed -i 's/old/new/g' "$ROOTFS/etc/some.conf"
-  # chmod 644 "$ROOTFS/..."
-  echo "✓ 增量热更新执行完成！"
-  ```
-- **效果**：刷入 Lite 包时，用户在【第 1 步】按【音量 +】，安装器就会**自动现场调用 `sh` 执行这个脚本**，老用户无需刷底包瞬间热修完毕！
+#### 轨道 2：选择本次需要分发的热更文件（面向 Lite 包）
+- **容器文件**：放入 `lite-update/rootfs-overlay/`，保持容器路径 1:1 对应；构建后为包内 `rootfs-overlay/`，确认后复制到 `/data/adb/dsha/rootfs/`。
+- **宿主基础脚本**：仅将需要更新的脚本放入 `lite-update/scripts/`，确认后覆盖 `/data/adb/dsha/scripts/` 中对应脚本；不默认携带七个共享基础脚本。
+- **当前载荷**：两个目录仅有 `.gitkeep`，占位文件不打包；后续由维护者手工选择需要热更的文件。
+- **历史边界**：`patches/` 与 `magisk-module/patches/` 暂留作审计，不属于当前 Full / Lite 打包输入。Lite 不扫描或执行历史补丁；新的现场迁移动作需另行设计。本轮清空载荷不意味着脱敏底包复制了本机所有状态，宿主脚本、首次启动与出厂排除项各有边界。
 
 ---
 
-## 四、 Lite 热更新包刷入时的两步交互机制
+## 四、 Lite 热更新包刷入时的按载荷交互机制
 
-用户在 KernelSU / APatch / Magisk 刷入 `dsha_ksu_native_lite.zip` 时，`customize.lite.sh` 按照以下两步执行物理音量键选择：
+用户在 KernelSU / APatch / Magisk 刷入 `dsha_ksu_native_lite.zip` 时，包内 `customize.sh` 来自 `customize.lite.sh`。外壳还包含 `META-INF/`、`module.prop`、`service.sh`、`action.sh` 和 `uninstall.sh`。
 
-```text
-=========================================
-      DSHA Native 极速热更新补丁包
-=========================================
+1. **容器文件更新**：仅当包内存在 `rootfs-overlay/` 载荷时，询问是否应用；音量 + 复制选定文件到已有 rootfs，音量 - 或 15 秒超时跳过。
+2. **基础控制脚本更新**：仅当包内存在 `scripts/` 载荷时，独立询问是否覆盖；音量 + 只覆盖本次携带的基础脚本并设为 755，音量 - 或 15 秒超时跳过。
 
-【第 1 步】：是否执行增量补丁？
------------------------------------------
-请在 15 秒内按手机物理音量键选择：
-【音量 +】: 是 (执行增量补丁)
-【音量 -】: 否 (跳过，不执行)
------------------------------------------
-👉 若按【音量 +】：
-   安装器先覆盖 rootfs-overlay/，再扫描 patches/ 下的 *.sh 增量补丁，
-   赋予执行权限并现场逐个运行：sh "$patch" "$ROOTFS_DIR" "$DATA_DIR"
-   现场把你的补丁脚本跑一遍！
-👉 若按【音量 -】：跳过，不执行任何补丁。
-
-
-【第 2 步】：是否覆盖基础控制脚本？(start/stop/status/term/lan-proxy/idle-freezer/block-guard)
------------------------------------------
-请在 15 秒内按手机物理音量键选择：
-【音量 +】: 是 (覆盖基础脚本)
-【音量 -】: 否 (保留当前已有脚本)
------------------------------------------
-👉 若按【音量 +】：
-   把最新的 start.sh / stop.sh / status.sh / term.sh / lan-proxy.sh / idle-freezer.sh / block-guard.sh
-   覆盖写入手机的 /data/adb/dsha/scripts/ 并 chmod 755。
-👉 若按【音量 -】：跳过，保留用户手机原有的基础控制脚本。
-
-=========================================
-✓ DSHA 极速热更新全部处理完成！
-=========================================
-```
+当前 Lite 没有两类更新载荷，直接跳过上述步骤，不等待音量键，不写入容器文件或宿主基础脚本。Lite 不含 rootfs，不能用于完整部署；应用后续更新载荷前需已有 Full 环境。
 
 ---
 
 ## 五、 本地与云端编译打包指令
 
 ### 1. 本地一键打包（执行 `scripts/build-module.sh`）
-- **打包 Full 完整包**（含底包，开箱即刷，~218MB）：
+- **打包 Full 完整包**（含底包，约 694MiB；基准 rootfs 约 687.6MiB）：
   ```bash
   bash scripts/build-module.sh
   ```
   *(若本地无底包，按 `scripts/build-module.sh` 的 `ROOTFS_TAG` / `ROOTFS_URL` 获取基准底包并合成)*
-- **打包 Lite 热更新包**（控制脚本、现场迁移与 overlay）：
+- **打包 Lite 热更新包**（仅携带显式新载荷，当前为 KB 级空载荷外壳）：
   ```bash
   bash scripts/build-module.sh --lite
   ```
 
 ### 2. 云端自动化构建
 每次 push 到 `dsh-magisk` 分支，GitHub Actions（`.github/workflows/magisk-module-build.yml`）会自动并发产出：
-1. **`dsha_ksu_native_lite` (`dsha_ksu_native_lite.zip`)**：控制脚本、现场迁移与 overlay；
+1. **`dsha_ksu_native_lite` (`dsha_ksu_native_lite.zip`)**：外壳与 `lite-update/` 中显式选择的载荷；
 2. **`dsha_ksu_native_full` (`dsha_ksu_native_full.zip`)**：全内置完整刷机包。
 
-该工作流上传 GitHub Actions 构建产物；联合发版由 `dsha-for-root.x` 分支管理，见 [BUILD.md](./BUILD.md)。
+当前模块版本为 `0.3.0-alpha.1`，`versionCode=166`。该工作流上传 GitHub Actions 构建产物；联合发版由 `dsha-for-root.x` 分支管理，见 [BUILD.md](./BUILD.md)。

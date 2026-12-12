@@ -9,9 +9,9 @@ DSH 官方运行时及其他第三方材料仍按各自原始许可证使用，�
 Ubuntu ARM64 运行时直接部署于手机真实的 `ext4` 分区，使用原生 glibc，通过宿主控制脚本按需启停。
 
 > **💡 架构演进与开发维护指引（核心必读）**：
-> * **核心开发铁律（双轨修补原则）**：容器文件与需要现场执行的迁移动作分别维护：
->   1. **Full / Lite 共用文件**：按 1:1 目录放入 `rootfs-overlay/`，Full 合成底包，Lite 经用户确认后镜像覆盖；
->   2. **Lite 现场迁移**：仅在需要执行迁移动作时，在 `magisk-module/patches/` 添加幂等 `.sh` 脚本，并同步根目录 `patches/` 镜像；不要放入基础控制脚本目录。
+> * **核心开发铁律（双轨修补原则）**：Full 完整文件集与 Lite 显式热更载荷分别维护：
+>   1. **Full 文件**：容器文件按 1:1 目录放入 `rootfs-overlay/` 合成底包，宿主基础脚本来自 `magisk-module/scripts/`；
+>   2. **Lite 载荷**：仅将未来选定的热更文件放入 `lite-update/rootfs-overlay/` 或 `lite-update/scripts/`。当前仅有占位文件，Lite 为 KB 级外壳；历史 `patches/` 仅供审计，不属于打包输入。
 > * 打包机制请参阅：👉 **[ARCHITECTURE_AND_PACKAGING.md](./ARCHITECTURE_AND_PACKAGING.md)**；
 > * 基准底包由 `scripts/build-module.sh` 的 `ROOTFS_TAG` / `ROOTFS_URL` 选择；本地构建与发版分工见 [BUILD.md](./BUILD.md)。
 
@@ -26,15 +26,18 @@ dsh-magisk 分支仓库根目录
 ├── magisk-module/                    # 模块本体与安装器
 │   ├── customize.sh                  # 安装入口 (含防变砖安全检查、音量键交互)
 │   ├── service.sh                    # 开机守护 (幽灵进程解除限制)
-│   ├── patches/                      # Lite 专用现场迁移脚本；与根 patches/ 同步维护
-│   └── scripts/                      # start.sh / stop.sh / term.sh 等基础控制脚本
-├── rootfs-overlay/                   # 👈 【核心】：1:1 反射式动态镜像层
+│   ├── patches/                      # 历史现场迁移脚本，仅供审计，不打包
+│   └── scripts/                      # Full 的 start.sh / stop.sh / term.sh 等基础控制脚本
+├── lite-update/                      # Lite 显式新载荷；当前两个子目录仅有 .gitkeep
+│   ├── scripts/                      # 手工选择需要热更的宿主基础脚本
+│   └── rootfs-overlay/               # 手工选择需要热更的容器文件，保持 1:1 路径
+├── rootfs-overlay/                   # 👈 【核心】：Full 的 1:1 反射式动态镜像层
 │   └── root/
 │       ├── dsh-mobile-lite/          # 当前移动端轻量界面
 │       ├── dsh-quickchat-gesture/    # QuickChat 手势插件
 │       ├── .dsh/                    # 插件注册、自愈与迁移工具
 │       └── dsha-device-shell-guide/  # 设备 Shell 原生指令提示插件
-│       # 【未来无论新增何种插件/补丁，直接丢在这里即可，无需在 CI 声明】
+│       # Full 新增容器文件无需逐项在 CI 声明；Lite 需另行显式选择载荷
 ├── scripts/
 │   ├── build-module.sh               # 本地一键打包脚本
 │   └── publish-rootfs-asset.sh       # 底包发布与持久化分支同步脚本
@@ -69,7 +72,9 @@ dsh-magisk 分支仓库根目录
 
 ## 三、 模块安装使用与免 Magisk 解压部署说明
 
-模块打包产物为单一完整文件：`dsha_ksu_native_full.zip`（内含控制脚本与完整 Ubuntu 底包）。
+当前模块版本为 `0.3.0-alpha.1`（`versionCode=166`）。完整部署使用 `dsha_ksu_native_full.zip`（约 694MiB，内含全部宿主基础控制脚本与完整 Ubuntu 底包；基准 `rootfs.tar.gz` 约 687.6MiB）。
+
+另有 `dsha_ksu_native_lite.zip`：外壳包含 `META-INF/`、`module.prop`、`customize.sh`（源自 `customize.lite.sh`）、`service.sh`、`action.sh` 与 `uninstall.sh`，仅从 `lite-update/` 获取显式载荷。当前为 KB 级空载荷外壳，不等待音量键、不写入容器文件或宿主基础脚本；未来有对应载荷时才询问是否应用，不携带共享 overlay、共享基础脚本或历史补丁。
 
 你可以根据当前设备环境，从以下两种方式中二选一：
 

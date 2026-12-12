@@ -2,8 +2,8 @@
 # ============================================================
 # 本地一键打包 Magisk / KernelSU 刷机包
 # 用法:
-#   ./scripts/build-module.sh          # 默认打包全内置完整版 (~218MB)
-#   ./scripts/build-module.sh --lite   # 打包 Lite 热更新包（基础控制脚本，无增量补丁）
+#   ./scripts/build-module.sh          # 默认打包全内置完整版（当前约 694 MiB）
+#   ./scripts/build-module.sh --lite   # 打包 Lite 热更新外壳（仅携带 lite-update/ 显式载荷）
 # ============================================================
 set -euo pipefail
 
@@ -15,7 +15,7 @@ mkdir -p "$OUTPUT_DIR"
 MODE="${1:-full}"
 
 if [ "$MODE" = "--lite" ] || [ "$MODE" = "lite" ]; then
-    echo "==> 正在准备打包【DSHA 极速热更新包】(Lite, 基础脚本 + overlay，无现场补丁)..."
+    echo "==> 正在准备打包【DSHA 极速热更新包】(Lite, 默认空载荷热更新外壳)..."
     STAGE_LITE="/tmp/dsha_build_lite_$$"
     mkdir -p "$STAGE_LITE"
     cleanup_lite() {
@@ -30,16 +30,21 @@ if [ "$MODE" = "--lite" ] || [ "$MODE" = "lite" ]; then
     cp -f "$MODULE_DIR/uninstall.sh" "$STAGE_LITE/"
     cp -f "$MODULE_DIR/customize.lite.sh" "$STAGE_LITE/customize.sh"
 
-    # 基础控制脚本与通用 overlay 仍可通过 Lite 更新；不再携带现场 patches。
-    mkdir -p "$STAGE_LITE/scripts"
-    cp -rf "$MODULE_DIR/scripts/"* "$STAGE_LITE/scripts/"
-    if [ -d "$ROOT_DIR/rootfs-overlay" ] && [ -n "$(find "$ROOT_DIR/rootfs-overlay" -mindepth 1 ! -name ".gitkeep" 2>/dev/null)" ]; then
-        mkdir -p "$STAGE_LITE/rootfs-overlay"
-        cp -af "$ROOT_DIR/rootfs-overlay/." "$STAGE_LITE/rootfs-overlay/"
-    fi
+    # Full 的共享文件已进入底包。Lite 仅分发显式选择的新更新，避免重复覆盖旧版本。
+    # 占位文件不进入安装包；当前 lite-update/ 为空，仅产出安装与生命周期外壳。
+    for payload in scripts rootfs-overlay; do
+        source_dir="$ROOT_DIR/lite-update/$payload"
+        if [ -d "$source_dir" ] && [ -n "$(find "$source_dir" -mindepth 1 ! -type d ! -name '.gitkeep' -print -quit)" ]; then
+            mkdir -p "$STAGE_LITE/$payload"
+            tar --exclude='.gitkeep' -cf - -C "$source_dir" . | tar -xf - -C "$STAGE_LITE/$payload"
+        fi
+    done
 
     cd "$STAGE_LITE"
-    chmod +x customize.sh service.sh action.sh uninstall.sh scripts/*.sh
+    chmod +x customize.sh service.sh action.sh uninstall.sh
+    if [ -d scripts ]; then
+        find scripts -type f -name '*.sh' -exec chmod +x {} +
+    fi
     python3 -c "import os; p='$OUTPUT_DIR/dsha_ksu_native_lite.zip'; os.path.exists(p) and os.remove(p)" 2>/dev/null || true
     zip -r -9 "$OUTPUT_DIR/dsha_ksu_native_lite.zip" . >/dev/null
     cd "$ROOT_DIR"

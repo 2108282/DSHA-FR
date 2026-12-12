@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -216,7 +217,9 @@ class OrdinaryMigrationTest(unittest.TestCase):
         with zipfile.ZipFile(output, "w") as archive:
             archive.writestr("rootfs-overlay/root/" + NAME + "/package.json", "old")
         result = subprocess.run(["bash", str(project / "scripts/build-module.sh"), "full"],
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                env=dict(os.environ, ROOTFS_SHA256=hashlib.sha256(
+                                    (project / "rootfs.tar.gz").read_bytes()).hexdigest()))
         self.assertEqual(0, result.returncode, result.stdout)
         with zipfile.ZipFile(output) as archive:
             self.assertFalse(any(NAME in name for name in archive.namelist()))
@@ -238,30 +241,88 @@ class DistributionCleanupTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def test_lite_contains_current_guards_without_retired_preinstall_or_templates(self):
+    def lite_project(self):
         project = self.root / "project"
         module = project / "magisk-module"
         shutil.copytree(REPO / "magisk-module", module)
         shutil.copytree(REPO / "rootfs-overlay", project / "rootfs-overlay")
+        shutil.copytree(REPO / "lite-update", project / "lite-update")
         (project / "scripts").mkdir()
         shutil.copy2(REPO / "scripts/build-module.sh", project / "scripts/build-module.sh")
+        return project
+
+    def build_lite(self, project):
         result = subprocess.run(["bash", str(project / "scripts/build-module.sh"), "--lite"],
                                 capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        with zipfile.ZipFile(project / "dist/dsha_ksu_native_lite.zip") as archive:
+        return project / "dist/dsha_ksu_native_lite.zip"
+
+    def install_lite(self, package, data):
+        installer = (REPO / "magisk-module/customize.lite.sh").read_text()
+        installer = installer.replace('DATA_DIR="/data/adb/dsha"', 'DATA_DIR="$TEST_DATA"')
+        installer = installer.replace('ACTIVE_MOD="/data/adb/modules/dsha_native"',
+                                      'ACTIVE_MOD="$TEST_ACTIVE"')
+        harness = '''
+ui_print() { printf '%s\\n' "$*"; }
+abort() { printf '%s\\n' "$*" >&2; exit 1; }
+getevent() { printf 'KEY_VOLUMEUP\\n'; }
+timeout() { shift; "$@"; }
+'''
+        env = dict(os.environ, ZIPFILE=str(package), MODPATH=str(self.root / "installed"),
+                   TEST_DATA=str(data), TEST_ACTIVE=str(self.root / "inactive"))
+        result = subprocess.run(["sh", "-s"], input=harness + installer,
+                                env=env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_lite_shell_excludes_shared_payload_and_leaves_environment_untouched(self):
+        project = self.lite_project()
+        # Even historical patch sources and shared overlay must not enter Lite implicitly.
+        package = self.build_lite(project)
+        with zipfile.ZipFile(package) as archive:
+            files = {name for name in archive.namelist() if not name.endswith("/")}
+            expected = {"module.prop", "customize.sh", "service.sh", "action.sh", "uninstall.sh"}
+            expected.update(str(p.relative_to(project / "magisk-module")) for p in
+                            (project / "magisk-module/META-INF").rglob("*") if p.is_file())
+            self.assertEqual(expected, files)
+            self.assertIn("version=0.3.0-alpha.1\n", archive.read("module.prop").decode())
+        data = self.root / "data"
+        data.mkdir()
+        sentinel = data / "existing-user-file"
+        sentinel.write_text("unchanged")
+        # A reused installer directory must not resurrect old update assets.
+        (self.root / "installed/scripts").mkdir(parents=True)
+        (self.root / "installed/scripts/term.sh").write_text("stale script")
+        (self.root / "installed/rootfs-overlay/root").mkdir(parents=True)
+        (self.root / "installed/rootfs-overlay/root/old-file").write_text("stale overlay")
+        output = self.install_lite(package, data)
+        self.assertNotIn("音量 +", output)
+        self.assertEqual("unchanged", sentinel.read_text())
+        self.assertEqual([sentinel], list(data.iterdir()))
+
+    def test_lite_only_distributes_explicit_updates_and_can_apply_them(self):
+        project = self.lite_project()
+        payload = project / "lite-update"
+        (payload / "scripts").mkdir(parents=True, exist_ok=True)
+        (payload / "rootfs-overlay/root").mkdir(parents=True, exist_ok=True)
+        script = b"#!/system/bin/sh\necho explicit-update\n"
+        (payload / "scripts/term.sh").write_bytes(script)
+        (payload / "scripts/.gitkeep").touch()
+        (payload / "rootfs-overlay/root/new-file").write_text("explicit overlay")
+        package = self.build_lite(project)
+        with zipfile.ZipFile(package) as archive:
             names = archive.namelist()
-            self.assertIn("scripts/term.sh", names)
-            self.assertIn("patches/patch-sync-builtin-single-source-and-bakein.sh", names)
-            self.assertFalse(any("patch-sync-rm-one-file-system-guard" in name for name in names))
-            self.assertFalse(any("patch-sync-quickchat-gesture-builtin" in name for name in names))
-            self.assertFalse(any("dsh-classic-chat-installed" in name for name in names))
-            builtin = archive.read("rootfs-overlay/root/dsha-builtin.txt").decode().splitlines()
-            self.assertNotIn(NAME, builtin)
-            self.assertIn("dsh-quickchat-gesture", builtin)
-            guard = archive.read("rootfs-overlay/root/dsh-bin/rm").decode()
-            self.assertIn("--one-file-system", guard)
-            self.assertIn("__dsha_needs_confirm", guard)
-            self.assertEqual((REPO / "scripts/term.sh").read_bytes(), archive.read("scripts/term.sh"))
+            self.assertEqual(script, archive.read("scripts/term.sh"))
+            self.assertNotIn("scripts/start.sh", names)
+            self.assertFalse(any(".gitkeep" in name or "patches/" in name for name in names))
+            self.assertEqual(["rootfs-overlay/root/new-file"],
+                             [n for n in names if n.startswith("rootfs-overlay/") and not n.endswith("/")])
+        data = self.root / "data"
+        (data / "rootfs/usr").mkdir(parents=True)
+        self.install_lite(package, data)
+        self.assertEqual(script, (data / "scripts/term.sh").read_bytes())
+        self.assertEqual("explicit overlay", (data / "rootfs/root/new-file").read_text())
+        self.assertFalse((data / "scripts/start.sh").exists())
 
     def test_log_layout_preserves_host_and_container_access_across_restarts(self):
         rootfs = self.root / "rootfs"
@@ -384,9 +445,8 @@ class DistributionCleanupTest(unittest.TestCase):
         engine = stage / "rootfs-overlay/root/.dsh/register-builtin-plugins.py"
         engine.parent.mkdir(parents=True)
         engine.write_text("# staged engine\n")
-        installer = (REPO / "magisk-module/customize.lite.sh").read_text()
-        stage_init = re.search(r'^TMP_STAGE=.*\n(?:export TMP_STAGE\n)?', installer, re.MULTILINE).group()
-        stage_init = stage_init.replace('"/tmp/dsha_lite_stage_$$"', shlex.quote(str(stage)))
+        # Historical migration remains testable without adding it back to the Lite installer.
+        stage_init = "TMP_STAGE=" + shlex.quote(str(stage)) + "\nexport TMP_STAGE\n"
         command = stage_init + '\nexec sh "$1" "$2" "$3"\n'
         patch_path = REPO / "magisk-module/patches/patch-sync-builtin-single-source-and-bakein.sh"
         before_manifest = None

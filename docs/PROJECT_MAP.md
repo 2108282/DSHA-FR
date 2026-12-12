@@ -18,12 +18,15 @@ dsh-magisk/
 ├── magisk-module/
 │   ├── META-INF/                            # 模块安装入口
 │   ├── customize.sh                         # Full 安装器
-│   ├── customize.lite.sh                    # Lite 两步选择安装器
-│   ├── scripts/                             # 七个基础运行时控制脚本
-│   └── patches/                             # Lite 现场迁移补丁
+│   ├── customize.lite.sh                    # Lite 按载荷询问安装器；空载荷不等待按键
+│   ├── scripts/                             # Full 的七个基础运行时控制脚本
+│   └── patches/                             # 历史现场迁移补丁，仅供审计，不打包
 ├── scripts/                                 # 控制脚本镜像、本地打包与测试
-├── patches/                                 # 现场迁移补丁镜像
-├── rootfs-overlay/                          # Full / Lite 共用容器文件
+├── patches/                                 # 历史补丁镜像，仅供审计，不打包
+├── lite-update/                             # Lite 显式载荷；当前仅占位 .gitkeep
+│   ├── scripts/                             # 选定的宿主基础脚本更新
+│   └── rootfs-overlay/                      # 选定的容器文件更新
+├── rootfs-overlay/                          # Full 共享容器文件
 │   └── root/
 │       ├── .dsh/                            # 注册、自愈、生命周期与数据迁移
 │       ├── dsh-bin/                         # 命令守卫包装器
@@ -36,7 +39,9 @@ dsh-magisk/
 └── docs/                                    # 当前后端说明与有效迁移说明
 ```
 
-容器文件放入对应的 overlay 路径；额外现场动作放入模块 patches，并同步根 patches。构建优先使用模块补丁目录，仅在没有脚本时回退根目录，不合并两者。
+Full 容器文件放入共享 overlay 对应路径，宿主基础脚本继续全部打包。Lite 不复制这两套共享目录；未来需要热更时，手工将选定文件放入 `lite-update/rootfs-overlay/` 或 `lite-update/scripts/`。历史 patches 不再作为构建输入，也不会由当前 Lite 执行。
+
+Lite 外壳保留 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh` 和 `uninstall.sh`。当前无更新载荷，不写入容器文件或宿主基础脚本，也不等待音量键；有对应载荷才询问是否应用。
 
 ## 三、设备部署路径
 
@@ -80,4 +85,4 @@ bash scripts/build-module.sh --lite
 bash scripts/build-module.sh full
 ```
 
-输出分别为 `dist/dsha_ksu_native_lite.zip` 和 `dist/dsha_ksu_native_full.zip`。Full 原料选择、实机导出要求和对外交付流程见 [BUILD](../BUILD.md)。已有用户的插件身份迁移见 [classic-chat 普通插件迁移](classic-chat-ordinary-plugin.md)。
+输出分别为 `dist/dsha_ksu_native_lite.zip` 和 `dist/dsha_ksu_native_full.zip`。当前模块为 `0.3.0-alpha.1`（`versionCode=166`），Lite 仅 KB 级外壳，Full 约 694MiB，基准 rootfs 约 687.6MiB。Full 原料选择、实机导出要求和对外交付流程见 [BUILD](../BUILD.md)。插件身份迁移的历史行为与当前边界见 [classic-chat 普通插件迁移](classic-chat-ordinary-plugin.md)。

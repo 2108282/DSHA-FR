@@ -1,7 +1,7 @@
 SKIPUNZIP=1
 ui_print "*****************************************"
 ui_print "      DSHA Native 极速热更新包           "
-ui_print "      基础脚本 + overlay · 无现场补丁    "
+ui_print "      热更新外壳 · 默认无更新载荷        "
 ui_print "*****************************************"
 
 DATA_DIR="/data/adb/dsha"
@@ -31,9 +31,20 @@ choose_step() {
     return 1
 }
 
-mkdir -p "$MODPATH" "$SCRIPTS_DIR" "$MODPATH/scripts"
+mkdir -p "$MODPATH"
 unzip -o "$ZIPFILE" 'module.prop' 'service.sh' 'action.sh' 'uninstall.sh' -d "$MODPATH" >&2
-unzip -o "$ZIPFILE" 'scripts/*' 'rootfs-overlay/*' -d "$MODPATH" >&2
+# 空壳不包含这两个目录；只提取存在的载荷，避免 unzip 报出未匹配警告。
+HAS_ROOTFS_UPDATE=0
+HAS_SCRIPT_UPDATE=0
+for payload in scripts rootfs-overlay; do
+    if unzip -l "$ZIPFILE" 2>/dev/null | grep -q " $payload/"; then
+        unzip -o "$ZIPFILE" "$payload/*" -d "$MODPATH" >&2 || abort "无法解压 $payload 更新载荷"
+        case "$payload" in
+            scripts) HAS_SCRIPT_UPDATE=1 ;;
+            rootfs-overlay) HAS_ROOTFS_UPDATE=1 ;;
+        esac
+    fi
+done
 
 ACTIVE_MOD="/data/adb/modules/dsha_native"
 if [ -d "$ACTIVE_MOD" ] && [ "$MODPATH" != "$ACTIVE_MOD" ]; then
@@ -42,9 +53,9 @@ if [ -d "$ACTIVE_MOD" ] && [ "$MODPATH" != "$ACTIVE_MOD" ]; then
     chmod 755 "$ACTIVE_MOD/action.sh" 2>/dev/null || true
 fi
 
-if choose_step "【第 1 步】：是否应用 rootfs-overlay 容器文件更新？"; then
-    if [ -d "$MODPATH/rootfs-overlay" ] && [ -n "$(ls -A "$MODPATH/rootfs-overlay" 2>/dev/null)" ]; then
-        mkdir -p "$ROOTFS_DIR"
+if [ "$HAS_ROOTFS_UPDATE" = "1" ] && [ -d "$MODPATH/rootfs-overlay" ] && [ -n "$(ls -A "$MODPATH/rootfs-overlay" 2>/dev/null)" ]; then
+    [ -d "$ROOTFS_DIR/usr" ] || abort "未发现已有 RootFS，请先安装 Full 包"
+    if choose_step "【第 1 步】：是否应用 rootfs-overlay 容器文件更新？"; then
         cp -af "$MODPATH/rootfs-overlay/." "$ROOTFS_DIR/"
         find "$MODPATH/rootfs-overlay" -type f \( -name "*.sh" -o -name "*.js" -o -name "*.py" \) 2>/dev/null | while read -r f; do
             rel_path="${f#$MODPATH/rootfs-overlay/}"
@@ -52,25 +63,30 @@ if choose_step "【第 1 步】：是否应用 rootfs-overlay 容器文件更新
         done
         ui_print "✓ rootfs-overlay 已应用。"
     else
-        ui_print "包内没有 rootfs-overlay 文件。"
+        ui_print "已跳过 rootfs-overlay。"
     fi
 else
-    ui_print "已跳过 rootfs-overlay。"
+    ui_print "包内没有容器文件更新，跳过第 1 步。"
 fi
 
-if choose_step "【第 2 步】：是否覆盖基础控制脚本？"; then
-    for base_script in start.sh stop.sh status.sh term.sh lan-proxy.sh idle-freezer.sh block-guard.sh; do
-        if [ -f "$MODPATH/scripts/$base_script" ]; then
-            cp -f "$MODPATH/scripts/$base_script" "$SCRIPTS_DIR/$base_script"
-            chmod 755 "$SCRIPTS_DIR/$base_script" "$MODPATH/scripts/$base_script"
-            ui_print "  ✓ 已更新基础脚本: $base_script"
-        fi
-    done
+if [ "$HAS_SCRIPT_UPDATE" = "1" ] && [ -d "$MODPATH/scripts" ] && [ -n "$(ls -A "$MODPATH/scripts" 2>/dev/null)" ]; then
+    [ -d "$ROOTFS_DIR/usr" ] || abort "未发现已有 RootFS，请先安装 Full 包"
+    if choose_step "【第 2 步】：是否覆盖基础控制脚本？"; then
+        mkdir -p "$SCRIPTS_DIR"
+        for base_script in start.sh stop.sh status.sh term.sh lan-proxy.sh idle-freezer.sh block-guard.sh; do
+            if [ -f "$MODPATH/scripts/$base_script" ]; then
+                cp -f "$MODPATH/scripts/$base_script" "$SCRIPTS_DIR/$base_script"
+                chmod 755 "$SCRIPTS_DIR/$base_script" "$MODPATH/scripts/$base_script"
+                ui_print "  ✓ 已更新基础脚本: $base_script"
+            fi
+        done
+    else
+        ui_print "已跳过基础脚本覆盖。"
+    fi
 else
-    ui_print "已跳过基础脚本覆盖。"
+    ui_print "包内没有基础脚本更新，跳过第 2 步。"
 fi
 
 chmod 755 "$MODPATH/service.sh" "$MODPATH/action.sh" "$MODPATH/uninstall.sh" 2>/dev/null || true
-mkdir -p "$ROOTFS_DIR/root/.agents/skills" 2>/dev/null || true
-ui_print "✓ Lite 更新完成（无现场 patches）。"
+ui_print "✓ Lite 安装完成（仅应用包内显式携带的更新）。"
 ui_print "*****************************************"
