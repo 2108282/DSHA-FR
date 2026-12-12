@@ -50,6 +50,20 @@ fi
 
 # 完整包编译流程（步骤完全保持不变）
 echo "==> 正在准备打包【DSHA 全内置完整刷机包】(含纯净 rootfs.tar.gz)..."
+ROOTFS_TAG="${ROOTFS_TAG:-0.3.0-alpha.1-rootfs}"
+ROOTFS_EXPECTED_SHA256="${ROOTFS_SHA256:-}"
+if [ -z "$ROOTFS_EXPECTED_SHA256" ]; then
+    if [ "$ROOTFS_TAG" = "0.3.0-alpha.1-rootfs" ]; then
+        ROOTFS_EXPECTED_SHA256="7be285d07c66db9559d31521ecd846830cd2acfb952f84a5b5dcab34c998dc28"
+    else
+        echo "错误: 自定义 ROOTFS_TAG=$ROOTFS_TAG 时必须显式设置 ROOTFS_SHA256" >&2
+        exit 1
+    fi
+fi
+if [[ ! "$ROOTFS_EXPECTED_SHA256" =~ ^[a-fA-F0-9]{64}$ ]]; then
+    echo "错误: ROOTFS_SHA256 必须是 64 位十六进制 SHA-256" >&2
+    exit 1
+fi
 TAR_SRC=""
 for p in "$ROOT_DIR/magisk-module/rootfs.tar.gz" \
          "$ROOT_DIR/rootfs.tar.gz" \
@@ -58,9 +72,8 @@ for p in "$ROOT_DIR/magisk-module/rootfs.tar.gz" \
     if [ -f "$p" ]; then TAR_SRC="$p"; break; fi
 done
 
-# 若本地未找到底包，自动从官方 Release 0.2.3-alpha.2-rootfs 下载纯净底包
+# 若本地未找到底包，自动从官方 Release 下载已验证的精简底包
 if [ -z "$TAR_SRC" ]; then
-    ROOTFS_TAG="${ROOTFS_TAG:-0.2.3-alpha.2-rootfs}"
     echo "--> 未检测到本地底包，正在自动从官方 Release (${ROOTFS_TAG}) 下载纯净底包..."
     DOWN_URL="${ROOTFS_URL:-https://github.com/${GITHUB_REPOSITORY:-2108282/DSHA-FR}/releases/download/${ROOTFS_TAG}/rootfs.tar.gz}"
     mkdir -p /tmp/dsha_download
@@ -130,6 +143,14 @@ sys.exit(1)
 fi
 
 echo "  使用底包原料: $TAR_SRC"
+ACTUAL_ROOTFS_SHA256=$(sha256sum "$TAR_SRC" | awk '{print $1}')
+if [ "$ACTUAL_ROOTFS_SHA256" != "${ROOTFS_EXPECTED_SHA256,,}" ]; then
+    echo "错误: rootfs SHA-256 不匹配，拒绝继续合成" >&2
+    echo "  期望: ${ROOTFS_EXPECTED_SHA256,,}" >&2
+    echo "  实际: $ACTUAL_ROOTFS_SHA256" >&2
+    exit 1
+fi
+echo "  ✓ rootfs SHA-256 验证通过: $ACTUAL_ROOTFS_SHA256"
 
 # 若存在 rootfs-overlay，则调用动态层叠引擎合成，确保包含最新插件
 if [ -d "$ROOT_DIR/rootfs-overlay" ] && [ -f "$ROOT_DIR/tools/dynamic-rootfs-merge.sh" ]; then

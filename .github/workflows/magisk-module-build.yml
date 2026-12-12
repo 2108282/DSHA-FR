@@ -39,7 +39,8 @@ jobs:
 
       - name: 统一运行动态层叠引擎合成底包并打包全内置刷机包 (Full Module)
         env:
-          ROOTFS_TAG: 0.2.3-alpha.2-rootfs
+          ROOTFS_TAG: 0.3.0-alpha.1-rootfs
+          ROOTFS_SHA256: 7be285d07c66db9559d31521ecd846830cd2acfb952f84a5b5dcab34c998dc28
         run: |
           set -euo pipefail
           ./scripts/build-module.sh full

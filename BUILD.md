@@ -96,8 +96,8 @@ Lite 保留模块安装器、模块生命周期文件、`scripts/` 基础控制�
 ### 0. 从实机当前安装环境导出纯净脱敏底包 (export-rootfs.sh)
 若在真机容器中升级了官方核心（如 `pnpm install -g @deepseek-ai/dsh@latest`）或优化了环境，可直接一键导出为通用纯净底包：
 ```bash
-# 方式 A：仅导出纯净脱敏底包 (自动排除后装插件与私密数据，动态修复 package.json 依赖)
-bash tools/export-rootfs.sh
+# 方式 A：导出纯净脱敏待审底包 (不等于已完成系统包精简)
+bash tools/export-rootfs.sh --clean --include-smooth-stream
 
 # 方式 B：导出底包并直接联动生成完整刷机包
 bash tools/export-rootfs.sh --full
@@ -107,7 +107,7 @@ bash tools/export-rootfs.sh --clone
 ```
 * **导出边界**：脚本只读检查已安装的 DSH，将脱敏配置、依赖链接和清单写入临时导出目录及产物，不修补官方安装目录、运行插件或仓库 overlay；`--full` 另生成本地构建产物，不部署到设备；
 * **解耦修复**：打包纯净底包时动态排除 `plugin-src/*`，并自动注入纯净版 `profiles/web/package.json`，确保新设备刷入后无死软链、健康自愈启动。
-* **公开精简版必须另行验收**：`--clean` 是脱敏导出，不会自动裁掉本机后装的 FFmpeg、Tesseract OCR、aapt 及专用依赖。按 [导出指南的精简规则与步骤](docs/HOW_TO_UPDATE_ROOTFS.md#四公开精简版的固定规则与步骤) 完成离线裁剪、包登记同步、依赖检查和运行验证后，才可交付或作为 Full 输入；不要用 `--full` 跳过这一过程。当前方案保留 Node 开发头文件及 smooth-stream。
+* **公开精简版必须另行验收**：`--clean` 是脱敏导出，不会自动裁掉本机后装的 FFmpeg、Tesseract OCR、aapt 及专用依赖。按 [导出指南的精简规则与步骤](docs/HOW_TO_UPDATE_ROOTFS.md#四公开精简版的固定规则与步骤) 完成离线裁剪、包登记同步、依赖检查和运行验证后，才可交付或作为 Full 输入；不要用 `--full` 跳过这一过程。当前方案保留 Node 开发头文件及 smooth-stream。Full 打包默认获取 `0.3.0-alpha.1-rootfs`，并在 overlay 合成前强制校验 SHA-256；自定义 tag 必须同时设置其校验值。
 
 在 `dsh-magisk` 分支根目录下，执行 `scripts/build-module.sh`：
 
