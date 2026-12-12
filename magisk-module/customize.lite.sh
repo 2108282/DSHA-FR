@@ -1,7 +1,7 @@
 SKIPUNZIP=1
 ui_print "*****************************************"
 ui_print "      DSHA Native 极速热更新包           "
-ui_print "      热更新外壳 · 默认无更新载荷        "
+ui_print "      保留基础脚本 · 默认无容器补丁      "
 ui_print "*****************************************"
 
 DATA_DIR="/data/adb/dsha"
@@ -33,7 +33,7 @@ choose_step() {
 
 mkdir -p "$MODPATH"
 unzip -o "$ZIPFILE" 'module.prop' 'service.sh' 'action.sh' 'uninstall.sh' -d "$MODPATH" >&2
-# 空壳不包含这两个目录；只提取存在的载荷，避免 unzip 报出未匹配警告。
+# 基础 scripts 随包保留，容器热更新仅提取实际携带的载荷。
 HAS_ROOTFS_UPDATE=0
 HAS_SCRIPT_UPDATE=0
 for payload in scripts rootfs-overlay; do

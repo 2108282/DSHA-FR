@@ -18,13 +18,13 @@ dsh-magisk/
 ├── magisk-module/
 │   ├── META-INF/                            # 模块安装入口
 │   ├── customize.sh                         # Full 安装器
-│   ├── customize.lite.sh                    # Lite 按载荷询问安装器；空载荷不等待按键
-│   ├── scripts/                             # Full 的七个基础运行时控制脚本
+│   ├── customize.lite.sh                    # Lite 容器更新与基础脚本覆盖分别确认
+│   ├── scripts/                             # Full / Lite 的七个基础运行时控制脚本
 │   └── patches/                             # 历史现场迁移补丁，仅供审计，不打包
 ├── scripts/                                 # 控制脚本镜像、本地打包与测试
 ├── patches/                                 # 历史补丁镜像，仅供审计，不打包
-├── lite-update/                             # Lite 显式载荷；当前仅占位 .gitkeep
-│   ├── scripts/                             # 选定的宿主基础脚本更新
+├── lite-update/                             # Lite 额外容器载荷；当前仅占位 .gitkeep
+│   ├── scripts/                             # 占位目录，不作为基础脚本打包来源
 │   └── rootfs-overlay/                      # 选定的容器文件更新
 ├── rootfs-overlay/                          # Full 共享容器文件
 │   └── root/
@@ -39,9 +39,9 @@ dsh-magisk/
 └── docs/                                    # 当前后端说明与有效迁移说明
 ```
 
-Full 容器文件放入共享 overlay 对应路径，宿主基础脚本继续全部打包。Lite 不复制这两套共享目录；未来需要热更时，手工将选定文件放入 `lite-update/rootfs-overlay/` 或 `lite-update/scripts/`。历史 patches 不再作为构建输入，也不会由当前 Lite 执行。
+Full 容器文件放入共享 overlay 对应路径，Full 与 Lite 均打包 `magisk-module/scripts/` 的七个基础脚本。Lite 不复制共享 overlay；未来需要容器热更时，手工将选定文件放入 `lite-update/rootfs-overlay/`。基础脚本不是 `lite-update/scripts/` 中的可选载荷。历史 patches 不再作为构建输入，也不会由当前 Lite 执行。
 
-Lite 外壳保留 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh` 和 `uninstall.sh`。当前无更新载荷，不写入容器文件或宿主基础脚本，也不等待音量键；有对应载荷才询问是否应用。
+Lite 保留 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和七个基础脚本。当前无容器热更载荷，跳过容器更新；安装器仍独立询问是否覆盖 `/data/adb/dsha/scripts/`，仅确认后覆盖，拒绝或超时跳过。Lite 不带 rootfs。
 
 ## 三、设备部署路径
 
@@ -85,4 +85,4 @@ bash scripts/build-module.sh --lite
 bash scripts/build-module.sh full
 ```
 
-输出分别为 `dist/dsha_ksu_native_lite.zip` 和 `dist/dsha_ksu_native_full.zip`。当前模块为 `0.3.0-alpha.1`（`versionCode=166`），Lite 仅 KB 级外壳，Full 约 694MiB，基准 rootfs 约 687.6MiB。Full 原料选择、实机导出要求和对外交付流程见 [BUILD](../BUILD.md)。插件身份迁移的历史行为与当前边界见 [classic-chat 普通插件迁移](classic-chat-ordinary-plugin.md)。
+输出分别为 `dist/dsha_ksu_native_lite.zip` 和 `dist/dsha_ksu_native_full.zip`。当前模块为 `0.3.0-alpha.1`（`versionCode=166`），Lite 含七个基础脚本且无 rootfs，Full 约 694MiB，基准 rootfs 约 687.6MiB。本次 Full 共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包同步移动端 `1.0.14`、设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单，修复合成时的旧组件回退。Full 原料选择、实机导出要求和对外交付流程见 [BUILD](../BUILD.md)。插件身份迁移的历史行为与当前边界见 [classic-chat 普通插件迁移](classic-chat-ordinary-plugin.md)。

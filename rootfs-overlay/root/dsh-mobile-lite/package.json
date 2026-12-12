@@ -1,6 +1,6 @@
 {
   "name": "dsh-mobile-lite",
-  "version": "1.0.6",
+  "version": "1.0.14",
   "description": "极简轻量版 DSH 移动端适配插件：输入框/性能用量优化 + 左右侧边栏滑动手势",
   "type": "module",
   "main": "lib/index.js",
@@ -20,10 +20,24 @@
     "lib",
     "src",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "patches/README.md",
+    "patches/reconnect-display.mjs",
+    "patches/test-reconnect.mjs",
+    "patches/command-menu-focus.mjs",
+    "patches/test-command-menu-focus.mjs",
+    "patches/test-focus-settings.mjs",
+    "patches/test-editor-root-focus.mjs"
   ],
   "scripts": {
-    "build": "node /usr/local/lib/node_modules/typescript/bin/tsc -p tsconfig.json && node /usr/local/lib/node_modules/typescript/bin/tsc -p tsconfig.client.json && node scripts/build-client.mjs"
+    "build": "node /usr/local/lib/node_modules/typescript/bin/tsc -p tsconfig.json && node /usr/local/lib/node_modules/typescript/bin/tsc -p tsconfig.client.json && node scripts/build-client.mjs",
+    "test:reconnect": "node patches/test-reconnect.mjs",
+    "test:command-menu": "node patches/test-command-menu-focus.mjs && node patches/test-focus-settings.mjs",
+    "test:editor-root": "node patches/test-editor-root-focus.mjs",
+    "patch:command-menu": "node patches/command-menu-focus.mjs",
+    "patch:command-menu:apply": "node patches/command-menu-focus.mjs --apply",
+    "patch:reconnect": "node patches/reconnect-display.mjs",
+    "patch:reconnect:apply": "node patches/reconnect-display.mjs --apply"
   },
   "dsh": {
     "bundle": {
@@ -32,13 +46,15 @@
     "client": {
       "platform": "web",
       "inject": [
-        "@deepseek-ai/dsh-client-ui-layout"
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-settings"
       ]
     }
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
     "@deepseek-ai/dsh-client-runtime": "*",
-    "@deepseek-ai/dsh-client-ui-layout": "*"
+    "@deepseek-ai/dsh-client-ui-layout": "*",
+    "@deepseek-ai/dsh-client-ui-settings": "*"
   }
 }

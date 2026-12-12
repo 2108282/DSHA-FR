@@ -3,7 +3,7 @@
 # 本地一键打包 Magisk / KernelSU 刷机包
 # 用法:
 #   ./scripts/build-module.sh          # 默认打包全内置完整版（当前约 694 MiB）
-#   ./scripts/build-module.sh --lite   # 打包 Lite 热更新外壳（仅携带 lite-update/ 显式载荷）
+#   ./scripts/build-module.sh --lite   # 打包 Lite（保留基础 scripts，热更新仅取 lite-update/ 显式载荷）
 # ============================================================
 set -euo pipefail
 
@@ -15,7 +15,7 @@ mkdir -p "$OUTPUT_DIR"
 MODE="${1:-full}"
 
 if [ "$MODE" = "--lite" ] || [ "$MODE" = "lite" ]; then
-    echo "==> 正在准备打包【DSHA 极速热更新包】(Lite, 默认空载荷热更新外壳)..."
+    echo "==> 正在准备打包【DSHA 极速热更新包】(Lite, 保留基础脚本，默认无容器补丁)..."
     STAGE_LITE="/tmp/dsha_build_lite_$$"
     mkdir -p "$STAGE_LITE"
     cleanup_lite() {
@@ -29,10 +29,11 @@ if [ "$MODE" = "--lite" ] || [ "$MODE" = "lite" ]; then
     cp -f "$MODULE_DIR/action.sh" "$STAGE_LITE/"
     cp -f "$MODULE_DIR/uninstall.sh" "$STAGE_LITE/"
     cp -f "$MODULE_DIR/customize.lite.sh" "$STAGE_LITE/customize.sh"
+    cp -a "$MODULE_DIR/scripts" "$STAGE_LITE/"
 
-    # Full 的共享文件已进入底包。Lite 仅分发显式选择的新更新，避免重复覆盖旧版本。
-    # 占位文件不进入安装包；当前 lite-update/ 为空，仅产出安装与生命周期外壳。
-    for payload in scripts rootfs-overlay; do
+    # 保留全部基础控制脚本；共享 overlay 和历史 patches 不进入 Lite。
+    # 未来容器热更新只取显式载荷，占位文件不进入安装包。
+    for payload in rootfs-overlay; do
         source_dir="$ROOT_DIR/lite-update/$payload"
         if [ -d "$source_dir" ] && [ -n "$(find "$source_dir" -mindepth 1 ! -type d ! -name '.gitkeep' -print -quit)" ]; then
             mkdir -p "$STAGE_LITE/$payload"
@@ -157,6 +158,22 @@ if [ "$ACTUAL_ROOTFS_SHA256" != "${ROOTFS_EXPECTED_SHA256,,}" ]; then
 fi
 echo "  ✓ rootfs SHA-256 验证通过: $ACTUAL_ROOTFS_SHA256"
 
+# 总装将输入下载到合成输出的同一路径；保留原始输入供权限对齐和成品验收。
+if [ "$(realpath "$TAR_SRC")" = "$(realpath -m "$MODULE_DIR/rootfs.tar.gz")" ]; then
+    BASE_COPY_DIR=$(mktemp -d /tmp/dsha_full_base.XXXXXXXX)
+    cleanup_base_copy() {
+        python3 - "$BASE_COPY_DIR" <<'PY'
+import pathlib, shutil, sys
+path = pathlib.Path(sys.argv[1]).resolve()
+assert path.parent == pathlib.Path('/tmp') and path.name.startswith('dsha_full_base.')
+shutil.rmtree(path)
+PY
+    }
+    trap cleanup_base_copy EXIT
+    cp --reflink=auto "$TAR_SRC" "$BASE_COPY_DIR/rootfs.tar.gz"
+    TAR_SRC="$BASE_COPY_DIR/rootfs.tar.gz"
+fi
+
 # 若存在 rootfs-overlay，则调用动态层叠引擎合成，确保包含最新插件
 if [ -d "$ROOT_DIR/rootfs-overlay" ] && [ -f "$ROOT_DIR/tools/dynamic-rootfs-merge.sh" ]; then
     echo "  检测到 rootfs-overlay，执行动态反射合成..."
@@ -171,16 +188,21 @@ cp -f rootfs.tar.gz "$OUTPUT_DIR/rootfs.tar.gz"
 HAS_OVERLAY=0
 if [ -d "$ROOT_DIR/rootfs-overlay" ] && [ -n "$(find "$ROOT_DIR/rootfs-overlay" -mindepth 1 ! -name ".gitkeep" 2>/dev/null)" ]; then
     cp -af "$ROOT_DIR/rootfs-overlay" "$MODULE_DIR/"
+    python3 "$ROOT_DIR/tools/align-full-overlay-metadata.py" \
+        "$TAR_SRC" "$MODULE_DIR/rootfs-overlay" "$MODULE_DIR/rootfs-overlay-metadata.txt"
     HAS_OVERLAY=1
 fi
 # zip 默认更新会保留已删除的旧条目；先移除旧产物，避免退役预装插件被带回。
 python3 -c "from pathlib import Path; Path('$OUTPUT_DIR/dsha_ksu_native_full.zip').unlink(missing_ok=True)"
 if [ "$HAS_OVERLAY" = "1" ]; then
-    zip -r -0 "$OUTPUT_DIR/dsha_ksu_native_full.zip" META-INF module.prop customize.sh service.sh action.sh uninstall.sh scripts rootfs.tar.gz rootfs-overlay >/dev/null
+    zip -r -0 "$OUTPUT_DIR/dsha_ksu_native_full.zip" META-INF module.prop customize.sh service.sh action.sh uninstall.sh scripts rootfs.tar.gz rootfs-overlay rootfs-overlay-metadata.txt >/dev/null
     rm -rf "$MODULE_DIR/rootfs-overlay" 2>/dev/null || true
+    python3 -c "from pathlib import Path; Path('rootfs-overlay-metadata.txt').unlink(missing_ok=True)"
 else
     zip -r -0 "$OUTPUT_DIR/dsha_ksu_native_full.zip" META-INF module.prop customize.sh service.sh action.sh uninstall.sh scripts rootfs.tar.gz >/dev/null
 fi
+python3 "$ROOT_DIR/tools/verify-full-package.py" "$TAR_SRC" \
+    "$OUTPUT_DIR/dsha_ksu_native_full.zip" "$OUTPUT_DIR/full-verification.json"
 python3 -c "import os; os.remove('rootfs.tar.gz') if os.path.exists('rootfs.tar.gz') else None" 2>/dev/null || rm -f rootfs.tar.gz 2>/dev/null || true
 echo "✓ 全内置刷机包已生成: $OUTPUT_DIR/dsha_ksu_native_full.zip"
 ls -lh "$OUTPUT_DIR/dsha_ksu_native_full.zip"

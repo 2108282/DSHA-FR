@@ -191,9 +191,11 @@ class OrdinaryMigrationTest(unittest.TestCase):
         output = self.root / "merged.tar.gz"
         with tarfile.open(base, "w:gz") as archive:
             archive.add(self.root / "root", arcname="root")
-        subprocess.run(["bash", str(REPO / "tools/dynamic-rootfs-merge.sh"), str(base),
+        clean_env = {key: value for key, value in os.environ.items()
+                     if key not in ("BASH_ENV", "PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP")}
+        subprocess.run(["/bin/bash", str(REPO / "tools/dynamic-rootfs-merge.sh"), str(base),
                         str(REPO / "rootfs-overlay"), str(output)], check=True,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=clean_env)
         with tarfile.open(output) as archive:
             names = archive.getnames()
             self.assertFalse(any(NAME in name for name in names))
@@ -257,7 +259,7 @@ class DistributionCleanupTest(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         return project / "dist/dsha_ksu_native_lite.zip"
 
-    def install_lite(self, package, data):
+    def install_lite(self, package, data, apply_scripts=True):
         installer = (REPO / "magisk-module/customize.lite.sh").read_text()
         installer = installer.replace('DATA_DIR="/data/adb/dsha"', 'DATA_DIR="$TEST_DATA"')
         installer = installer.replace('ACTIVE_MOD="/data/adb/modules/dsha_native"',
@@ -265,17 +267,18 @@ class DistributionCleanupTest(unittest.TestCase):
         harness = '''
 ui_print() { printf '%s\\n' "$*"; }
 abort() { printf '%s\\n' "$*" >&2; exit 1; }
-getevent() { printf 'KEY_VOLUMEUP\\n'; }
+getevent() { printf '%s\\n' "$TEST_KEY"; }
 timeout() { shift; "$@"; }
 '''
         env = dict(os.environ, ZIPFILE=str(package), MODPATH=str(self.root / "installed"),
-                   TEST_DATA=str(data), TEST_ACTIVE=str(self.root / "inactive"))
+                    TEST_DATA=str(data), TEST_ACTIVE=str(self.root / "inactive"),
+                    TEST_KEY="KEY_VOLUMEUP" if apply_scripts else "KEY_VOLUMEDOWN")
         result = subprocess.run(["sh", "-s"], input=harness + installer,
                                 env=env, capture_output=True, text=True, timeout=5)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         return result.stdout
 
-    def test_lite_shell_excludes_shared_payload_and_leaves_environment_untouched(self):
+    def test_lite_preserves_base_scripts_and_skipping_leaves_environment_untouched(self):
         project = self.lite_project()
         # Even historical patch sources and shared overlay must not enter Lite implicitly.
         package = self.build_lite(project)
@@ -284,10 +287,15 @@ timeout() { shift; "$@"; }
             expected = {"module.prop", "customize.sh", "service.sh", "action.sh", "uninstall.sh"}
             expected.update(str(p.relative_to(project / "magisk-module")) for p in
                             (project / "magisk-module/META-INF").rglob("*") if p.is_file())
+            expected.update(str(p.relative_to(project / "magisk-module")) for p in
+                            (project / "magisk-module/scripts").rglob("*") if p.is_file())
             self.assertEqual(expected, files)
+            self.assertEqual(7, len([name for name in files if name.startswith("scripts/")]))
+            self.assertFalse(any(name.startswith(("rootfs-overlay/", "patches/")) or
+                                 name == "rootfs.tar.gz" for name in files))
             self.assertIn("version=0.3.0-alpha.1\n", archive.read("module.prop").decode())
         data = self.root / "data"
-        data.mkdir()
+        (data / "rootfs/usr").mkdir(parents=True)
         sentinel = data / "existing-user-file"
         sentinel.write_text("unchanged")
         # A reused installer directory must not resurrect old update assets.
@@ -295,34 +303,42 @@ timeout() { shift; "$@"; }
         (self.root / "installed/scripts/term.sh").write_text("stale script")
         (self.root / "installed/rootfs-overlay/root").mkdir(parents=True)
         (self.root / "installed/rootfs-overlay/root/old-file").write_text("stale overlay")
-        output = self.install_lite(package, data)
-        self.assertNotIn("音量 +", output)
+        output = self.install_lite(package, data, apply_scripts=False)
+        self.assertIn("已跳过基础脚本覆盖", output)
         self.assertEqual("unchanged", sentinel.read_text())
-        self.assertEqual([sentinel], list(data.iterdir()))
+        self.assertFalse((data / "scripts").exists())
+        self.assertEqual([], list((data / "rootfs/usr").iterdir()))
+        self.assertFalse((data / "rootfs/root").exists())
 
-    def test_lite_only_distributes_explicit_updates_and_can_apply_them(self):
+    def test_lite_confirm_updates_all_base_scripts_without_container_patch(self):
         project = self.lite_project()
+        # Obsolete lite-update/scripts must not replace the authoritative base scripts.
         payload = project / "lite-update"
         (payload / "scripts").mkdir(parents=True, exist_ok=True)
-        (payload / "rootfs-overlay/root").mkdir(parents=True, exist_ok=True)
-        script = b"#!/system/bin/sh\necho explicit-update\n"
-        (payload / "scripts/term.sh").write_bytes(script)
-        (payload / "scripts/.gitkeep").touch()
-        (payload / "rootfs-overlay/root/new-file").write_text("explicit overlay")
+        (payload / "scripts/term.sh").write_text("obsolete wrong script")
         package = self.build_lite(project)
         with zipfile.ZipFile(package) as archive:
             names = archive.namelist()
-            self.assertEqual(script, archive.read("scripts/term.sh"))
-            self.assertNotIn("scripts/start.sh", names)
+            self.assertEqual((project / "magisk-module/scripts/term.sh").read_bytes(),
+                             archive.read("scripts/term.sh"))
+            self.assertIn("scripts/start.sh", names)
             self.assertFalse(any(".gitkeep" in name or "patches/" in name for name in names))
-            self.assertEqual(["rootfs-overlay/root/new-file"],
-                             [n for n in names if n.startswith("rootfs-overlay/") and not n.endswith("/")])
+            self.assertFalse(any(n.startswith("rootfs-overlay/") for n in names))
         data = self.root / "data"
         (data / "rootfs/usr").mkdir(parents=True)
+        (data / "scripts").mkdir()
+        (data / "scripts/term.sh").write_text("old base script")
+        (data / "scripts/user-script.sh").write_text("keep user script")
+        sentinel = data / "rootfs/usr/existing"
+        sentinel.write_text("unchanged container")
         self.install_lite(package, data)
-        self.assertEqual(script, (data / "scripts/term.sh").read_bytes())
-        self.assertEqual("explicit overlay", (data / "rootfs/root/new-file").read_text())
-        self.assertFalse((data / "scripts/start.sh").exists())
+        for script in (project / "magisk-module/scripts").glob("*.sh"):
+            installed = data / "scripts" / script.name
+            self.assertEqual(script.read_bytes(), installed.read_bytes())
+            self.assertEqual(0o755, installed.stat().st_mode & 0o777)
+        self.assertEqual("keep user script", (data / "scripts/user-script.sh").read_text())
+        self.assertEqual("unchanged container", sentinel.read_text())
+        self.assertFalse((data / "rootfs/root").exists())
 
     def test_log_layout_preserves_host_and_container_access_across_restarts(self):
         rootfs = self.root / "rootfs"

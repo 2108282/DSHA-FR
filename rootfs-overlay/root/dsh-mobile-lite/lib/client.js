@@ -1,4 +1,5 @@
 window.__ModuleLoader__.load({ id: "dsh-mobile-lite", factory: (require) => {
+const __DSH_MOBILE_LITE_VERSION__ = "1.0.14";
 var __modules = {};
 __modules["effects/phone-chrome.js"] = function (require, module, exports) {
 "use strict";
@@ -134,12 +135,10 @@ function createStatsLineTask() {
     // calls parent.removeChild(child) against the parent it rendered the node
     // into, so a node this task moved makes that throw NotFoundError and the
     // SlotErrorBoundary blanks the whole composer slot until a reload. The
-    // offline-reconnect rebuild hits exactly this path. Both folded readouts
-    // (context ring, TPS text) therefore STAY where React rendered them; the
-    // visible slot is held by a plugin-owned placeholder element React does not
-    // track, and the host node is absolutely positioned on top of it.
-    // Coordinates refresh on every flush and on viewport resizes — the keyboard
-    // changes layout without any DOM mutation to wake the reconciler.
+    // offline-reconnect rebuild hits exactly this path. Modern dock items
+    // therefore stay in place and only receive grid markers. The legacy TPS
+    // readout still overlays a plugin-owned placeholder without moving nodes;
+    // its coordinates refresh on viewport resize (including the keyboard).
     // The overlay must resolve against a positioned ancestor. The host rarely
     // positions these containers, so mark the expected one (CSS sets
     // position: relative for the marker, without !important so host styles stay
@@ -220,59 +219,69 @@ function createStatsLineTask() {
             return;
         }
     };
-    // 保持上下文用量环在底部 Dock 与会话统计、Token 用量同排流式排布。
-    // 不再将其悬浮外移至输入框工具栏，解除绝对定位与文字隐藏。
-    const markRing = (statsOrDock) => {
-        if (!(0, phone_chrome_ts_1.isMobileViewport)())
-            return;
-        let dock = null;
-        if (statsOrDock !== null && statsOrDock !== undefined) {
-            if (statsOrDock.matches?.('[data-composer-dock], [class*="_dock"]')) {
-                dock = statsOrDock;
+    // Only annotate grid items; keep React's parent/child relationships intact.
+    // The host's list slot holds activity / usage / extensions. ContextMeter is
+    // a separate direct child AFTER that slot, never a descendant of an extension.
+    const dockMarkers = new Map();
+    const itemMarkers = new Map();
+    const ringMarkers = new Map();
+    const syncMarkers = (attribute, current, next) => {
+        for (const [el, value] of current) {
+            if (!next.has(el) && el.getAttribute(attribute) === value)
+                el.removeAttribute(attribute);
+        }
+        current.clear();
+        for (const [el, value] of next) {
+            if (el.getAttribute(attribute) !== value)
+                el.setAttribute(attribute, value);
+            current.set(el, value);
+        }
+    };
+    const markDockLayout = () => {
+        const docks = new Map();
+        const items = new Map();
+        const rings = new Map();
+        const stack = document.querySelector('[class*="_composerStack"]');
+        if ((0, phone_chrome_ts_1.isMobileViewport)() && stack !== null) {
+            for (const dock of stack.querySelectorAll('[data-composer-dock]')) {
+                const slot = dock.querySelector(':scope > [data-slot="conversation.composer.dock"]');
+                if (slot === null)
+                    continue;
+                docks.set(dock, '');
+                const markItem = (el) => {
+                    // Transparent slot-entry wrappers generate no grid box. Do not
+                    // descend into a contribution's own flex/grid layout or popover.
+                    if (getComputedStyle(el).display === 'contents') {
+                        for (const child of el.children)
+                            markItem(child);
+                        return;
+                    }
+                    const stat = el.getAttribute('data-composer-stat');
+                    items.set(el, stat === 'activity' || stat === 'usage' ? stat : 'extension');
+                };
+                for (const child of slot.children)
+                    markItem(child);
+                for (const child of dock.children) {
+                    if (child === slot)
+                        continue;
+                    // Match the host ContextMeter's exact structural seat and reading,
+                    // not arbitrary circle/percent widgets anywhere under the composer.
+                    const button = child.matches('span')
+                        ? child.querySelector('button[aria-haspopup="dialog"]')
+                        : null;
+                    const svg = button?.querySelector(':scope > svg[viewBox="0 0 14 14"]');
+                    const isRing = svg?.querySelectorAll(':scope > circle').length === 2 &&
+                        /^\d+(?:\.\d+)?%$/.test((button?.textContent ?? '').trim());
+                    items.set(child, isRing ? 'ring' : 'extension');
+                    if (isRing)
+                        rings.set(child, 'stats-ring');
+                }
             }
-            else {
-                const holder = statsOrDock.parentElement;
-                dock = holder?.parentElement ?? holder;
-            }
         }
-        if (dock === null) {
-            dock = document.querySelector('[data-composer-dock], [class*="_dock"]');
-        }
-        if (dock === null)
-            return;
-        // 清理历史可能残留的占位节点
-        for (const stale of document.querySelectorAll('[data-mobile-nav="stats-ring-reserve"]')) {
-            stale.remove();
-        }
-        // Search the composer dock for the real ContextMeter.
-        // 1. MUST NOT match dsh-api-dashboard (.dshadb_barwrap or [class*="dshadb_"]).
-        // 2. MUST contain an svg circle and percentage text (real context meter).
-        const pool = [...dock.children];
-        if (dock.parentElement !== null)
-            pool.push(...dock.parentElement.children);
-        const ring = pool.find((child) => {
-            if (child.querySelector('textarea, [data-composer-input]') !== null)
-                return false;
-            if (child.matches('[class*="dshadb_"], .dshadb_barwrap') ||
-                child.querySelector('[class*="dshadb_"]') !== null) {
-                return false;
-            }
-            const hasCircle = child.querySelector('svg circle') !== null;
-            const hasPercent = /\d\s*%/.test(child.textContent ?? '');
-            return hasCircle && hasPercent;
-        });
-        if (ring === undefined)
-            return;
-        if (ring.getAttribute('data-mobile-nav') !== 'stats-ring') {
-            ring.setAttribute('data-mobile-nav', 'stats-ring');
-        }
-        const styled = ring;
-        if (styled.style.left)
-            styled.style.left = '';
-        if (styled.style.top)
-            styled.style.top = '';
-        if (styled.style.position)
-            styled.style.position = '';
+        syncMarkers('data-mobile-stats-grid', dockMarkers, docks);
+        syncMarkers('data-mobile-dock-item', itemMarkers, items);
+        syncMarkers('data-mobile-nav', ringMarkers, rings);
+        return docks.size > 0;
     };
     // 精简与规整统计胶囊文本：隐藏 · 分隔符后确保段落之间有正常空格，并将 "缓存命中" 精简为 "命中"
     const compactStatsText = () => {
@@ -308,23 +317,12 @@ function createStatsLineTask() {
         }
     };
     let viewportHandler = null;
-    const relayout = () => {
-        const anchor = document.querySelector('[data-mobile-nav="stats"]');
-        if (anchor !== null)
-            moveTps(anchor);
-        markRing();
-        compactStatsText();
-    };
-    // Wake-up channel. Upstream's reconciler observes documentElement with
-    // subtree:true and notes the '*' tree key on every mutation, so this task
-    // re-runs constantly. This fork deliberately made that observer lean
-    // (container attributes only, no subtree — streaming tokens never wake it),
-    // so stats-line owns a NARROWLY scoped observer on the composer stack
-    // instead. The message list lives outside the composer stack, so per-token
-    // appends never fire it; only composer-internal changes (the strip mounting,
-    // pill/TPS text updates) do. Self-healing: when the marked strip leaves the
-    // tree, the fast path fails, the dead path re-attaches to the current stack.
+    const relayout = () => mark();
+    // Observe only the composer stack, never the streaming message tree.
+    // Rebind when the stack changes, even when the modern dock has no legacy
+    // stats anchor (session switch, initial async mount, offline reconnect).
     let scopeObserver = null;
+    let observedStack = null;
     let rafId = null;
     const SELF_SELECTOR = '[data-mobile-nav="stats-ring"], [data-mobile-nav="stats-tps"], [data-mobile-nav="stats-ring-reserve"], [data-mobile-nav="stats-tps-reserve"]';
     const scheduleMark = () => {
@@ -337,13 +335,16 @@ function createStatsLineTask() {
     };
     const attachScope = () => {
         const stack = document.querySelector('[class*="_composerStack"]');
+        if (stack === observedStack)
+            return;
+        scopeObserver?.disconnect();
+        observedStack = stack;
         if (stack === null)
             return;
         if (scopeObserver === null) {
             scopeObserver = new MutationObserver((records) => {
-                // Ignore our own overlay/reserve mutations: placeOverlay writes style
-                // (not observed) and moveTps/moveRing write text/append placeholders,
-                // which would otherwise echo straight back into mark().
+                // Overlay/reserve writes must not echo back into mark(). Marker
+                // attributes are not observed, so the grid never wakes itself up.
                 for (const record of records) {
                     const el = record.target instanceof Element ? record.target : record.target.parentElement;
                     if (el !== null && el.closest(SELF_SELECTOR) !== null)
@@ -353,51 +354,36 @@ function createStatsLineTask() {
                 }
             });
         }
-        scopeObserver.disconnect();
         scopeObserver.observe(stack, { childList: true, subtree: true, characterData: true });
     };
     let reanchorId = null;
-    // The strip renders asynchronously (session projections resolve after the
-    // mobile effect installs), and the stack itself can remount on session
-    // switches. A cheap idle-speed re-anchor covers both without the subtree
-    // cost: while the anchor is alive this is one querySelector plus two
-    // ancestor walks, ~3x/sec.
-    const reanchor = () => {
-        (0, phone_chrome_ts_1.ensureFrameMarker)();
-        markRing();
-        compactStatsText();
-        const anchor = document.querySelector('[data-mobile-nav="stats"]');
-        if (anchor !== null && statsAnchorAlive(anchor))
-            return;
-        mark();
-    };
+    // Keep the existing idle re-anchor for stack replacement; modern docks only
+    // visit their few layout items, without a legacy composer-wide root scan.
+    const reanchor = () => mark();
     const mark = () => {
+        if (!(0, phone_chrome_ts_1.isMobileViewport)())
+            return;
         (0, phone_chrome_ts_1.ensureFrameMarker)();
         // Keyboard open/close and viewport rotations relayout the composer without
-        // any DOM mutation, so the overlays need their own re-layout channel.
+        // any DOM mutation, so legacy TPS overlays need a resize channel.
         if (viewportHandler === null) {
             viewportHandler = relayout;
             window.addEventListener('resize', relayout);
             window.visualViewport?.addEventListener('resize', relayout);
         }
-        // 保持上下文用量环与统计胶囊在 dock 内就地紧凑渲染
-        markRing();
+        attachScope();
+        const hasDock = markDockLayout();
         compactStatsText();
-        // Fast path: the marked strip usually survives React rebuilds between
-        // tokens; re-verifying the anchor is O(1) while the full-tree hunt below
-        // grows with the conversation. moveTps still re-runs so a rebuilt TPS
-        // readout is re-folded.
+        if (hasDock)
+            return;
+        // Fast path for the legacy status strip. Modern dock pills must never be
+        // mistaken for that strip (nor should an extension mentioning steps).
         const anchor = document.querySelector('[data-mobile-nav="stats"]');
         if (anchor !== null && statsAnchorAlive(anchor)) {
             moveTps(anchor);
             return;
         }
-        // Stale marker on a node that left the composer stack/phase context:
-        // drop it so the slow path can re-anchor cleanly.
         anchor?.removeAttribute('data-mobile-nav');
-        // The stack may have (re)mounted since activation — re-aim the scoped
-        // observer before hunting in it.
-        attachScope();
         // Scope decision: the status row is a DESCENDANT of the composer stack,
         // not necessarily its child. On rc.2 hosts it is a direct child (its own
         // `_root`); on 0.1.5 the composer card wrapper (uV2eYG_root) sits between
@@ -465,7 +451,7 @@ function createStatsLineTask() {
         },
         dispose: () => {
             // Hand the official layout back: drop every marker (the strip loses its
-            // one-line layout, ring/TPS overlays return to static flow) and remove
+            // one-line layout, the TPS overlay returns to static flow) and remove
             // the plugin-owned placeholders.
             if (viewportHandler !== null) {
                 window.removeEventListener('resize', viewportHandler);
@@ -482,8 +468,12 @@ function createStatsLineTask() {
             }
             scopeObserver?.disconnect();
             scopeObserver = null;
+            observedStack = null;
             started = false;
-            for (const el of document.querySelectorAll('[data-mobile-nav="stats-ring"], [data-mobile-nav="stats-tps"]')) {
+            syncMarkers('data-mobile-stats-grid', dockMarkers, new Map());
+            syncMarkers('data-mobile-dock-item', itemMarkers, new Map());
+            syncMarkers('data-mobile-nav', ringMarkers, new Map());
+            for (const el of document.querySelectorAll('[data-mobile-nav="stats-tps"]')) {
                 const styled = el;
                 styled.style.left = '';
                 styled.style.top = '';
@@ -1759,6 +1749,263 @@ function installFileUpload(ctx) {
 }
 
 };
+__modules["effects/focus-protection.js"] = function (require, module, exports) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.requestFocusProtection = requestFocusProtection;
+// Read-only on mount; the POST exists only in the user's switch handler.
+async function requestFocusProtection(enabled, signal) {
+    const action = enabled !== undefined;
+    const endpoint = new URL(`plugins/dsh-mobile-lite/command-menu-focus${action ? '' : '-status'}`, document.baseURI);
+    const response = await fetch(endpoint, {
+        method: action ? 'POST' : 'GET', cache: 'no-store', credentials: 'same-origin', signal,
+        ...(action ? {
+            headers: { 'content-type': 'application/json', 'x-dsh-mobile-lite-action': 'focus-protection' },
+            body: JSON.stringify({ enabled }),
+        } : {}),
+    });
+    const value = await response.json();
+    if (!['active', 'disabled', 'failed'].includes(value.state)
+        || !(typeof value.enabled === 'boolean' || value.enabled === null)
+        || typeof value.message !== 'string'
+        || (value.state === 'active' && value.enabled !== true)
+        || (value.state === 'disabled' && value.enabled !== false)) {
+        throw new Error(typeof value.message === 'string' ? value.message : '宿主返回了无效状态。');
+    }
+    return { ...value, error: !response.ok };
+}
+
+};
+__modules["effects/text-width.js"] = function (require, module, exports) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.installTextWidth = installTextWidth;
+const react_1 = require("react");
+const phone_chrome_ts_1 = require("./effects/phone-chrome.js");
+const focus_protection_ts_1 = require("./effects/focus-protection.js");
+const SETTINGS_LABEL = `Mobile Lite v${__DSH_MOBILE_LITE_VERSION__}`;
+const STORAGE_KEY = 'dsh-mobile-lite.text-width';
+const FLOW = '[data-chat-flow]:not([data-chat-flow] [data-chat-flow])';
+const CHAT = '[data-slot="main"] [data-conversation-content][data-conversation-region="chat"] [data-conversation-scroll]';
+const COLUMN = `${CHAT} ${FLOW}`;
+const SCROLLER = `${CHAT} :has(> ${FLOW})`;
+const EDGE = 8;
+function readPreference() {
+    try {
+        const value = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null');
+        if (value !== null && Number.isInteger(value.width) && value.width > 0 && value.width <= 2400) {
+            return { enabled: value.enabled === true, width: value.width };
+        }
+    }
+    catch { /* Unavailable or invalid browser storage uses the disabled default. */ }
+    return { enabled: false, width: 680 };
+}
+function installTextWidth(ctx) {
+    let preference = readPreference();
+    let style;
+    const sync = () => {
+        style?.remove();
+        style = undefined;
+        if (!preference.enabled)
+            return;
+        style = document.createElement('style');
+        style.dataset.pluginCss = 'dsh-mobile-lite-text-width';
+        // After reducing the scroller gutter to 8px, subtract the released space
+        // to retain the native column as a responsive lower bound. The shared
+        // Host width variable and the composer remain untouched.
+        style.textContent = `@media ${phone_chrome_ts_1.MOBILE_QUERY} {
+      ${SCROLLER} { padding-inline: ${EDGE}px !important; }
+      ${COLUMN} {
+        max-width: min(100%, max(
+          min(var(--dsh-chat-content-width), calc(100% - 2 * (var(--dsh-composer-side-clearance) + 16px - ${EDGE}px))),
+          ${preference.width}px
+        )) !important;
+      }
+    }`;
+        document.head.appendChild(style);
+    };
+    const limits = () => {
+        if (!window.matchMedia(phone_chrome_ts_1.MOBILE_QUERY).matches)
+            return undefined;
+        // Measure the native layout with only our own stylesheet disabled.
+        if (style !== undefined)
+            style.disabled = true;
+        try {
+            const column = document.querySelector(COLUMN);
+            const scroller = column?.parentElement;
+            if (column === null || column === undefined || scroller === null || scroller === undefined)
+                return undefined;
+            const measured = column.getBoundingClientRect().width;
+            if (measured <= 0)
+                return undefined;
+            const min = Math.ceil(measured);
+            return { min, max: Math.max(min, Math.floor(scroller.clientWidth - EDGE * 2)) };
+        }
+        finally {
+            if (style !== undefined)
+                style.disabled = false;
+        }
+    };
+    const save = (next) => {
+        preference = next;
+        sync();
+        try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+            return true;
+        }
+        catch {
+            return false;
+        }
+    };
+    ctx.effect(() => {
+        sync();
+        return () => { style?.remove(); style = undefined; };
+    }, 'dsh-mobile-lite: optional text width stylesheet');
+    function FocusProtectionSettings() {
+        const [protection, setProtection] = (0, react_1.useState)({
+            state: 'checking', enabled: null, message: '正在读取输入法保护状态。',
+        });
+        const [busy, setBusy] = (0, react_1.useState)(false);
+        const pending = (0, react_1.useRef)(false);
+        const mounted = (0, react_1.useRef)(false);
+        const initialRequest = (0, react_1.useRef)(undefined);
+        const refresh = async (enabled) => {
+            if (pending.current)
+                return;
+            initialRequest.current?.abort();
+            pending.current = true;
+            setBusy(true);
+            try {
+                const result = await (0, focus_protection_ts_1.requestFocusProtection)(enabled);
+                if (mounted.current)
+                    setProtection(result);
+            }
+            catch (error) {
+                if (mounted.current)
+                    setProtection({
+                        state: 'unknown', enabled: null,
+                        message: `${error instanceof Error ? error.message : '无法读取宿主状态。'} 请刷新状态确认后再操作。`,
+                    });
+            }
+            finally {
+                pending.current = false;
+                if (mounted.current)
+                    setBusy(false);
+            }
+        };
+        (0, react_1.useEffect)(() => {
+            mounted.current = true;
+            const controller = new AbortController();
+            initialRequest.current = controller;
+            (0, focus_protection_ts_1.requestFocusProtection)(undefined, controller.signal)
+                .then(result => { if (mounted.current && !controller.signal.aborted)
+                setProtection(result); })
+                .catch(() => {
+                if (mounted.current && !controller.signal.aborted)
+                    setProtection({
+                        state: 'unknown', enabled: null, message: '无法读取宿主状态，请刷新状态重试。',
+                    });
+            });
+            return () => { mounted.current = false; controller.abort(); };
+        }, []);
+        return (0, react_1.createElement)('section', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } }, (0, react_1.createElement)('h2', { style: { margin: 0, fontSize: '18px' } }, '历史会话与菜单输入法保护'), (0, react_1.createElement)('p', { style: { margin: 0, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.6 } }, '宿主适配已验证：DSH 0.2.3-alpha.4（结构与接口检查）；Android 输入法实机效果待验证。其他宿主版本会在注入前校验结构。'), (0, react_1.createElement)('p', { style: { margin: 0, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.6 } }, '避免打开历史会话或“+”菜单时自动弹出输入法，点击输入框仍可正常输入。打开时备份并注入，关闭时安全恢复。操作后请刷新页面；此设置作用于当前 DSH 安装。'), (0, react_1.createElement)('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', minHeight: '40px' } }, (0, react_1.createElement)('input', {
+            type: 'checkbox', role: 'switch', checked: protection.enabled === true,
+            'aria-checked': protection.enabled === true, 'aria-describedby': 'dsh-mobile-lite-focus-status',
+            disabled: busy || protection.enabled === null,
+            onChange: (event) => { void refresh(event.currentTarget.checked); },
+        }), '启用输入法保护'), (0, react_1.createElement)('p', {
+            id: 'dsh-mobile-lite-focus-status', role: protection.error || protection.state === 'failed' || protection.state === 'unknown' ? 'alert' : 'status',
+            style: { margin: 0, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.6 },
+        }, busy ? '正在处理，请稍候…' : protection.message), typeof protection.retryEnabled === 'boolean' ? (0, react_1.createElement)('button', {
+            type: 'button', disabled: busy, onClick: () => { void refresh(protection.retryEnabled); },
+            style: {
+                alignSelf: 'flex-start', font: 'inherit', color: 'var(--dsw-alias-label-primary)',
+                background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)',
+                borderRadius: '8px', padding: '8px 12px', minHeight: '40px',
+            },
+        }, '重试生效') : null, (0, react_1.createElement)('button', {
+            type: 'button', disabled: busy, onClick: () => { void refresh(); },
+            style: {
+                alignSelf: 'flex-start', font: 'inherit', color: 'var(--dsw-alias-label-primary)',
+                background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)',
+                borderRadius: '8px', padding: '8px 12px', minHeight: '40px',
+            },
+        }, '刷新状态'));
+    }
+    function TextWidthSettings() {
+        const [enabled, setEnabled] = (0, react_1.useState)(preference.enabled);
+        const [draft, setDraft] = (0, react_1.useState)(String(preference.width));
+        const [range, setRange] = (0, react_1.useState)(undefined);
+        const [feedback, setFeedback] = (0, react_1.useState)('');
+        const [error, setError] = (0, react_1.useState)(false);
+        (0, react_1.useEffect)(() => {
+            const initialRange = limits();
+            setRange(initialRange);
+            if (initialRange)
+                setDraft(String(Math.max(initialRange.min, Math.min(initialRange.max, preference.width))));
+            const refresh = () => { setRange(limits()); };
+            window.addEventListener('resize', refresh);
+            return () => { window.removeEventListener('resize', refresh); };
+        }, []);
+        const apply = () => {
+            const latest = limits();
+            setRange(latest);
+            const width = Number(draft);
+            if (!latest || !Number.isInteger(width) || width < latest.min || width > latest.max) {
+                setError(true);
+                setFeedback(latest ? `请输入 ${latest.min}–${latest.max} 之间的整数。` : '请在移动端打开一个对话后设置。');
+                return;
+            }
+            const persisted = save({ enabled: true, width });
+            setError(false);
+            setFeedback(persisted ? `已应用：${width}px` : `已应用：${width}px；浏览器无法保存，刷新后会恢复默认。`);
+        };
+        const controlStyle = {
+            font: 'inherit', color: 'var(--dsw-alias-label-primary)',
+            background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)',
+            borderRadius: '8px', padding: '8px 12px', minHeight: '40px',
+        };
+        return (0, react_1.createElement)('section', {
+            style: { display: 'flex', flexDirection: 'column', gap: '16px', maxWidth: '680px', paddingBottom: '24px' },
+        }, (0, react_1.createElement)('p', { style: { margin: 0, color: 'var(--dsw-alias-label-secondary)' } }, `当前插件：${SETTINGS_LABEL}`), (0, react_1.createElement)(FocusProtectionSettings), (0, react_1.createElement)('h2', { style: { margin: 0, fontSize: '18px' } }, '移动端正文宽度'), (0, react_1.createElement)('p', { style: { margin: 0, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.6 } }, '默认关闭。打开开关、输入宽度，点击“应用”后生效；关闭开关立即恢复 DSH 布局。设置仅保存在当前浏览器。'), (0, react_1.createElement)('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', minHeight: '40px' } }, (0, react_1.createElement)('input', {
+            type: 'checkbox', role: 'switch', checked: enabled, 'aria-checked': enabled,
+            onChange: (event) => {
+                const next = event.currentTarget.checked;
+                setEnabled(next);
+                setError(false);
+                if (!next) {
+                    const persisted = save({ ...preference, enabled: false });
+                    setFeedback(persisted ? '已关闭，宽度样式已移除。' : '已关闭；浏览器无法保存，刷新后可能恢复之前的设置。');
+                }
+                else
+                    setFeedback('待应用：确认宽度后点击“应用”。');
+            },
+        }), '启用正文宽度控制'), (0, react_1.createElement)('label', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } }, '正文宽度（px）', (0, react_1.createElement)('input', {
+            type: 'number', step: 1, min: range?.min, max: range?.max, value: draft,
+            disabled: !enabled || !range, 'aria-invalid': error,
+            'aria-describedby': 'dsh-mobile-lite-width-range dsh-mobile-lite-width-feedback',
+            style: { ...controlStyle, width: '160px', boxSizing: 'border-box' },
+            onChange: (event) => {
+                setDraft(event.currentTarget.value);
+                setError(false);
+                setFeedback('待应用');
+            },
+        })), (0, react_1.createElement)('p', { id: 'dsh-mobile-lite-width-range', style: { margin: 0, color: 'var(--dsw-alias-label-secondary)' } }, range ? `DSH 当前默认：${range.min}px；可用范围：${range.min}–${range.max}px。` : '请在移动端打开一个对话后设置。'), (0, react_1.createElement)('button', {
+            type: 'button', disabled: !enabled || !range, onClick: apply,
+            style: { ...controlStyle, alignSelf: 'flex-start', opacity: !enabled || !range ? 0.5 : 1 },
+        }, '应用'), (0, react_1.createElement)('p', {
+            id: 'dsh-mobile-lite-width-feedback', role: error ? 'alert' : 'status',
+            style: { margin: 0, color: error ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-secondary)' },
+        }, feedback));
+    }
+    const slots = ctx.get('slots');
+    if (slots !== undefined)
+        ctx.effect(() => slots.inject('settings.section', () => slots.register({
+            name: 'settings.section', id: 'mobile-text-width', order: 26, label: SETTINGS_LABEL,
+        }, TextWidthSettings)), 'dsh-mobile-lite: text width settings page');
+}
+
+};
 __modules["components/open-files-panel.js"] = function (require, module, exports) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -1898,72 +2145,104 @@ exports.COMPOSER_AND_STATS_CSS = `/* ===========================================
     padding-top: 2px !important;
   }
 
-  /* 2. 底部 Dock 容器单排紧凑化排布 */
-  [data-composer-dock],
-  [class*="_dock"] {
+  /* 2. 固定统计行：三项统计同排，扩展项按 DOM 顺序独占后续行。
+     两侧弹性空轨只负责居中；中间三轨为 Activity / Usage / ContextMeter。
+     整张网格仍占满 Dock，扩展项才能真正全宽，不挪动任何 React 节点。 */
+  [data-composer-dock][data-mobile-stats-grid] {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) max-content minmax(0, max-content) max-content minmax(0, 1fr) !important;
+    grid-auto-flow: row !important;
     gap: 4px !important;
-    justify-content: center !important;
     align-items: center !important;
+    box-sizing: border-box;
+    width: 100% !important;
+    min-width: 0 !important;
   }
-  [data-slot="conversation.composer.dock"] {
+  [data-composer-dock][data-mobile-stats-grid] > [data-slot="conversation.composer.dock"] {
     display: contents !important;
+  }
+  [data-composer-dock][data-mobile-stats-grid] [data-mobile-dock-item] {
+    order: 0 !important;
+    margin: 0 !important;
+    min-width: 0 !important;
+  }
+  [data-composer-dock][data-mobile-stats-grid] [data-mobile-dock-item="activity"] {
+    grid-column: 2 !important;
+    grid-row: 1 !important;
+  }
+  [data-composer-dock][data-mobile-stats-grid] [data-mobile-dock-item="usage"] {
+    grid-column: 3 !important;
+    grid-row: 1 !important;
+  }
+  [data-composer-dock][data-mobile-stats-grid] [data-mobile-dock-item="ring"] {
+    grid-column: 4 !important;
+    grid-row: 1 !important;
+  }
+  [data-composer-dock][data-mobile-stats-grid] [data-mobile-dock-item="extension"] {
+    grid-column: 1 / -1 !important;
+    grid-row: auto !important;
+    justify-self: stretch !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    /* 只清扩展布局根的 auto margin，保留其内部控件和弹窗布局。 */
+    margin-inline: 0 !important;
   }
 
   /* 3. 统计胶囊排版：Activity (轮次/步数/TPS) 与 Usage (Token/缓存命中) */
-  [data-composer-stat="activity"] {
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="activity"] {
     flex: 0 0 auto !important;
     width: max-content !important;
     min-width: max-content !important;
-    max-width: 50% !important;
+    max-width: none !important;
     font-size: 10.5px !important;
     line-height: 18px !important;
-    margin-right: 4px !important;
+    margin-right: 0 !important;
     white-space: nowrap !important;
   }
-  [data-composer-stat="activity"] button,
-  [data-composer-stat="activity"] span,
-  [data-composer-stat="activity"] svg {
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="activity"] button,
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="activity"] span,
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="activity"] svg {
     font-size: 10.5px !important;
   }
-  [data-composer-stat="activity"] button {
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="activity"] button {
     padding: 1px 5px !important;
     gap: 4px !important;
   }
-  [data-composer-stat="activity"] svg {
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="activity"] svg {
     width: 13px !important;
     height: 13px !important;
     flex: 0 0 auto !important;
   }
 
-  [data-composer-stat="usage"] {
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="usage"] {
     flex: 0 1 auto !important;
     min-width: 0 !important;
-    max-width: 45% !important;
+    max-width: 100% !important;
     font-size: 10.5px !important;
     line-height: 18px !important;
-    margin-right: 4px !important;
+    margin-right: 0 !important;
     overflow: hidden !important;
     white-space: nowrap !important;
   }
-  [data-composer-stat="usage"] button,
-  [data-composer-stat="usage"] span,
-  [data-composer-stat="usage"] svg {
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="usage"] button,
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="usage"] span,
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="usage"] svg {
     font-size: 10.5px !important;
   }
-  [data-composer-stat="usage"] button {
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="usage"] button {
     padding: 1px 5px !important;
     gap: 4px !important;
     min-width: 0 !important;
     max-width: 100% !important;
     overflow: hidden !important;
   }
-  [data-composer-stat="usage"] svg {
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="usage"] svg {
     width: 13px !important;
     height: 13px !important;
     flex: 0 0 auto !important;
   }
-  [data-composer-stat="usage"] [class*="_label"],
-  [data-composer-stat="usage"] button > span {
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="usage"] [class*="_label"],
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat="usage"] button > span {
     flex: 0 1 auto !important;
     min-width: 0 !important;
     overflow: hidden !important;
@@ -1972,17 +2251,19 @@ exports.COMPOSER_AND_STATS_CSS = `/* ===========================================
   }
 
   /* 4. 彻底隐藏移动端的 · 分隔符 */
-  [data-composer-stat] [class*="_sep"] {
+  [data-composer-dock][data-mobile-stats-grid] [data-composer-stat] [class*="_sep"] {
     display: none !important;
   }
 
-  /* 5. 上下文用量环：同排流式紧凑排布（保留 10.5px 文本与 13px 圆环） */
-  [data-mobile-nav="stats-ring"] {
+  /* 5. 上下文用量环：固定首行，保留百分比，宽度不收缩（保留 10.5px 文本与 13px 圆环） */
+  [data-composer-dock][data-mobile-stats-grid] [data-mobile-nav="stats-ring"] {
     position: static !important;
     flex: 0 0 auto !important;
     display: inline-flex !important;
     align-items: center !important;
-    min-width: 0 !important;
+    width: max-content !important;
+    min-width: max-content !important;
+    white-space: nowrap !important;
     margin: 0 !important;
     padding: 0 !important;
     background: transparent !important;
@@ -1991,18 +2272,18 @@ exports.COMPOSER_AND_STATS_CSS = `/* ===========================================
     font-size: 10.5px !important;
     line-height: 18px !important;
   }
-  [data-mobile-nav="stats-ring"] button,
-  [data-mobile-nav="stats-ring"] span {
+  [data-composer-dock][data-mobile-stats-grid] [data-mobile-nav="stats-ring"] button,
+  [data-composer-dock][data-mobile-stats-grid] [data-mobile-nav="stats-ring"] span {
     font-size: 10.5px !important;
     line-height: 18px !important;
   }
-  [data-mobile-nav="stats-ring"] button {
+  [data-composer-dock][data-mobile-stats-grid] [data-mobile-nav="stats-ring"] button {
     padding: 1px 5px !important;
     gap: 3px !important;
     min-width: 0 !important;
     width: auto !important;
   }
-  [data-mobile-nav="stats-ring"] svg {
+  [data-composer-dock][data-mobile-stats-grid] [data-mobile-nav="stats-ring"] svg {
     display: inline-block !important;
     width: 13px !important;
     height: 13px !important;
@@ -2331,6 +2612,23 @@ exports.COMPOSER_AND_STATS_CSS = `/* ===========================================
 `;
 
 };
+__modules["styles/sidebar-mask.js"] = function (require, module, exports) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.SIDEBAR_MASK_CSS = void 0;
+/**
+ * 左侧栏抽屉遮罩：只去掉底色与背景模糊。
+ * 保留遮罩的命中区域及官方点击收起逻辑。
+ */
+exports.SIDEBAR_MASK_CSS = `
+[data-sidebar-drawer] > [data-sidebar-mask] {
+  background: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+`;
+
+};
 __modules["index.js"] = function (require, module, exports) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -2340,8 +2638,10 @@ const phone_chrome_ts_1 = require("./effects/phone-chrome.js");
 const stats_line_ts_1 = require("./effects/stats-line.js");
 const sidebar_swipe_ts_1 = require("./effects/sidebar-swipe.js");
 const file_upload_ts_1 = require("./effects/file-upload.js");
+const text_width_ts_1 = require("./effects/text-width.js");
 const open_files_panel_ts_1 = require("./components/open-files-panel.js");
 const styles_ts_1 = require("./styles/styles.js");
+const sidebar_mask_ts_1 = require("./styles/sidebar-mask.js");
 exports.inject = ['layout'];
 function apply(ctx) {
     ctx.effect(() => {
@@ -2351,12 +2651,13 @@ function apply(ctx) {
         }
         const style = document.createElement('style');
         style.dataset.pluginCss = tagId;
-        style.textContent = styles_ts_1.COMPOSER_AND_STATS_CSS;
+        style.textContent = `${styles_ts_1.COMPOSER_AND_STATS_CSS}\n${sidebar_mask_ts_1.SIDEBAR_MASK_CSS}`;
         document.head.appendChild(style);
         return () => {
             style.remove();
         };
     }, 'dsh-mobile-lite: inject styles');
+    (0, text_width_ts_1.installTextWidth)(ctx);
     (0, phone_chrome_ts_1.installMobileEffect)(ctx, 'dsh-mobile-lite: stats-line task', () => {
         const statsTask = (0, stats_line_ts_1.createStatsLineTask)();
         statsTask.ensure();

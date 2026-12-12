@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url'
 const root = dirname(fileURLToPath(new URL('../package.json', import.meta.url)))
 const buildDir = join(root, '.client-build')
 const outputPath = join(root, 'lib', 'client.js')
+const { version } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
+if (typeof version !== 'string' || version.length === 0) throw new Error('Missing plugin version')
 
 async function collectSources(dir, { rel = '' } = {}) {
   const sources = new Map()
@@ -57,6 +59,7 @@ const modules = order
 
 const wrapped = [
   'window.__ModuleLoader__.load({ id: "dsh-mobile-lite", factory: (require) => {',
+  `const __DSH_MOBILE_LITE_VERSION__ = ${JSON.stringify(version)};`,
   'var __modules = {};',
   modules,
   'var __cache = {};',

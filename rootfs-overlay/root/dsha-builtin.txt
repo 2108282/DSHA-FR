@@ -3,3 +3,4 @@ dsh-task-notifier
 dsh-status-overlay
 dsh-mobile-lite
 dsh-quickchat-gesture
+dsh-smooth-stream

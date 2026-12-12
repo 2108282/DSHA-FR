@@ -50,3 +50,10 @@ jobs:
         with:
           name: dsha_ksu_native_full
           path: dist/dsha_ksu_native_full.zip
+
+      - name: 上传 Full 内容与权限验收报告
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-verification
+          path: dist/full-verification.json
+          if-no-files-found: error

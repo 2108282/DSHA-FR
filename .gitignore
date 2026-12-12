@@ -4,6 +4,7 @@
 /rootfs.tar.gz.sha256
 /magisk-module/rootfs.tar.gz
 /magisk-module/rootfs-overlay/
+/magisk-module/rootfs-overlay-metadata.txt
 
 # Python 和本机编辑器缓存
 __pycache__/

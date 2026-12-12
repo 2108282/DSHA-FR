@@ -14,6 +14,11 @@ set -euo pipefail
 BASE_TAR="${1:-/tmp/raw_rootfs.tar.gz}"
 OVERLAY_DIR="${2:-rootfs-overlay}"
 OUTPUT_TAR="${3:-magisk-module/rootfs.tar.gz}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+case "$BASE_TAR" in /*) ;; *) BASE_TAR="$PWD/$BASE_TAR" ;; esac
+case "$OVERLAY_DIR" in /*) ;; *) OVERLAY_DIR="$PWD/$OVERLAY_DIR" ;; esac
+case "$OUTPUT_TAR" in /*) ;; *) OUTPUT_TAR="$PWD/$OUTPUT_TAR" ;; esac
 
 STAGE_DIR="/tmp/dsh_merge_stage_$$"
 mkdir -p "$STAGE_DIR"
@@ -27,7 +32,8 @@ echo "      DSHA 动态反射式 RootFS 镜像合成引擎启动              "
 echo "=========================================================="
 
 echo "==> [1/4] 解压基准底包: $BASE_TAR"
-tar -xzf "$BASE_TAR" -C "$STAGE_DIR" --no-same-owner
+# CI 使用非 root runner；保留权限位并在打包时从原始tar头恢复逐路径owner/mode。
+tar -xzf "$BASE_TAR" -C "$STAGE_DIR" --no-same-owner --same-permissions
 
 echo "==> [2/4] 通用规则净化 (根据通配符模式清理旧系统痕迹与废弃技能)..."
 # 仅根据模式匹配清理，不绑定特定业务名
@@ -97,9 +103,9 @@ fi
 
 echo "==> [4/4] 生成目标底包: $OUTPUT_TAR"
 mkdir -p "$(dirname "$OUTPUT_TAR")"
-cd "$STAGE_DIR"
-tar --numeric-owner -czf "$OUTPUT_TAR" .
-cd - >/dev/null
+# 逐路径保留原底包 owner/mode，新路径归 root:root；不继承 CI runner 的文件元数据。
+python3 "$SCRIPT_DIR/pack-rootfs-preserve-metadata.py" \
+    "$BASE_TAR" "$STAGE_DIR" "$OUTPUT_TAR"
 
 echo "=========================================================="
 echo "✓ 动态构建完成！产物: $OUTPUT_TAR ($(ls -lh "$OUTPUT_TAR" | awk '{print $5}'))"

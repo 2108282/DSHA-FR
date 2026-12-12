@@ -149,6 +149,23 @@ else
     ui_print "- 已跳过底包覆盖，当前用户数据、已装软件包与配置已完整保留！"
 fi
 
+# ZIP 解压器可能清除 setgid/sticky 等特殊位，按构建时生成的清单恢复。
+apply_full_overlay_metadata() {
+    local manifest="$1" overlay="$2" mode rel tab
+    tab=$(printf '\t')
+    while IFS="$tab" read -r mode rel; do
+        case "$mode" in
+            [0-7][0-7][0-7][0-7]) ;;
+            *) return 1 ;;
+        esac
+        case "$rel" in
+            ''|/*|..|../*|*/../*|*/..) return 1 ;;
+        esac
+        [ ! -L "$overlay/$rel" ] && [ -e "$overlay/$rel" ] || return 1
+        chmod "$mode" "$overlay/$rel" || return 1
+    done < "$manifest"
+}
+
 # 解压并镜像层叠通用 rootfs-overlay 增量资产（若刷机包内携带，确保新组件 100% 落地）
 if unzip -l "$ZIPFILE" 2>/dev/null | grep -q "rootfs-overlay/"; then
     ui_print "- 正在层叠通用容器增量资产 (rootfs-overlay)..."
@@ -156,11 +173,11 @@ if unzip -l "$ZIPFILE" 2>/dev/null | grep -q "rootfs-overlay/"; then
     mkdir -p "$TMP_OVERLAY"
     unzip -o "$ZIPFILE" 'rootfs-overlay/*' -d "$TMP_OVERLAY" >&2 2>/dev/null || true
     if [ -d "$TMP_OVERLAY/rootfs-overlay" ]; then
+        unzip -o "$ZIPFILE" 'rootfs-overlay-metadata.txt' -d "$TMP_OVERLAY" >&2 2>/dev/null \
+            || abort "❌ 增量资产缺少权限清单，已取消层叠。"
+        apply_full_overlay_metadata "$TMP_OVERLAY/rootfs-overlay-metadata.txt" "$TMP_OVERLAY/rootfs-overlay" \
+            || abort "❌ 增量资产权限恢复失败，已取消层叠。"
         cp -af "$TMP_OVERLAY/rootfs-overlay/." "$ROOTFS_DIR/"
-        find "$TMP_OVERLAY/rootfs-overlay" -type f \( -name "*.sh" -o -name "*.js" -o -name "*.py" \) 2>/dev/null | while read -r f; do
-            rel_path="${f#$TMP_OVERLAY/rootfs-overlay/}"
-            chmod 755 "$ROOTFS_DIR/$rel_path" 2>/dev/null || true
-        done
     fi
     rm -rf "$TMP_OVERLAY" 2>/dev/null || true
 fi
@@ -178,7 +195,7 @@ done
 # 确保 rootfs 基础目录与挂载保护点结构正确
 chmod 755 "$ROOTFS_DIR/bin" 2>/dev/null || true
 chmod 755 "$ROOTFS_DIR/usr/bin" 2>/dev/null || true
-chmod 777 "$ROOTFS_DIR/tmp" 2>/dev/null || true
+chmod 1777 "$ROOTFS_DIR/tmp" 2>/dev/null || true
 mkdir -p "$ROOTFS_DIR/dev/block"
 mkdir -p "$ROOTFS_DIR/dev/shm"
 mkdir -p "$ROOTFS_DIR/dev/pts"
