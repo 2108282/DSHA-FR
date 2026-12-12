@@ -140,7 +140,7 @@ jobs:
           cd module_source
           chmod +x scripts/*.sh tools/*.sh magisk-module/*.sh magisk-module/scripts/*.sh 2>/dev/null || true
           
-          echo "==> 按照 dsh-magisk 分支规范打包 Lite 热更新外壳 (本轮无内置更新载荷)..."
+          echo "==> 按照 dsh-magisk 分支规范打包 Lite 轻量更新包（含七个基础脚本，确认后覆盖；本轮无历史补丁或容器热更载荷）..."
           ./scripts/build-module.sh --lite
           
           cp -f dist/dsha_ksu_native_lite.zip "$GITHUB_WORKSPACE/dist/dsha_ksu_native_lite.zip"
@@ -204,20 +204,21 @@ jobs:
           body: |
             ## DSHA Native for Root 轻量级联合更新发布 (Lite Release)
 
-            本版本交付前端控制客户端（`magisk-apk`）与 Lite 热更新外壳（`dsh-magisk`）。
-            模块版本为 `0.3.0-alpha.1`；Release Tag 的 `-lite` 仅用于流水线分流，不代表 APK 版本。
-            已纳入 `0.3.0-alpha.1-rootfs` 底包的历史补丁已清空，本轮 Lite 无内置容器补丁，也不包含完整底包。
+            本版本交付前端控制客户端（`magisk-apk`）与 Lite 轻量更新包（`dsh-magisk`）。
+            模块版本为 `0.3.0-alpha.1`（versionCode 166）；Release Tag 的 `-lite` 仅用于流水线分流，不代表 APK 版本。
+            本轮 Lite 保留全部七个基础控制脚本，已清空历史补丁与容器热更载荷，不包含 rootfs 或 Full 共享 overlay。
 
             ### 产物清单：
             1. **`DSHA-FR ${{ env.APK_VERSION }}.apk`** (前端 APK)
                - **构建源分支**：`magisk-apk`
-               - **版本说明**：文件名读取源码 `app/build.gradle` 的实际 `versionName`，本轮为 `0.3.0-alpha.1-u1`。
-            2. **`dsha_ksu_native_lite.zip`** (Lite 热更新外壳)
+               - **版本说明**：文件名读取源码 `app/build.gradle` 的实际 `versionName`，本轮保持已通过验证的 `0.3.0-alpha.1-u1`（versionCode 162）。
+            2. **`dsha_ksu_native_lite.zip`** (Lite 轻量更新包)
                - **构建源分支**：`dsh-magisk`
                - **更新说明**：
-                 - 仅保留安装器、模块元数据与生命周期入口；本轮不携带基础控制脚本、容器增量资产或现场补丁。
-                 - 后续更新载荷仅从 `lite-update/scripts/` 与 `lite-update/rootfs-overlay/` 显式加入，不复用 Full 的共享资产。
+                 - 保留安装器、模块元数据、生命周期入口及 `magisk-module/scripts/` 全部七个基础脚本；仅在用户确认后覆盖 `/data/adb/dsha/scripts/`，拒绝或超时跳过。
+                 - 基础脚本不是 `lite-update/scripts/` 中的可选载荷；后续容器热更仅从 `lite-update/rootfs-overlay/` 显式加入，当前为空，不改写已有 rootfs。
                  - 不会将旧环境升级为完整的新底包；需要完整环境时请使用 Full 模块。
+                 - 本次 Full 共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包同步移动端 1.0.14、设备指南 0.1.19、三个插件管理工具（plugin-lifecycle.py、plugin-manager.py、register-builtin-plugins.py）及包含 smooth-stream 的六项 builtin 清单，修复旧 overlay 合成时的组件回退。
           files: |
             dist/*
           fail_on_unmatched_files: true

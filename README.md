@@ -14,9 +14,9 @@
 
 | 交付物名称 | 产物类型 | 源码源头 | 包含流水线 | 作用与适用场景 |
 | :--- | :---: | :---: | :---: | :--- |
-| **`DSHA-FR 0.3.0-alpha.1-u1.apk`** | Android 前端应用 | `magisk-apk` | **全量 & 轻量** | 原生 Android Root 客户端。实际文件名从源码 `app/build.gradle` 的 `versionName` 读取，两条流水线使用相同版本。 |
-| **`dsha_ksu_native_lite.zip`** | 模块热更新外壳 | `dsh-magisk` | **全量 & 轻量** | 模块版本 `0.3.0-alpha.1`。本轮仅保留安装器、模块元数据与生命周期入口，无基础控制脚本、容器增量资产或现场补丁。 |
-| **`dsha_ksu_native_full.zip`** | 模块全内置完整包 | `dsh-magisk` | **仅全量** | 模块版本 `0.3.0-alpha.1`。包含 `0.3.0-alpha.1-rootfs` 底包与 Full 层叠资产，供完整环境安装使用。 |
+| **`DSHA-FR 0.3.0-alpha.1-u1.apk`** | Android 前端应用 | `magisk-apk` | **全量 & 轻量** | 保持已通过验证的 APK，`versionCode=162`。实际文件名从源码 `app/build.gradle` 的 `versionName` 读取，两条流水线使用相同版本。 |
+| **`dsha_ksu_native_lite.zip`** | 模块轻量更新包 | `dsh-magisk` | **全量 & 轻量** | 模块版本 `0.3.0-alpha.1`，`versionCode=166`。保留安装器、模块元数据、生命周期入口及全部七个基础脚本，当前无容器热更载荷或现场补丁，不含 rootfs。 |
+| **`dsha_ksu_native_full.zip`** | 模块全内置完整包 | `dsh-magisk` | **仅全量** | 模块版本 `0.3.0-alpha.1`，`versionCode=166`。包含 `0.3.0-alpha.1-rootfs` 底包与本次同步的 Full 层叠资产，供完整环境安装使用。 |
 
 ---
 
@@ -35,7 +35,7 @@
 * **交付物（三大件齐全）**：
   1. `DSHA-FR 0.3.0-alpha.1-u1.apk`
   2. `dsha_ksu_native_full.zip`（含全量底包）
-  3. `dsha_ksu_native_lite.zip`（本轮为空壳，无内置更新载荷）
+  3. `dsha_ksu_native_lite.zip`（含七个基础脚本，本轮无容器热更载荷）
   4. 对应 SHA-256 校验和清单。
 * **触发标签（Git Tag）规则**：
   ```yaml
@@ -64,17 +64,17 @@
     - "*Lite*"
   ```
 * **核心红线**：
-  - **轻量打包严禁编译 Full 完整包，绝对严禁去下载 200MB 底包！** 真正实现秒级流水线编译与低带宽快速交付。
+  - **轻量打包严禁编译 Full 完整包，绝对严禁去下载约 687.6MiB 的基准底包！** 实现轻量流水线与低带宽快速交付。
 
 ---
 
 ## 三、 Full 资产与 Lite 更新载荷隔离
 
-已纳入 `0.3.0-alpha.1-rootfs` 的历史补丁不再随 Lite 重复下发。本轮 Lite 是热更新空壳，不会把旧容器升级为新底包；需要完整环境时使用 Full 模块。
+已纳入 `0.3.0-alpha.1-rootfs` 的历史补丁不再随 Lite 重复下发。本轮 Lite 保留七个基础脚本，不会把旧容器升级为新底包；需要完整环境时使用 Full 模块。
 
-* **Full 资产**：`scripts/` 提供宿主基础控制脚本，`rootfs-overlay/` 由 `dynamic-rootfs-merge.sh` 熔铸入完整底包。
-* **Lite 显式载荷**：仅从独立 `lite-update/scripts/` 与 `lite-update/rootfs-overlay/` 读取后续选定的更新文件，不自动复用 Full 的共享脚本、overlay 或历史 `patches/`。
-* **本轮空壳**：上述 Lite 目录当前只有占位文件；外壳包含安装器、`module.prop`、`service/action/uninstall` 入口与 `META-INF`，保留后续受控更新能力，无载荷时不应用容器更新或覆盖宿主控制脚本。
+* **Full 资产**：`magisk-module/scripts/` 提供全部七个宿主基础控制脚本，`rootfs-overlay/` 由 `dynamic-rootfs-merge.sh` 熔铸入完整底包。本次共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包同步移动端 `1.0.14`、设备指南 `0.1.19`、三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单，修复旧 overlay 在合成时回退这些组件的问题。
+* **Lite 基础脚本**：固定保留 `magisk-module/scripts/` 的 start、stop、status、term、lan-proxy、idle-freezer、block-guard 七个脚本。安装器仅在用户确认后覆盖 `/data/adb/dsha/scripts/`，拒绝或超时跳过；基础脚本不是 `lite-update/scripts/` 中的可选载荷。
+* **Lite 容器载荷**：仅从独立 `lite-update/rootfs-overlay/` 读取后续选定的容器更新文件，当前仅有占位文件，不改写已有 rootfs。Lite 还包含安装器、`module.prop`、`service/action/uninstall` 入口与 `META-INF`，不自动复用 Full 的共享 overlay 或历史 `patches/`，不携带 rootfs。
 
 ---
 

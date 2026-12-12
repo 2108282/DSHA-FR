@@ -11,18 +11,18 @@ DSHA 采用清晰的职责隔离架构，杜绝在单个分支内混合不同平
 | 分支名称 | 定位与职责 | 产出物 |
 | :--- | :--- | :--- |
 | **`magisk-apk`** | **Android 前端客户端源码** (Java 17, minSdk 31, 纯 64 位)<br>承载 WebView UI (`:3080`)、3095 硬件能力桥 (`HttpShellService`)、PTY 终端会话连接器，包体约 25MB。 | `DSHA-FR <版本>.apk` |
-| **`dsh-magisk`** | **Linux 底座与模块源码**<br>包含控制脚本（`scripts/`）、模块安装器（`customize.sh` / `customize.lite.sh`）、Full 层叠（`rootfs-overlay/`）与独立 Lite 更新载荷（`lite-update/`）。 | `dsha_ksu_native_lite.zip`（本轮为空壳）<br>`dsha_ksu_native_full.zip` |
+| **`dsh-magisk`** | **Linux 底座与模块源码**<br>包含控制脚本（`scripts/`）、模块安装器（`customize.sh` / `customize.lite.sh`）、Full 层叠（`rootfs-overlay/`）与独立 Lite 容器更新载荷（`lite-update/`）。 | `dsha_ksu_native_lite.zip`（七个基础控制脚本，无 rootfs）<br>`dsha_ksu_native_full.zip` |
 | **`dsha-for-root.x`** | **统一发版调度分支（流水线收口）**<br>本分支不存放任何业务源码，专职管理 GitHub Actions 联合总装流水线（`.github/workflows/package-*.yml`）。 | 自动拉取上述两分支源码，联合打包并发布 GitHub Releases |
 
 ---
 
 ## 二、 代码提交与双轨修补规范（核心铁律）
 
-本轮模块版本为 `0.3.0-alpha.1`，前端 APK 版本为 `0.3.0-alpha.1-u1`。已纳入 `0.3.0-alpha.1-rootfs` 的历史补丁已清空；Lite 当前只保留安装器、模块元数据与生命周期入口，不携带基础控制脚本、容器资产或现场补丁。后续更新按以下独立载荷规则维护：
+本轮模块版本为 `0.3.0-alpha.1`（`versionCode=166`），前端 APK 保持已通过验证的 `0.3.0-alpha.1-u1`（`versionCode=162`）。已纳入 `0.3.0-alpha.1-rootfs` 的历史热更新不再下发；Lite 保留安装器、模块元数据、生命周期入口及 `magisk-module/scripts/` 全部七个基础脚本，当前无容器热更载荷，不携带 rootfs。后续更新按以下规则维护：
 
 ### 1. 通用增量文件维护（面向 `rootfs-overlay/`）
 * **规则**：Full 包需要在容器 Linux 系统（`/data/adb/dsha/rootfs/`）内新增或修改的文件，放在 `rootfs-overlay/` 对应路径下；Lite 更新另行显式选择载荷。
-  - 例如修改移动端样式：修改 `rootfs-overlay/root/dsha-web-mobile/lib/client.js`；
+  - 例如修改移动端样式：修改 `rootfs-overlay/root/dsh-mobile-lite/lib/client.js`；
   - 例如新增局域网代理实体：放入 `rootfs-overlay/root/.dsh/dsha-lan-proxy.js`；
   - 例如修改系统解析或 hosts：放入 `rootfs-overlay/etc/resolv.conf`。
 * **Full 层叠机制与 Lite 隔离**：
@@ -30,17 +30,17 @@ DSHA 采用清晰的职责隔离架构，杜绝在单个分支内混合不同平
   - **Lite 增量包**：不打包共享 `rootfs-overlay/`；仅从 `lite-update/rootfs-overlay/` 收集明确选定的容器更新。当前目录只有占位文件，无实际载荷。
   - **红线约束**：**严禁在安装脚本中针对具体业务文件名进行硬编码！** 后续 Lite 容器变更使用独立 `lite-update/rootfs-overlay/` 镜像通道，避免重复应用底包已有内容。
 
-### 2. 五大基础控制脚本维护（面向 `scripts/` 与 `magisk-module/scripts/`）
-* **范围**：`start.sh`、`stop.sh`、`status.sh`、`term.sh`、`lan-proxy.sh`。
+### 2. 七个基础控制脚本维护（面向 `scripts/` 与 `magisk-module/scripts/`）
+* **范围**：`start.sh`、`stop.sh`、`status.sh`、`term.sh`、`lan-proxy.sh`、`idle-freezer.sh`、`block-guard.sh`。
 * **规则**：
-  - 这五大脚本由宿主机 Magisk/KernelSU 直接调度，专职负责进程生命周期管理；
-  - 严禁在此目录混入任何增量补丁；Full 包打包此目录，Lite 不自动复用；
-  - 后续需要下发 Lite 基础脚本更新时，只将选定文件放入 `lite-update/scripts/`。当前目录只有占位文件，无脚本载荷。
+  - 这七个脚本由宿主机 Magisk/KernelSU 调度，负责运行时控制；
+  - 严禁在此目录混入任何增量补丁；Full 与 Lite 均打包 `magisk-module/scripts/` 全部七个基础脚本；
+  - Lite 安装器独立询问是否覆盖 `/data/adb/dsha/scripts/`，仅在用户确认后应用，拒绝或超时跳过；基础脚本不是 `lite-update/scripts/` 中的可选载荷。
 
-### 3. 历史现场补丁清理与 Lite 空壳边界
+### 3. 历史现场补丁清理与 Lite 容器更新边界
 * 已纳入底包的历史 `patches/` 内容不再随本轮 Lite 分发，也不把共享 `magisk-module/patches/` 作为 Lite 输入。
-* 当前 `lite-update/scripts/` 与 `lite-update/rootfs-overlay/` 只有占位文件；安装器保留通用更新能力，无载荷时不应用容器更新或覆盖宿主控制脚本。
-* 空壳 Lite 不能把旧容器升级为新底包；需要完整 `0.3.0-alpha.1-rootfs` 环境时使用 Full 模块。
+* 当前 `lite-update/rootfs-overlay/` 只有占位文件；无容器载荷时不改写 rootfs，基础脚本覆盖仍独立询问用户。
+* Lite 不含 rootfs，不能把旧容器升级为新底包；需要完整 `0.3.0-alpha.1-rootfs` 环境时使用 Full 模块。
 
 ---
 
@@ -52,8 +52,8 @@ DSHA 采用清晰的职责隔离架构，杜绝在单个分支内混合不同平
 * **定位**：对外交付的**全家桶正式大版本**。
 * **交付产物（三大件齐全）**：
   1. `DSHA-FR 0.3.0-alpha.1-u1.apk`（Android 前端安装包，版本读取源码 `versionName`）
-  2. `dsha_ksu_native_full.zip`（全内置完整刷机模块，含底包，约 200MB）
-  3. `dsha_ksu_native_lite.zip`（本轮为无内置更新载荷的热更新外壳）
+  2. `dsha_ksu_native_full.zip`（全内置完整刷机模块，含底包，约 694MiB）
+  3. `dsha_ksu_native_lite.zip`（含七个基础脚本，本轮无容器热更载荷）
   4. 对应的 SHA-256 校验和文件。
 * **触发标签（Tags）规则**：
   ```yaml
@@ -73,7 +73,7 @@ DSHA 采用清晰的职责隔离架构，杜绝在单个分支内混合不同平
 * **定位**：快速迭代修复、补丁升级的**极速发布通道**。
 * **交付产物（两件套）**：
   1. `DSHA-FR 0.3.0-alpha.1-u1.apk`（Android 前端安装包，与全量通道相同）
-  2. `dsha_ksu_native_lite.zip`（本轮为无内置更新载荷的热更新外壳）
+  2. `dsha_ksu_native_lite.zip`（含七个基础脚本，本轮无容器热更载荷）
   3. 对应的 SHA-256 校验和文件。
 * **触发标签（Tags）规则**：
   ```yaml
@@ -82,7 +82,7 @@ DSHA 采用清晰的职责隔离架构，杜绝在单个分支内混合不同平
     - "*Lite*"
   ```
 * **核心红线**：
-  - **轻量打包严禁编译 Full 完整包，严禁下载 200MB 底包！**
+  - **轻量打包严禁编译 Full 完整包，严禁下载约 687.6MiB 的基准底包！**
   - 构建产物只保留 APK + Lite，实现秒级编译与极速交付。
 
 ---
@@ -113,7 +113,7 @@ bash tools/export-rootfs.sh --clone
 bash scripts/build-module.sh --lite
 ```
 * 产物：`dist/dsha_ksu_native_lite.zip`；
-* 特性：仅收集 `lite-update/scripts/` 与 `lite-update/rootfs-overlay/` 的显式更新载荷；本轮无载荷，只输出热更新外壳。
+* 特性：从 `magisk-module/scripts/` 固定打包全部七个基础脚本，确认后才覆盖；额外容器更新仅从 `lite-update/rootfs-overlay/` 显式选择，本轮为空。不打包共享 overlay、历史 patches 或 rootfs。
 
 ### 2. 打包全内置完整包 (Full)
 ```bash
@@ -121,6 +121,7 @@ bash scripts/build-module.sh full
 ```
 * 产物：`dist/dsha_ksu_native_full.zip`；
 * 特性：自动检测本地 `rootfs.tar.gz`（若无则自动拉取基准底包），调用 `dynamic-rootfs-merge.sh` 将 `rootfs-overlay/` 深度熔铸入底包。
+* 本次 Full 的共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包同步移动端 `1.0.14`、设备指南 `0.1.19`、三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单，修复旧 overlay 在合成时回退这些组件的问题。
 
 ### 3. 本地模拟流水线总装 (在 `dsha-for-root.x` 分支)
 ```bash

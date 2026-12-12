@@ -67,6 +67,7 @@ echo "✓ 产物 2 完成: $DIST_DIR/dsha_ksu_native_lite.zip"
 echo "  -> 按照 dsh-magisk 规范动态层叠熔铸底包并打包全内置 Full 包..."
 ROOTFS_TAG="$ROOTFS_TAG" ROOTFS_SHA256="$ROOTFS_SHA256" ./scripts/build-module.sh full
 cp -f dist/dsha_ksu_native_full.zip "$DIST_DIR/dsha_ksu_native_full.zip"
+cp -f dist/full-verification.json "$DIST_DIR/full-verification.json"
 echo "✓ 产物 3 完成: $DIST_DIR/dsha_ksu_native_full.zip"
 cd "$ROOT_DIR"
 

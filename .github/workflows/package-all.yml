@@ -213,6 +213,7 @@ jobs:
           
           cp -f dist/dsha_ksu_native_lite.zip "$GITHUB_WORKSPACE/dist/dsha_ksu_native_lite.zip"
           cp -f dist/dsha_ksu_native_full.zip "$GITHUB_WORKSPACE/dist/dsha_ksu_native_full.zip"
+          cp -f dist/full-verification.json "$GITHUB_WORKSPACE/dist/full-verification.json"
           cd "$GITHUB_WORKSPACE"
 
       - name: 收集产物 2 与 3：核心完整包与 Lite 包
