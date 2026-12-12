@@ -225,7 +225,7 @@ jobs:
       # ============================================================
       - name: 计算发布版本 Tag
         id: release_tag
-        if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/dsha-for-root.x' || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
         run: |
           set -euo pipefail
           echo "tag=${VERSION}" >> "$GITHUB_OUTPUT"
