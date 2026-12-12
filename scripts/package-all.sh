@@ -2,7 +2,7 @@
 # ============================================================
 # package-all.sh — DSHA 三大产物一键本地/CI打包总装脚本
 # 最终产物 (一共 3 个):
-#   1. dist/DSHA-FR <VERSION>.apk    (前端 APK, 来自 magisk-apk)
+#   1. dist/DSHA-FR <APK_VERSION>.apk (前端 APK, 版本读取 magisk-apk)
 #   2. dist/dsha_ksu_native_full.zip (核心完整包, 来自 dsh-magisk)
 #   3. dist/dsha_ksu_native_lite.zip (核心 Lite 包, 来自 dsh-magisk)
 # ============================================================
@@ -12,7 +12,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 mkdir -p "$DIST_DIR"
 
-VERSION="${1:-0.2.2-rc.1-u1}"
+VERSION="${1:-0.3.0-alpha.1}"
 ROOTFS_TAG="${ROOTFS_TAG:-0.3.0-alpha.1-rootfs}"
 ROOTFS_SHA256="${ROOTFS_SHA256:-}"
 if [ -z "$ROOTFS_SHA256" ] && [ "$ROOTFS_TAG" = "0.3.0-alpha.1-rootfs" ]; then
@@ -40,11 +40,17 @@ REPO_URL="${REPO_URL:-https://github.com/2108282/DSHA-FR.git}"
 echo "==> [1/3] 获取并构建前端 APK (源自 magisk-apk 分支)..."
 git clone --depth=1 -b magisk-apk "$REPO_URL" "$STAGE_DIR/apk_src"
 cd "$STAGE_DIR/apk_src"
+APK_VERSION=$(awk -F '"' '/^[[:space:]]*versionName[[:space:]]+"/ { print $2 }' app/build.gradle)
+if [[ ! "$APK_VERSION" =~ ^[0-9][0-9A-Za-z.+_-]*$ ]]; then
+    echo "错误：app/build.gradle 必须包含唯一有效的 versionName 字面量。" >&2
+    exit 1
+fi
+echo "前端 APK 版本号: $APK_VERSION（独立于总装版本 ${VERSION}）"
 chmod +x gradlew
 ./gradlew :app:assembleStandardRelease --stacktrace
 ORIG_APK=$(ls app/build/outputs/apk/standard/release/*.apk | head -1)
-cp -f "$ORIG_APK" "$DIST_DIR/DSHA-FR ${VERSION}.apk"
-echo "✓ 产物 1 完成: $DIST_DIR/DSHA-FR ${VERSION}.apk"
+cp -f "$ORIG_APK" "$DIST_DIR/DSHA-FR ${APK_VERSION}.apk"
+echo "✓ 产物 1 完成: $DIST_DIR/DSHA-FR ${APK_VERSION}.apk"
 cd "$ROOT_DIR"
 
 # 2. 检出或准备核心模块源码 (dsh-magisk 分支)
@@ -67,7 +73,7 @@ cd "$ROOT_DIR"
 # 3. 产物汇总与校验和计算
 echo "==> [3/3] 计算 3 大交付物 SHA-256 校验和..."
 cd "$DIST_DIR"
-sha256sum "DSHA-FR ${VERSION}.apk" | tee "DSHA-FR ${VERSION}.apk.sha256"
+sha256sum "DSHA-FR ${APK_VERSION}.apk" | tee "DSHA-FR ${APK_VERSION}.apk.sha256"
 sha256sum dsha_ksu_native_full.zip | tee dsha_ksu_native_full.zip.sha256
 sha256sum dsha_ksu_native_lite.zip | tee dsha_ksu_native_lite.zip.sha256
 

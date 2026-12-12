@@ -14,9 +14,9 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: "自定义发布 Release Tag (例如 0.1.5rc.2-u2.1-lite)"
+        description: "自定义发布 Release Tag (例如 0.3.0-alpha.1-lite；APK 版本独立读取源码)"
         required: false
-        default: "0.1.5rc.2-u2.1-lite"
+        default: "0.3.0-alpha.1-lite"
       prerelease:
         description: "是否标记为预发布 (Pre-release)"
         type: boolean
@@ -52,6 +52,17 @@ jobs:
           repository: ${{ github.repository }}
           ref: dsh-magisk
           path: module_source
+
+      - name: 读取 APK 源码版本号（独立于 Release Tag）
+        run: |
+          set -euo pipefail
+          APK_VERSION=$(awk -F '"' '/^[[:space:]]*versionName[[:space:]]+"/ { print $2 }' apk_source/app/build.gradle)
+          if [[ ! "$APK_VERSION" =~ ^[0-9][0-9A-Za-z.+_-]*$ ]]; then
+            echo "::error::app/build.gradle 必须包含唯一有效的 versionName 字面量。"
+            exit 1
+          fi
+          echo "APK_VERSION=$APK_VERSION" >> "$GITHUB_ENV"
+          echo "前端 APK 版本号: $APK_VERSION"
 
       # ============================================================
       # 2. 准备统一构建环境 (JDK 17 + Android SDK + Python 3.11)
@@ -117,8 +128,8 @@ jobs:
         run: |
           set -euo pipefail
           APK_SRC=$(ls apk_source/app/build/outputs/apk/standard/release/*.apk | head -1)
-          cp -f "$APK_SRC" "dist/DSHA-FR 0.1.5rc.2-u2.1-lite.apk"
-          echo "✓ 产物 1 已就绪 (前端 APK): dist/DSHA-FR 0.1.5rc.2-u2.1-lite.apk ($(ls -lh "dist/DSHA-FR 0.1.5rc.2-u2.1-lite.apk" | awk '{print $5}'))"
+          cp -f "$APK_SRC" "dist/DSHA-FR ${APK_VERSION}.apk"
+          echo "✓ 产物 1 已就绪 (前端 APK): dist/DSHA-FR ${APK_VERSION}.apk ($(ls -lh "dist/DSHA-FR ${APK_VERSION}.apk" | awk '{print $5}'))"
 
       # ============================================================
       # 4. 严格按照 dsh-magisk 分支规范仅构建核心 Lite 极速热更新模块
@@ -129,7 +140,7 @@ jobs:
           cd module_source
           chmod +x scripts/*.sh tools/*.sh magisk-module/*.sh magisk-module/scripts/*.sh 2>/dev/null || true
           
-          echo "==> 按照 dsh-magisk 分支规范打包极速热更新 Lite 包 (含五大基础控制脚本与代理实体)..."
+          echo "==> 按照 dsh-magisk 分支规范打包 Lite 热更新外壳 (本轮无内置更新载荷)..."
           ./scripts/build-module.sh --lite
           
           cp -f dist/dsha_ksu_native_lite.zip "$GITHUB_WORKSPACE/dist/dsha_ksu_native_lite.zip"
@@ -147,7 +158,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum "DSHA-FR 0.1.5rc.2-u2.1-lite.apk" | tee "DSHA-FR 0.1.5rc.2-u2.1-lite.apk.sha256"
+          sha256sum "DSHA-FR ${APK_VERSION}.apk" | tee "DSHA-FR ${APK_VERSION}.apk.sha256"
           sha256sum dsha_ksu_native_lite.zip | tee dsha_ksu_native_lite.zip.sha256
           echo "=========================================================="
           echo "              轻量级核心产物打包汇总清单 (APK + Lite)     "
@@ -178,7 +189,7 @@ jobs:
           elif [ -n "${{ inputs.release_tag }}" ]; then
             TAG_NAME="${{ inputs.release_tag }}"
           else
-            TAG_NAME="0.1.5rc.2-u2.1-lite"
+            TAG_NAME="0.3.0-alpha.1-lite"
           fi
           echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
 
@@ -193,23 +204,20 @@ jobs:
           body: |
             ## DSHA Native for Root 轻量级联合更新发布 (Lite Release)
 
-            本版本为前端控制客户端（`magisk-apk`）与原生 Root 极速热更新模块（`dsh-magisk`）的轻量化协同交付版本。
-            **专为已有基础环境的用户打造，无需下载 200MB+ 完整底包，极速更新！**
+            本版本交付前端控制客户端（`magisk-apk`）与 Lite 热更新外壳（`dsh-magisk`）。
+            模块版本为 `0.3.0-alpha.1`；Release Tag 的 `-lite` 仅用于流水线分流，不代表 APK 版本。
+            已纳入 `0.3.0-alpha.1-rootfs` 底包的历史补丁已清空，本轮 Lite 无内置容器补丁，也不包含完整底包。
 
             ### 产物清单：
-            1. **`DSHA-FR 0.1.5rc.2-u2.1-lite.apk`** (前端 APK)
+            1. **`DSHA-FR ${{ env.APK_VERSION }}.apk`** (前端 APK)
                - **构建源分支**：`magisk-apk`
-               - **更新说明**：
-                 - 局域网访问控制器重构，彻底剥离 Java 层复杂握手与内置代理；
-                 - 局域网 3081 开关确定性即时下发底层核心模块；
-                 - 支持毫秒级热更 Token 与独立设备桥自愈核验，保护通知与审批通道 100% 稳定。
-            2. **`dsha_ksu_native_lite.zip`** (核心 Lite 极速热更新模块)
+               - **版本说明**：文件名读取源码 `app/build.gradle` 的实际 `versionName`，本轮为 `0.3.0-alpha.1-u1`。
+            2. **`dsha_ksu_native_lite.zip`** (Lite 热更新外壳)
                - **构建源分支**：`dsh-magisk`
                - **更新说明**：
-                 - 正式收口 `lan-proxy.sh` 为五大基础控制脚本之一；
-                 - 核心模块常驻/按需拉起 3081 局域网反向代理，支持 HTTP & WebSocket 全双工流；
-                 - 实施强凭据绑定与失效 Cookie 强制清空机制，彻底修复换 Token 失效漏洞；
-                 - 彻底移除后台周期定时器，基于 Linux 内核信号驱动，实现待机 0% CPU 与 0 功耗。
+                 - 仅保留安装器、模块元数据与生命周期入口；本轮不携带基础控制脚本、容器增量资产或现场补丁。
+                 - 后续更新载荷仅从 `lite-update/scripts/` 与 `lite-update/rootfs-overlay/` 显式加入，不复用 Full 的共享资产。
+                 - 不会将旧环境升级为完整的新底包；需要完整环境时请使用 Full 模块。
           files: |
             dist/*
           fail_on_unmatched_files: true

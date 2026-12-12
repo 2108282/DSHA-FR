@@ -18,9 +18,9 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: "自定义发布 Release Tag (例如 0.2.2-rc.1-u1)"
+        description: "自定义发布 Release Tag (例如 0.3.0-alpha.1；APK 版本独立读取源码)"
         required: false
-        default: "0.2.2-rc.1-u1"
+        default: "0.3.0-alpha.1"
       rootfs_tag:
         description: "基准纯净底包 Release Tag (默认 0.3.0-alpha.1-rootfs；自定义 tag 须提供对应 SHA256)"
         required: false
@@ -60,7 +60,7 @@ jobs:
           elif [ -n "${{ inputs.release_tag }}" ]; then
             V="${{ inputs.release_tag }}"
           else
-            V="0.2.2-rc.1-u1"
+            V="0.3.0-alpha.1"
           fi
           echo "VERSION=$V" >> "$GITHUB_ENV"
           echo "VERSION=$V" >> "$GITHUB_OUTPUT"
@@ -82,6 +82,17 @@ jobs:
           repository: ${{ github.repository }}
           ref: dsh-magisk
           path: module_source
+
+      - name: 读取 APK 源码版本号（独立于 Release Tag）
+        run: |
+          set -euo pipefail
+          APK_VERSION=$(awk -F '"' '/^[[:space:]]*versionName[[:space:]]+"/ { print $2 }' apk_source/app/build.gradle)
+          if [[ ! "$APK_VERSION" =~ ^[0-9][0-9A-Za-z.+_-]*$ ]]; then
+            echo "::error::app/build.gradle 必须包含唯一有效的 versionName 字面量。"
+            exit 1
+          fi
+          echo "APK_VERSION=$APK_VERSION" >> "$GITHUB_ENV"
+          echo "前端 APK 版本号: $APK_VERSION"
 
       # ============================================================
       # 2. 准备统一构建环境 (JDK 17 + Android SDK + Python 3.11)
@@ -147,8 +158,8 @@ jobs:
         run: |
           set -euo pipefail
           APK_SRC=$(ls apk_source/app/build/outputs/apk/standard/release/*.apk | head -1)
-          cp -f "$APK_SRC" "dist/DSHA-FR ${VERSION}.apk"
-          echo "✓ 产物 1 已就绪 (前端 APK): dist/DSHA-FR ${VERSION}.apk ($(ls -lh "dist/DSHA-FR ${VERSION}.apk" | awk '{print $5}'))"
+          cp -f "$APK_SRC" "dist/DSHA-FR ${APK_VERSION}.apk"
+          echo "✓ 产物 1 已就绪 (前端 APK): dist/DSHA-FR ${APK_VERSION}.apk ($(ls -lh "dist/DSHA-FR ${APK_VERSION}.apk" | awk '{print $5}'))"
 
       # ============================================================
       # 3.5 准备基准 RootFS 纯净底包 (0.3.0-alpha.1-rootfs)
@@ -217,7 +228,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum "DSHA-FR ${VERSION}.apk" | tee "DSHA-FR ${VERSION}.apk.sha256"
+          sha256sum "DSHA-FR ${APK_VERSION}.apk" | tee "DSHA-FR ${APK_VERSION}.apk.sha256"
           sha256sum dsha_ksu_native_full.zip | tee dsha_ksu_native_full.zip.sha256
           sha256sum dsha_ksu_native_lite.zip | tee dsha_ksu_native_lite.zip.sha256
           echo "=========================================================="
