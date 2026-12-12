@@ -6,7 +6,8 @@ Only Python's standard library is needed. Archives are never extracted: file
 contents are hashed in 1 MiB chunks, and only metadata, digests and a few small
 manifests remain in memory. Exit 0 means every check passed; exit 1 means the
 JSON report contains exact failures. New paths are allowed; base paths cannot
-disappear. The base must already contain the synchronized release payload.
+disappear. Smooth Stream is pinned to the adjacent release manifest; other
+synchronized payloads must already be present in the fresh base.
 """
 from __future__ import annotations
 
@@ -36,7 +37,11 @@ ENTITIES = {
     "dsh-smooth-stream": "root/dsh-smooth-stream",
 }
 VERSIONS = {"dsh-mobile-lite": "1.0.14", "dsh-device-shell-guide": "0.1.19",
-            "dsh-smooth-stream": "0.12.2"}
+            "dsh-smooth-stream": "0.12.3"}
+SMOOTH_ROOT = "root/dsh-smooth-stream/"
+SMOOTH_RELEASE = Path(__file__).with_name("smooth-stream-release.json")
+SMOOTH_REQUIRED = {"package.json", "cordis.patch.yml", "lib/index.js", "lib/client.js"}
+SMOOTH_COMPAT = ">=0.3.0-alpha.1 <0.4.0"
 PROFILE = "root/.dsh/profiles/web/package.json"
 BUILTIN = "root/dsha-builtin.txt"
 MOBILE = "root/dsh-mobile-lite/"
@@ -262,6 +267,70 @@ def compare_overlay(report, base, inner, overlay):
           synchronized_files=evidence, base_gitignore_optional=True)
 
 
+def smooth_stream_release(report, inner, overlay, captures):
+    """Pin both archive layers to the reviewed npm payload, independently of base."""
+    failures, evidence, compatibility = [], [], {}
+    try:
+        release = json.loads(SMOOTH_RELEASE.read_text(encoding="utf-8"))
+        if not isinstance(release, dict):
+            raise ValueError("release manifest must be a JSON object")
+        files = release.get("files")
+        if not isinstance(files, dict) or not files:
+            raise ValueError("release files must be a nonempty path-to-sha256 mapping")
+        if release.get("version") != VERSIONS["dsh-smooth-stream"]:
+            raise ValueError("release version must be " + VERSIONS["dsh-smooth-stream"])
+        if not isinstance(release.get("source_commit"), str) or not release["source_commit"].strip():
+            raise ValueError("release source_commit is missing")
+        for rel, digest in files.items():
+            if not isinstance(rel, str) or canonical(rel) != rel or rel == ".":
+                raise ValueError("invalid release relative path: " + repr(rel))
+            if (not isinstance(digest, str) or len(digest) != 64
+                    or any(c not in "0123456789abcdef" for c in digest)):
+                raise ValueError("invalid release sha256 for " + rel)
+    except (OSError, ValueError, TypeError) as exc:
+        check(report, "smooth_stream_release", [{"path": str(SMOOTH_RELEASE),
+              "reason": "invalid/missing release manifest", "error": str(exc)}])
+        return
+    for rel in sorted(SMOOTH_REQUIRED - files.keys()):
+        failures.append({"path": SMOOTH_ROOT + rel,
+                         "reason": "critical entry absent from release manifest"})
+    for rel, digest in sorted(files.items()):
+        path = SMOOTH_ROOT + rel
+        outer = overlay.get(path)
+        after = effective(inner, path) if path in inner else None
+        row = {"path": path, "release_sha256": digest,
+               "inner_sha256": after.get("sha256") if after else None,
+               "outer_sha256": outer.get("sha256") if outer else None}
+        evidence.append(row)
+        for layer, entry in (("inner", after), ("outer", outer)):
+            if not entry or entry["kind"] != "file" or entry.get("sha256") != digest:
+                failures.append({**row, "layer": layer,
+                                 "reason": "release file missing, not ordinary, or sha256 differs"})
+    path = SMOOTH_ROOT + "package.json"
+    try:
+        package = json.loads(captures[path])
+        if not isinstance(package, dict):
+            raise ValueError("expected a JSON object")
+        for field, group, key in (
+                ("engines.dsh", "engines", "dsh"),
+                ("peerDependencies.@deepseek-ai/dsh-client-ui-chat", "peerDependencies",
+                 "@deepseek-ai/dsh-client-ui-chat"),
+                ("peerDependencies.@deepseek-ai/dsh-client-ui-renderer", "peerDependencies",
+                 "@deepseek-ai/dsh-client-ui-renderer")):
+            value = package.get(group, {})
+            value = value.get(key) if isinstance(value, dict) else None
+            compatibility[field] = value
+            if (not isinstance(value, str)
+                    or SMOOTH_COMPAT not in [" ".join(branch.split()) for branch in value.split("||")]):
+                failures.append({"path": path, "field": field, "actual": value,
+                                 "required_range_branch": SMOOTH_COMPAT})
+    except (KeyError, ValueError, UnicodeError) as exc:
+        failures.append({"path": path, "reason": "invalid/missing smooth manifest", "error": str(exc)})
+    check(report, "smooth_stream_release", failures, manifest=str(SMOOTH_RELEASE),
+          version=release["version"], source_commit=release["source_commit"],
+          release_files=len(files), files=evidence, compatibility=compatibility)
+
+
 def plugin_state(report, inner, captures):
     failures, versions, links = [], {}, {}
 
@@ -418,6 +487,7 @@ def verify(base_path, zip_path, report):
         overlay_manifest(report, archive, members, base, overlay)
     compare_archives(report, base, inner, overlay, base_captures, captures)
     compare_overlay(report, base, inner, overlay)
+    smooth_stream_release(report, inner, overlay, captures)
     plugin_state(report, inner, captures)
     report["counts"] = {"base_paths": len(base), "full_paths": len(inner),
                         "outer_overlay_paths": len(overlay),

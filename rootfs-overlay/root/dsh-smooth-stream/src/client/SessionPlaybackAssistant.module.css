@@ -1,0 +1,78 @@
+/* The official AssistantMarkdown root follows this non-layout anchor. Its
+   first child is the block flex column: empty Markdown wrappers must keep
+   their keyed instances without contributing its 16px inter-block gap.
+   Match rendered emptiness, including whitespace that parses to no children;
+   paragraphs, code, images and reasoning contents are left untouched. */
+.projectionAnchor + div > div:first-child > div:empty {
+  display: none;
+}
+
+/* A null card renderer keeps its React instance and follow ref, but no box. */
+.atomicHost:empty {
+  display: none;
+}
+
+/* The flow controller caches the two retained-empty shapes on the native seat
+   and slot. No ancestor selector needs to inspect the rendered Markdown tree.
+   Keep keyed renderers mounted, including their refs and disclosure state. */
+.flowScope[data-smooth-layout] [data-smooth-empty] {
+  height: 0;
+  min-height: 0;
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+/* Keep hidden/search surfaces and sibling spacing in CSS, while structural
+   emptiness is a transition-only marker. The scoped sibling reset outranks
+   the native A ~ B rule (12 attribute/class units versus 11); the older-history
+   reset likewise wins without relying on stylesheet order or !important. */
+.flowScope[data-slot="conversation.chat.flow"][data-smooth-layout]:not([hidden])
+  > [data-smooth-layout-item]:not([hidden]):not([data-text-interaction-surface]):not(:empty),
+.flowScope[data-slot="conversation.chat.flow"][data-smooth-layout]:not([hidden])
+  > [data-smooth-layout-item]:not([hidden]):not([data-text-interaction-surface]):not(:empty)
+  ~ [data-smooth-layout-item]:not([hidden]):not([data-text-interaction-surface]):not(:empty),
+.flowScope[data-slot="conversation.chat.flow"][data-smooth-layout]:not([hidden]):not(:first-child)
+  > [data-smooth-layout-item]:not([hidden]):not([data-text-interaction-surface]):not(:empty) {
+  margin-top: 0;
+}
+
+.flowScope[data-slot="conversation.chat.flow"][data-smooth-layout]:not([hidden])
+  > [data-smooth-layout-item]:not([hidden]):not([data-text-interaction-surface]):not(:empty):not([data-smooth-layout-item="empty"])
+  ~ [data-smooth-layout-item]:not([hidden]):not([data-text-interaction-surface]):not(:empty):not([data-smooth-layout-item="empty"]),
+/* Preserve the native first-row gap after the older-history control. */
+.flowScope[data-slot="conversation.chat.flow"][data-smooth-layout]:not([hidden]):not(:first-child)
+  > [data-smooth-layout-item]:not([hidden]):not([data-text-interaction-surface]):not(:empty):not([data-smooth-layout-item="empty"]),
+/* A retained empty predecessor also matches the stronger sibling reset. */
+.flowScope[data-slot="conversation.chat.flow"][data-smooth-layout]:not([hidden]):not(:first-child)
+  > [data-smooth-layout-item]:not([hidden]):not([data-text-interaction-surface]):not(:empty)
+  ~ [data-smooth-layout-item]:not([hidden]):not([data-text-interaction-surface]):not(:empty):not([data-smooth-layout-item="empty"]) {
+  margin-top: var(--dsh-chat-flow-gap, 4px);
+}
+
+/* Treat retained empty neighbours like native hidden seats. Otherwise the
+   native response/process adjacency rules can still assign a phantom 12px
+   gap to the following row, even though its empty predecessor is collapsed.
+   Preserve the following row's own response/question/process/status policy. */
+.flowScope[data-slot="conversation.chat.flow"][data-smooth-layout]:not([hidden])
+  > [data-chat-group-part="response"][data-smooth-empty="assistant"]
+  + :not([hidden]):not([data-chat-group-part="response"]):not([data-chat-flow-kind="question-reply"]):not([data-chat-flow-kind="turn-process"]):not([data-chat-running]):not([data-submission-echo]):not([data-pending-steering]):not([data-smooth-steering]),
+.flowScope[data-slot="conversation.chat.flow"][data-smooth-layout]:not([hidden])
+  > :is([data-chat-flow-kind="command"], [data-chat-flow-kind="context"], [data-chat-flow-kind="model-retry"])[data-smooth-empty="atomic"]
+  + [data-chat-flow-kind="user"] {
+  --dsh-chat-flow-gap: initial;
+}
+
+/* Native group seats keep their elements. Cached membership removes the queued
+   4px-per-seat accumulation; native variables still own each visible gap. */
+.flowScope[data-smooth-layout]
+  :global([data-step-process-content][data-chat-flow][data-smooth-layout-group])
+  > [data-chat-node-key][data-chat-flow-key][data-smooth-layout-item]:not([hidden]) {
+  margin-top: 0;
+}
+
+.flowScope[data-smooth-layout]
+  :global([data-step-process-content][data-chat-flow][data-smooth-layout-group])
+  > [data-chat-flow-key][data-smooth-layout-item="content"]:not([hidden])
+  ~ [data-chat-flow-key][data-smooth-layout-item="content"]:not([hidden]) {
+  margin-top: var(--dsh-chat-flow-gap, 4px);
+}

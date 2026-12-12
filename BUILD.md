@@ -130,6 +130,7 @@ bash scripts/build-module.sh full
 * 特性：自动检测本地 `rootfs.tar.gz`（若无则自动拉取基准底包），调用 `dynamic-rootfs-merge.sh` 将 `rootfs-overlay/` 深度熔铸入底包。
 * 本次同步：共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包对齐移动端 `1.0.14`、设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单，修复旧 overlay 在合成时回退这些组件的问题。Full 继续应用共享 overlay，发布前仍须核对合成结果与来源。
 * 权限与验收：合成归档逐路径保留原底包 uid/gid/mode；ZIP 外层 overlay 附带权限清单，安装时恢复特殊权限位。打包末尾强制核验 Full 内嵌文件、插件登记、基础脚本及元数据，任一不符即失败，输出 `dist/full-verification.json`；云构建将报告作为 Artifact 保留。
+* smooth-stream 更新：原发布底包继续保留 0.12.2；Full overlay 携带来自插件 `main` 提交 `22f0a7b` 的 0.12.3 完整发行文件，兼容当前 DSH 0.3.0-alpha.1 且上限为 `<0.4.0`。`tools/smooth-stream-release.json` 固定每个发行文件的 SHA-256，成品验收同时检查内嵌 rootfs 与外层 overlay；这次插件更新不进入 Lite，不重新导出或替换原 rootfs Release。
 
 ### 3. 本地模拟流水线总装 (在 `dsha-for-root.x` 分支)
 ```bash

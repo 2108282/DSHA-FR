@@ -1,0 +1,227 @@
+{
+  "name": "dsh-smooth-stream",
+  "version": "0.12.3",
+  "description": "Fluid streaming rendering and silky scrolling for DeepSeek Harness replies, including Markdown, code blocks, tables, and tool results.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@11.23.0",
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.2.3-alpha.3 <0.4.0 || >=0.3.0-alpha.1 <0.4.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/2108282/dsh-smooth-stream.git"
+  },
+  "bugs": {
+    "url": "https://github.com/2108282/dsh-smooth-stream/issues"
+  },
+  "homepage": "https://laplace-bit.github.io/dsh-smooth-stream/",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "deepseek",
+    "dsh",
+    "cordis",
+    "streaming",
+    "smooth-streaming",
+    "fluid-streaming",
+    "streaming-renderer",
+    "markdown-streaming",
+    "smooth-scrolling",
+    "smooth-scroll",
+    "smooth-stream",
+    "typewriter",
+    "typewriter-effect",
+    "markdown",
+    "chat-ui",
+    "web-ui",
+    "plugin",
+    "react"
+  ],
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "types": "./src/client/index.ts",
+      "default": "./lib/client.js"
+    },
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/**/*.js",
+    "lib/**/*.js.map",
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "src/**/*.css",
+    "cordis.patch.yml",
+    "README.md",
+    "README.en.md",
+    "docs/README.md",
+    "docs/architecture.md",
+    "docs/maintenance.md",
+    "docs/fix-process-group-empty-seat-spacing.md",
+    "docs/changes-0.11.0-rebuild.2.md",
+    "docs/changes-0.11.0-rebuild.3.md",
+    "docs/changes-0.11.0-rebuild.4.md",
+    "docs/changes-0.11.0-rebuild.5.md",
+    "docs/changes-0.11.0-rebuild.6.md",
+    "docs/changes-0.11.0-rebuild.7.md",
+    "docs/changes-0.11.0-rebuild.8.md",
+    "docs/changes-0.11.0-rebuild.9.md",
+    "docs/changes-0.11.0-rebuild.10.md",
+    "docs/changes-0.11.0-rebuild.11.md",
+    "docs/changes-0.11.0-rebuild.12.md",
+    "docs/changes-0.11.0-rebuild.13.md",
+    "docs/changes-0.11.0-rebuild.14.md",
+    "docs/changes-0.11.0-rebuild.15.md",
+    "docs/changes-0.11.0-rebuild.16.md",
+    "docs/changes-0.11.0-rebuild.17.md",
+    "docs/changes-0.11.0-rebuild.18.md",
+    "docs/changes-0.11.0-rebuild.19.md",
+    "docs/changes-0.11.0-rebuild.22.md",
+    "docs/changes-0.11.0-rebuild.23.md",
+    "docs/changes-0.11.0-rebuild.24.md",
+    "docs/changes-0.11.0-rebuild.25.md",
+    "docs/changes-0.11.0-rebuild.26.md",
+    "docs/changes-0.11.0-rebuild.28.md",
+    "docs/changes-0.11.0-rebuild.29.md",
+    "docs/changes-0.11.0-rebuild.30.md",
+    "docs/changes-0.12.0.md",
+    "docs/changes-0.12.2.md",
+    "docs/changes-0.12.3.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "scripts": {
+    "benchmark": "node scripts/run-stream-benchmark.mjs",
+    "build": "tsdown",
+    "dev:watch": "tsdown --watch",
+    "host:sync": "pnpm build && node scripts/check-lib-fresh.mjs",
+    "build:repro": "esbuild repro/main.tsx --bundle --format=esm --platform=browser --loader:.css=local-css --alias:@deepseek-ai/dsh-client-runtime=./repro/shims/client-runtime.ts --alias:@deepseek-ai/dsh-client-runtime/client=./repro/shims/client-runtime.ts --alias:@deepseek-ai/dsh-client-ui-primitives=./repro/shims/primitives.tsx --outfile=repro/bundle.js",
+    "build:stress": "esbuild repro/stress-120fps.tsx --bundle --format=esm --platform=browser --loader:.css=local-css --alias:@deepseek-ai/dsh-client-runtime=./repro/shims/client-runtime.ts --alias:@deepseek-ai/dsh-client-runtime/client=./repro/shims/client-runtime.ts --alias:@deepseek-ai/dsh-client-ui-primitives=./repro/shims/primitives.tsx --outfile=repro/stress-120fps.bundle.js",
+    "stress:120fps": "node scripts/stress-test-120fps.mjs",
+    "test:rebound": "node scripts/verify-y-rebound.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --pretty false",
+    "test:smooth": "node scripts/verify-y-rebound.mjs && node scripts/probe-tailbob.mjs 1200 20 && node scripts/verify-overflow.mjs --runs 3",
+    "probe:overlap": "node scripts/probe-overlap.mjs",
+    "probe:stability": "node scripts/verify-follow-stability.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.0-alpha.2",
+    "@deepseek-ai/dsh-client-connection": "*",
+    "@deepseek-ai/dsh-client-locale": "*",
+    "@deepseek-ai/dsh-client-ui-chat": ">=0.2.3-alpha.3 <0.4.0 || >=0.3.0-alpha.1 <0.4.0",
+    "@deepseek-ai/dsh-client-ui-conversation": "*",
+    "@deepseek-ai/dsh-client-ui-primitives": "*",
+    "@deepseek-ai/dsh-client-ui-renderer": ">=0.2.3-alpha.3 <0.4.0 || >=0.3.0-alpha.1 <0.4.0",
+    "@deepseek-ai/dsh-client-ui-settings": "*",
+    "@deepseek-ai/dsh-client-ui-slots": "*",
+    "@deepseek-ai/dsh-host-webserver": "*",
+    "@deepseek-ai/dsh-settings": "*",
+    "@deepseek-ai/schemastery": "*",
+    "react": "^19.3.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-client-locale": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-connection": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-conversation": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-primitives": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-settings": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-slots": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-host-webserver": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-settings": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@asamuzakjp/dom-selector": "^10.0.8",
+    "@deepseek-ai/cordis": "4.2.0-alpha.2",
+    "@deepseek-ai/dsh-client-connection": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-api-session-controller": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-locale": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-session": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-store": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-test-runtime": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-chat": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-context-menu": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-conversation": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-primitives": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-renderer": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-settings": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-slots": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-host-webserver": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-settings": "0.2.3-alpha.3",
+    "@deepseek-ai/schemastery": "~3.20.0-alpha.2",
+    "@shikijs/langs": "^4.6.0",
+    "@testing-library/react": "^16.3.0",
+    "@testing-library/dom": "^10.4.1",
+    "@types/node": "^22.20.0",
+    "@types/react": "~19.3",
+    "@types/react-dom": "~19.3",
+    "anser": "^2.3.5",
+    "clsx": "^2.1.1",
+    "diff": "^8.0.4",
+    "esbuild": "^0.28.2",
+    "immer": "^10.2.0",
+    "jsdom": "^26.1.0",
+    "katex": "^0.18.10",
+    "lightningcss": "^1.30.1",
+    "mdast-util-from-markdown": "^2.1.0",
+    "mdast-util-gfm": "^3.1.0",
+    "mdast-util-math": "^3.0.0",
+    "micromark-core-commonmark": "^2.0.4",
+    "micromark-extension-gfm": "^3.0.0",
+    "micromark-extension-math": "^3.1.0",
+    "micromark-factory-space": "^2.1.0",
+    "micromark-util-character": "^2.1.1",
+    "micromark-util-classify-character": "^2.0.1",
+    "micromark-util-decode-string": "^2.0.1",
+    "micromark-util-sanitize-uri": "^2.0.1",
+    "micromark-util-symbol": "^2.0.1",
+    "playwright-core": "^1.62.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "shiki": "^4.6.0",
+    "simple-icons": "16.31.0",
+    "tsdown": "^0.22.2",
+    "typescript": "^5.9.2",
+    "use-sync-external-store": "1.6.0",
+    "vitest": "^4.1.8",
+    "zustand": "~4.5.7"
+  }
+}
