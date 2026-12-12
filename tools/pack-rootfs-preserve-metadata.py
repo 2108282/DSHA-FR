@@ -27,7 +27,7 @@ def walk(root):
         for child in children:
             rel = child.relative_to(root)
             yield rel
-            if child.is_dir() and not child.is_symlink():
+            if stat.S_ISDIR(child.lstat().st_mode):
                 dirs.append(child)
         pending.extend(reversed(dirs))
 

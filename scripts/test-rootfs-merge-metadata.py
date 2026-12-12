@@ -16,6 +16,39 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 class MergeMetadataTest(unittest.TestCase):
+    def test_nonroot_pack_does_not_follow_inaccessible_absolute_symlink(self):
+        with tempfile.TemporaryDirectory(prefix="dsha-pack-symlink-") as directory:
+            root = Path(directory)
+            root.chmod(0o777)
+            private = root / "private"
+            private.mkdir(mode=0o700)
+            (private / "target").mkdir()
+            stage = root / "stage"
+            stage.mkdir()
+            (stage / "skill-link").symlink_to(private / "target")
+            packer = root / "pack.py"
+            shutil.copyfile(REPO / "tools/pack-rootfs-preserve-metadata.py", packer)
+            base, output = root / "base.tar.gz", root / "output.tar.gz"
+            with tarfile.open(base, "w:gz") as archive:
+                info = tarfile.TarInfo("skill-link")
+                info.type, info.linkname = tarfile.SYMTYPE, str(private / "target")
+                archive.addfile(info)
+            command = [sys.executable, str(packer), str(base), str(stage), str(output)]
+            if os.geteuid() == 0:
+                owner = Path(sysconfig.get_paths()["stdlib"]).stat()
+                command = ["/usr/bin/setpriv", "--reuid=" + str(owner.st_uid),
+                           "--regid=" + str(owner.st_gid), "--clear-groups"] + command
+            else:
+                private.chmod(0o000)
+            try:
+                subprocess.run(command, check=True, capture_output=True, text=True, timeout=10)
+                with tarfile.open(output) as archive:
+                    member = archive.getmember("./skill-link")
+                    self.assertTrue(member.issym())
+                    self.assertEqual(str(private / "target"), member.linkname)
+            finally:
+                private.chmod(0o700)
+
     def test_outer_overlay_manifest_preserves_modes_and_rejects_nonroot_owner(self):
         align = runpy.run_path(str(REPO / "tools/align-full-overlay-metadata.py"))["main"]
         with tempfile.TemporaryDirectory(prefix="dsha-overlay-modes-") as directory:
