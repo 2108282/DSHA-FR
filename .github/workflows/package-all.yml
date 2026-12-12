@@ -22,9 +22,13 @@ on:
         required: false
         default: "0.2.2-rc.1-u1"
       rootfs_tag:
-        description: "基准纯净底包 Release Tag (默认 0.2.3-alpha.2-rootfs)"
+        description: "基准纯净底包 Release Tag (默认 0.3.0-alpha.1-rootfs；自定义 tag 须提供对应 SHA256)"
         required: false
-        default: "0.2.3-alpha.2-rootfs"
+        default: "0.3.0-alpha.1-rootfs"
+      rootfs_sha256:
+        description: "底包 SHA256 (默认 tag 留空使用内置校验值；自定义 tag 必填)"
+        required: false
+        default: ""
       prerelease:
         description: "是否标记为预发布 (Pre-release)"
         type: boolean
@@ -147,14 +151,23 @@ jobs:
           echo "✓ 产物 1 已就绪 (前端 APK): dist/DSHA-FR ${VERSION}.apk ($(ls -lh "dist/DSHA-FR ${VERSION}.apk" | awk '{print $5}'))"
 
       # ============================================================
-      # 3.5 准备基准 RootFS 纯净底包 (0.2.3-alpha.2-rootfs)
+      # 3.5 准备基准 RootFS 纯净底包 (0.3.0-alpha.1-rootfs)
       # ============================================================
-      - name: 下载基准 RootFS 纯净底包 (0.2.3-alpha.2-rootfs)
+      - name: 下载并校验基准 RootFS 纯净底包 (0.3.0-alpha.1-rootfs)
+        id: rootfs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ROOTFS_TAG: ${{ inputs.rootfs_tag || '0.3.0-alpha.1-rootfs' }}
+          ROOTFS_SHA256: ${{ inputs.rootfs_sha256 }}
         run: |
           set -euo pipefail
-          ROOTFS_TAG="${{ inputs.rootfs_tag || '0.2.3-alpha.2-rootfs' }}"
+          if [ -z "$ROOTFS_SHA256" ] && [ "$ROOTFS_TAG" = "0.3.0-alpha.1-rootfs" ]; then
+            ROOTFS_SHA256="7be285d07c66db9559d31521ecd846830cd2acfb952f84a5b5dcab34c998dc28"
+          fi
+          if [[ ! "$ROOTFS_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "::error::底包必须提供有效的 64 位 SHA256；自定义 rootfs_tag 时请同时设置 rootfs_sha256。"
+            exit 1
+          fi
           echo "==> 正在从官方 Release ($ROOTFS_TAG) 下载基准 rootfs.tar.gz..."
           mkdir -p module_source/magisk-module
           if command -v gh >/dev/null 2>&1 && gh release download "$ROOTFS_TAG" --repo "${{ github.repository }}" --pattern "rootfs.tar.gz" --dir module_source/magisk-module 2>/dev/null && [ -s module_source/magisk-module/rootfs.tar.gz ]; then
@@ -164,6 +177,8 @@ jobs:
             curl -L -f -A "Mozilla/5.0" --retry 3 -o module_source/magisk-module/rootfs.tar.gz \
               "https://github.com/${{ github.repository }}/releases/download/${ROOTFS_TAG}/rootfs.tar.gz"
           fi
+          printf '%s  %s\n' "$ROOTFS_SHA256" module_source/magisk-module/rootfs.tar.gz | sha256sum --check --strict -
+          printf 'sha256=%s\n' "$ROOTFS_SHA256" >> "$GITHUB_OUTPUT"
           ls -lh module_source/magisk-module/rootfs.tar.gz
 
       # ============================================================
@@ -172,7 +187,8 @@ jobs:
       - name: 执行核心模块打包 (build-module.sh --lite 与 full)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ROOTFS_TAG: ${{ inputs.rootfs_tag || '0.2.3-alpha.2-rootfs' }}
+          ROOTFS_TAG: ${{ inputs.rootfs_tag || '0.3.0-alpha.1-rootfs' }}
+          ROOTFS_SHA256: ${{ steps.rootfs.outputs.sha256 }}
         run: |
           set -euo pipefail
           cd module_source

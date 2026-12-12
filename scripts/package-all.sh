@@ -13,7 +13,15 @@ DIST_DIR="$ROOT_DIR/dist"
 mkdir -p "$DIST_DIR"
 
 VERSION="${1:-0.2.2-rc.1-u1}"
-ROOTFS_TAG="${ROOTFS_TAG:-0.2.2-rc.1-rootfs}"
+ROOTFS_TAG="${ROOTFS_TAG:-0.3.0-alpha.1-rootfs}"
+ROOTFS_SHA256="${ROOTFS_SHA256:-}"
+if [ -z "$ROOTFS_SHA256" ] && [ "$ROOTFS_TAG" = "0.3.0-alpha.1-rootfs" ]; then
+    ROOTFS_SHA256="7be285d07c66db9559d31521ecd846830cd2acfb952f84a5b5dcab34c998dc28"
+fi
+if [[ ! "$ROOTFS_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
+    echo "错误：底包必须提供有效的 64 位 SHA256；自定义 ROOTFS_TAG 时请同时设置 ROOTFS_SHA256。" >&2
+    exit 1
+fi
 
 STAGE_DIR="/tmp/dsha_pkg_stage_$$"
 mkdir -p "$STAGE_DIR"
@@ -51,7 +59,7 @@ cp -f dist/dsha_ksu_native_lite.zip "$DIST_DIR/dsha_ksu_native_lite.zip"
 echo "✓ 产物 2 完成: $DIST_DIR/dsha_ksu_native_lite.zip"
 
 echo "  -> 按照 dsh-magisk 规范动态层叠熔铸底包并打包全内置 Full 包..."
-ROOTFS_TAG="$ROOTFS_TAG" ./scripts/build-module.sh full
+ROOTFS_TAG="$ROOTFS_TAG" ROOTFS_SHA256="$ROOTFS_SHA256" ./scripts/build-module.sh full
 cp -f dist/dsha_ksu_native_full.zip "$DIST_DIR/dsha_ksu_native_full.zip"
 echo "✓ 产物 3 完成: $DIST_DIR/dsha_ksu_native_full.zip"
 cd "$ROOT_DIR"

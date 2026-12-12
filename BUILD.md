@@ -107,7 +107,8 @@ bash tools/export-rootfs.sh --clone
 ```
 * **零破坏承诺**：当前运行的系统文件 100% 保持现状，不修改、不删除任何本地原文件；
 * **解耦修复**：打包纯净底包时动态排除 `plugin-src/*`，并自动注入纯净版 `profiles/web/package.json`，确保新设备刷入后无死软链、健康自愈启动。
-* **底包发布源**：底包统一发布与托管在 Release [`0.2.2-rc.1-rootfs`](https://github.com/2108282/DSHA-FR/releases/tag/0.2.2-rc.1-rootfs) 与 `rootfs` 分支。
+* **底包发布源**：底包统一发布与托管在 Release [`0.3.0-alpha.1-rootfs`](https://github.com/2108282/DSHA-FR/releases/tag/0.3.0-alpha.1-rootfs) 与 `rootfs` 分支。
+* **默认底包校验**：`rootfs.tar.gz` 大小为 `721001235` 字节，SHA256 为 `7be285d07c66db9559d31521ecd846830cd2acfb952f84a5b5dcab34c998dc28`。全量流水线下载后立即核验 SHA256；模块构建脚本也会校验底包。
 
 在 `dsh-magisk` 分支根目录下，执行 `scripts/build-module.sh`：
 
@@ -130,6 +131,7 @@ bash scripts/build-module.sh full
 bash scripts/package-all.sh
 ```
 * 同时检出 `magisk-apk` 与 `dsh-magisk`，并在 `dist/` 下总装输出三大产物及校验和。
+* 默认使用 `0.3.0-alpha.1-rootfs` 及上述 SHA256；切换底包时，必须同时设置 `ROOTFS_TAG` 和对应的 `ROOTFS_SHA256`。GitHub Actions 手动触发使用对应的 `rootfs_tag` / `rootfs_sha256` 输入；默认 tag 的 SHA256 可留空。
 
 ---
 

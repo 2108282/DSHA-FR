@@ -128,6 +128,16 @@ chmod +x scripts/*.sh
 bash scripts/package-all.sh
 ```
 
+全量总装默认使用 [`0.3.0-alpha.1-rootfs`](https://github.com/2108282/DSHA-FR/releases/tag/0.3.0-alpha.1-rootfs) 底包（`721001235` 字节），SHA256 为 `7be285d07c66db9559d31521ecd846830cd2acfb952f84a5b5dcab34c998dc28`。CI 在下载后立即核验，模块构建脚本也会校验底包。
+
+自定义底包仍可通过 `ROOTFS_TAG` 指定，但必须同时提供对应的 `ROOTFS_SHA256`：
+
+```bash
+ROOTFS_TAG="<底包 Release Tag>" ROOTFS_SHA256="<对应的 64 位 SHA256>" bash scripts/package-all.sh
+```
+
+GitHub Actions 手动触发时使用 `rootfs_tag` / `rootfs_sha256` 输入；默认 tag 的 SHA256 可留空，其他 tag 必须填写对应校验值。
+
 ---
 
 ## 五、 发版操作速查指引
