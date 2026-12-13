@@ -14,9 +14,9 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: "自定义发布 Release Tag (例如 0.3.0-alpha.1-lite；APK 版本独立读取源码)"
+        description: "自定义发布 Release Tag (例如 0.3.0-rc.1-u1-lite；APK 版本独立读取源码)"
         required: false
-        default: "0.3.0-alpha.1-lite"
+        default: "0.3.0-rc.1-u1-lite"
       prerelease:
         description: "是否标记为预发布 (Pre-release)"
         type: boolean
@@ -189,7 +189,7 @@ jobs:
           elif [ -n "${{ inputs.release_tag }}" ]; then
             TAG_NAME="${{ inputs.release_tag }}"
           else
-            TAG_NAME="0.3.0-alpha.1-lite"
+            TAG_NAME="0.3.0-rc.1-u1-lite"
           fi
           echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
 
@@ -205,13 +205,13 @@ jobs:
             ## DSHA Native for Root 轻量级联合更新发布 (Lite Release)
 
             本版本交付前端控制客户端（`magisk-apk`）与 Lite 轻量更新包（`dsh-magisk`）。
-            模块版本为 `0.3.0-alpha.1`（versionCode 166）；Release Tag 的 `-lite` 仅用于流水线分流，不代表 APK 版本。
+            模块版本为 `0.3.0-rc.1-u1`（versionCode 167）；Release Tag 的 `-lite` 仅用于流水线分流，不代表 APK 版本。
             本轮 Lite 保留全部七个基础控制脚本，已清空历史补丁与容器热更载荷，不包含 rootfs 或 Full 共享 overlay。
 
             ### 产物清单：
             1. **`DSHA-FR ${{ env.APK_VERSION }}.apk`** (前端 APK)
                - **构建源分支**：`magisk-apk`
-               - **版本说明**：文件名读取源码 `app/build.gradle` 的实际 `versionName`，本轮保持已通过验证的 `0.3.0-alpha.1-u1`（versionCode 162）。
+               - **版本说明**：文件名读取源码 `app/build.gradle` 的实际 `versionName`，本轮更新为 `0.3.0-rc.1-u1`（versionCode 163）。
             2. **`dsha_ksu_native_lite.zip`** (Lite 轻量更新包)
                - **构建源分支**：`dsh-magisk`
                - **更新说明**：

@@ -18,9 +18,9 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: "自定义发布 Release Tag (例如 0.3.0-alpha.1；APK 版本独立读取源码)"
+        description: "自定义发布 Release Tag (例如 0.3.0-rc.1-u1；APK 版本独立读取源码)"
         required: false
-        default: "0.3.0-alpha.1"
+        default: "0.3.0-rc.1-u1"
       rootfs_tag:
         description: "基准纯净底包 Release Tag (默认 0.3.0-alpha.1-rootfs；自定义 tag 须提供对应 SHA256)"
         required: false
@@ -60,7 +60,7 @@ jobs:
           elif [ -n "${{ inputs.release_tag }}" ]; then
             V="${{ inputs.release_tag }}"
           else
-            V="0.3.0-alpha.1"
+            V="0.3.0-rc.1-u1"
           fi
           echo "VERSION=$V" >> "$GITHUB_ENV"
           echo "VERSION=$V" >> "$GITHUB_OUTPUT"
@@ -173,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$ROOTFS_SHA256" ] && [ "$ROOTFS_TAG" = "0.3.0-alpha.1-rootfs" ]; then
-            ROOTFS_SHA256="7be285d07c66db9559d31521ecd846830cd2acfb952f84a5b5dcab34c998dc28"
+            ROOTFS_SHA256="cda89e46ecb71212d74d25e595ca1015aaf97b0ddeee66e9685c0e95192a70c4"
           fi
           if [[ ! "$ROOTFS_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
             echo "::error::底包必须提供有效的 64 位 SHA256；自定义 rootfs_tag 时请同时设置 rootfs_sha256。"

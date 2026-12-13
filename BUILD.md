@@ -18,7 +18,7 @@ DSHA 采用清晰的职责隔离架构，杜绝在单个分支内混合不同平
 
 ## 二、 代码提交与双轨修补规范（核心铁律）
 
-本轮模块版本为 `0.3.0-alpha.1`（`versionCode=166`），前端 APK 保持已通过验证的 `0.3.0-alpha.1-u1`（`versionCode=162`）。已纳入 `0.3.0-alpha.1-rootfs` 的历史热更新不再下发；Lite 保留安装器、模块元数据、生命周期入口及 `magisk-module/scripts/` 全部七个基础脚本，当前无容器热更载荷，不携带 rootfs。后续更新按以下规则维护：
+本轮模块版本为 `0.3.0-rc.1-u1`（`versionCode=167`），前端 APK 更新为 `0.3.0-rc.1-u1`（`versionCode=163`）。已纳入 `0.3.0-alpha.1-rootfs` 的历史热更新不再下发；Lite 保留安装器、模块元数据、生命周期入口及 `magisk-module/scripts/` 全部七个基础脚本，当前无容器热更载荷，不携带 rootfs。后续更新按以下规则维护：
 
 ### 1. 通用增量文件维护（面向 `rootfs-overlay/`）
 * **规则**：Full 包需要在容器 Linux 系统（`/data/adb/dsha/rootfs/`）内新增或修改的文件，放在 `rootfs-overlay/` 对应路径下；Lite 更新另行显式选择载荷。
@@ -51,8 +51,8 @@ DSHA 采用清晰的职责隔离架构，杜绝在单个分支内混合不同平
 ### 1. 全量发版流水线：`.github/workflows/package-all.yml`
 * **定位**：对外交付的**全家桶正式大版本**。
 * **交付产物（三大件齐全）**：
-  1. `DSHA-FR 0.3.0-alpha.1-u1.apk`（Android 前端安装包，版本读取源码 `versionName`）
-  2. `dsha_ksu_native_full.zip`（全内置完整刷机模块，含底包，约 694MiB）
+  1. `DSHA-FR 0.3.0-rc.1-u1.apk`（Android 前端安装包，版本读取源码 `versionName`）
+  2. `dsha_ksu_native_full.zip`（全内置完整刷机模块，含底包）
   3. `dsha_ksu_native_lite.zip`（含七个基础脚本，本轮无容器热更载荷）
   4. 对应的 SHA-256 校验和文件。
 * **触发标签（Tags）规则**：
@@ -72,7 +72,7 @@ DSHA 采用清晰的职责隔离架构，杜绝在单个分支内混合不同平
 ### 2. 轻量发版流水线：`.github/workflows/package-lite.yml`
 * **定位**：快速迭代修复、补丁升级的**极速发布通道**。
 * **交付产物（两件套）**：
-  1. `DSHA-FR 0.3.0-alpha.1-u1.apk`（Android 前端安装包，与全量通道相同）
+  1. `DSHA-FR 0.3.0-rc.1-u1.apk`（Android 前端安装包，与全量通道相同）
   2. `dsha_ksu_native_lite.zip`（含七个基础脚本，本轮无容器热更载荷）
   3. 对应的 SHA-256 校验和文件。
 * **触发标签（Tags）规则**：
@@ -82,7 +82,7 @@ DSHA 采用清晰的职责隔离架构，杜绝在单个分支内混合不同平
     - "*Lite*"
   ```
 * **核心红线**：
-  - **轻量打包严禁编译 Full 完整包，严禁下载约 687.6MiB 的基准底包！**
+  - **轻量打包严禁编译 Full 完整包，严禁下载约 673.06 MiB 的基准底包！**
   - 构建产物只保留 APK + Lite，实现秒级编译与极速交付。
 
 ---
@@ -93,7 +93,7 @@ DSHA 采用清晰的职责隔离架构，杜绝在单个分支内混合不同平
 若在真机容器中升级了官方核心（如 `pnpm install -g @deepseek-ai/dsh@latest`）或优化了环境，可直接一键导出为通用纯净底包：
 ```bash
 # 方式 A：仅导出纯净脱敏底包 (自动排除后装插件与私密数据，动态修复 package.json 依赖)
-bash tools/export-rootfs.sh
+bash tools/export-rootfs.sh --clean --include-smooth-stream
 
 # 方式 B：导出底包并直接联动生成完整刷机包
 bash tools/export-rootfs.sh --full
@@ -103,8 +103,9 @@ bash tools/export-rootfs.sh --clone
 ```
 * **零破坏承诺**：当前运行的系统文件 100% 保持现状，不修改、不删除任何本地原文件；
 * **解耦修复**：打包纯净底包时动态排除 `plugin-src/*`，并自动注入纯净版 `profiles/web/package.json`，确保新设备刷入后无死软链、健康自愈启动。
-* **底包发布源**：底包统一发布与托管在 Release [`0.3.0-alpha.1-rootfs`](https://github.com/2108282/DSHA-FR/releases/tag/0.3.0-alpha.1-rootfs) 与 `rootfs` 分支。
-* **默认底包校验**：`rootfs.tar.gz` 大小为 `721001235` 字节，SHA256 为 `7be285d07c66db9559d31521ecd846830cd2acfb952f84a5b5dcab34c998dc28`。全量流水线下载后立即核验 SHA256；模块构建脚本也会校验底包。
+* 公开底包排除 Node.js 开发头文件、独立编译和调试工具，保留 Node、npm、pnpm 及其生产依赖。按后端导出指南离线精简并验收后再替换 Release 资产。
+* **底包发布源**：底包统一发布与托管在 Release [`0.3.0-alpha.1-rootfs`](https://github.com/2108282/DSHA-FR/releases/tag/0.3.0-alpha.1-rootfs)。
+* **默认底包校验**：`rootfs.tar.gz` 大小为 `705753800` 字节，SHA256 为 `cda89e46ecb71212d74d25e595ca1015aaf97b0ddeee66e9685c0e95192a70c4`。全量流水线下载后立即核验 SHA256；模块构建脚本也会校验底包。
 
 在 `dsh-magisk` 分支根目录下，执行 `scripts/build-module.sh`：
 
@@ -128,7 +129,7 @@ bash scripts/build-module.sh full
 bash scripts/package-all.sh
 ```
 * 同时检出 `magisk-apk` 与 `dsh-magisk`，并在 `dist/` 下总装输出三大产物及校验和。
-* 总装默认版本为 `0.3.0-alpha.1`；APK 文件名和校验和文件名始终从 `magisk-apk` 的 `app/build.gradle` 读取唯一 `versionName`，本轮为 `DSHA-FR 0.3.0-alpha.1-u1.apk`，不随 Release Tag 的 `-lite` 分流后缀变化。
+* 总装默认版本为 `0.3.0-rc.1-u1`；APK 文件名和校验和文件名始终从 `magisk-apk` 的 `app/build.gradle` 读取唯一 `versionName`，本轮为 `DSHA-FR 0.3.0-rc.1-u1.apk`，不随 Release Tag 的 `-lite` 分流后缀变化。
 * 默认使用 `0.3.0-alpha.1-rootfs` 及上述 SHA256；切换底包时，必须同时设置 `ROOTFS_TAG` 和对应的 `ROOTFS_SHA256`。GitHub Actions 手动触发使用对应的 `rootfs_tag` / `rootfs_sha256` 输入；默认 tag 的 SHA256 可留空。
 
 ---
@@ -139,14 +140,14 @@ bash scripts/package-all.sh
 
 1. **发布常规正式版本（产出 APK + Full + Lite 三大件）**：
    ```bash
-   git tag 0.3.0-alpha.1
-   git push origin 0.3.0-alpha.1
+   git tag 0.3.0-rc.1-u1
+   git push origin 0.3.0-rc.1-u1
    ```
    👉 触发 `package-all.yml`，自动构建三大交付物并同步发布至 Release。
 
 2. **发布轻量补丁版本（产出 APK + Lite 两件套）**：
    ```bash
-   git tag 0.3.0-alpha.1-lite
-   git push origin 0.3.0-alpha.1-lite
+   git tag 0.3.0-rc.1-u1-lite
+   git push origin 0.3.0-rc.1-u1-lite
    ```
    👉 触发 `package-lite.yml`，仅构建 APK + Lite 模块，绝不编译 Full 包。

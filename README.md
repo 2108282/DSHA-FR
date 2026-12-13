@@ -14,9 +14,9 @@
 
 | 交付物名称 | 产物类型 | 源码源头 | 包含流水线 | 作用与适用场景 |
 | :--- | :---: | :---: | :---: | :--- |
-| **`DSHA-FR 0.3.0-alpha.1-u1.apk`** | Android 前端应用 | `magisk-apk` | **全量 & 轻量** | 保持已通过验证的 APK，`versionCode=162`。实际文件名从源码 `app/build.gradle` 的 `versionName` 读取，两条流水线使用相同版本。 |
-| **`dsha_ksu_native_lite.zip`** | 模块轻量更新包 | `dsh-magisk` | **全量 & 轻量** | 模块版本 `0.3.0-alpha.1`，`versionCode=166`。保留安装器、模块元数据、生命周期入口及全部七个基础脚本，当前无容器热更载荷或现场补丁，不含 rootfs。 |
-| **`dsha_ksu_native_full.zip`** | 模块全内置完整包 | `dsh-magisk` | **仅全量** | 模块版本 `0.3.0-alpha.1`，`versionCode=166`。包含 `0.3.0-alpha.1-rootfs` 底包与本次同步的 Full 层叠资产，供完整环境安装使用。 |
+| **`DSHA-FR 0.3.0-rc.1-u1.apk`** | Android 前端应用 | `magisk-apk` | **全量 & 轻量** | 本轮 APK，`versionCode=163`。实际文件名从源码 `app/build.gradle` 的 `versionName` 读取，两条流水线使用相同版本。 |
+| **`dsha_ksu_native_lite.zip`** | 模块轻量更新包 | `dsh-magisk` | **全量 & 轻量** | 模块版本 `0.3.0-rc.1-u1`，`versionCode=167`。保留安装器、模块元数据、生命周期入口及全部七个基础脚本，当前无容器热更载荷或现场补丁，不含 rootfs。 |
+| **`dsha_ksu_native_full.zip`** | 模块全内置完整包 | `dsh-magisk` | **仅全量** | 模块版本 `0.3.0-rc.1-u1`，`versionCode=167`。包含 `0.3.0-alpha.1-rootfs` 底包与本次同步的 Full 层叠资产，供完整环境安装使用。 |
 
 ---
 
@@ -33,7 +33,7 @@
 ### 1. 全量发版流水线：`package-all.yml`
 * **定位**：对外交付的**全家桶正式大版本**。
 * **交付物（三大件齐全）**：
-  1. `DSHA-FR 0.3.0-alpha.1-u1.apk`
+  1. `DSHA-FR 0.3.0-rc.1-u1.apk`
   2. `dsha_ksu_native_full.zip`（含全量底包）
   3. `dsha_ksu_native_lite.zip`（含七个基础脚本，本轮无容器热更载荷）
   4. 对应 SHA-256 校验和清单。
@@ -54,7 +54,7 @@
 ### 2. 轻量发版流水线：`package-lite.yml`
 * **定位**：快速迭代修复、控制脚本升级或插件补丁的**极速发布通道**。
 * **交付物（纯两件套）**：
-  1. `DSHA-FR 0.3.0-alpha.1-u1.apk`
+  1. `DSHA-FR 0.3.0-rc.1-u1.apk`
   2. `dsha_ksu_native_lite.zip`
   3. 对应 SHA-256 校验和清单。
 * **触发标签（Git Tag）规则**：
@@ -64,7 +64,7 @@
     - "*Lite*"
   ```
 * **核心红线**：
-  - **轻量打包严禁编译 Full 完整包，绝对严禁去下载约 687.6MiB 的基准底包！** 实现轻量流水线与低带宽快速交付。
+  - **轻量打包严禁编译 Full 完整包，绝对严禁去下载约 673.06 MiB 的基准底包！** 实现轻量流水线与低带宽快速交付。
 
 ---
 
@@ -90,9 +90,9 @@ chmod +x scripts/*.sh
 bash scripts/package-all.sh
 ```
 
-全量总装默认使用 [`0.3.0-alpha.1-rootfs`](https://github.com/2108282/DSHA-FR/releases/tag/0.3.0-alpha.1-rootfs) 底包（`721001235` 字节），SHA256 为 `7be285d07c66db9559d31521ecd846830cd2acfb952f84a5b5dcab34c998dc28`。CI 在下载后立即核验，模块构建脚本也会校验底包。
+全量总装默认使用 [`0.3.0-alpha.1-rootfs`](https://github.com/2108282/DSHA-FR/releases/tag/0.3.0-alpha.1-rootfs) 底包（`705753800` 字节），SHA256 为 `cda89e46ecb71212d74d25e595ca1015aaf97b0ddeee66e9685c0e95192a70c4`。CI 在下载后立即核验，模块构建脚本也会校验底包。
 
-总装 Release 默认版本为 `0.3.0-alpha.1`，Lite 分流默认 Tag 为 `0.3.0-alpha.1-lite`。APK 实际版本独立读取源码 `versionName`，本轮始终命名为 `DSHA-FR 0.3.0-alpha.1-u1.apk`（含对应 `.apk.sha256`），不附加 `-lite`。
+总装 Release 默认版本为 `0.3.0-rc.1-u1`，Lite 分流默认 Tag 为 `0.3.0-rc.1-u1-lite`。APK 实际版本独立读取源码 `versionName`，本轮始终命名为 `DSHA-FR 0.3.0-rc.1-u1.apk`（含对应 `.apk.sha256`），不附加 `-lite`。
 
 自定义底包仍可通过 `ROOTFS_TAG` 指定，但必须同时提供对应的 `ROOTFS_SHA256`：
 
@@ -108,14 +108,14 @@ GitHub Actions 手动触发时使用 `rootfs_tag` / `rootfs_sha256` 输入；默
 
 1. **发布常规正式大版本（产出三大件：APK + Full + Lite）**：
    ```bash
-   git tag 0.3.0-alpha.1
-   git push origin 0.3.0-alpha.1
+   git tag 0.3.0-rc.1-u1
+   git push origin 0.3.0-rc.1-u1
    ```
    👉 触发 `package-all.yml`，生成完整三大资产。
 
 2. **发布极速补丁版本（产出两件套：APK + Lite 补丁）**：
    ```bash
-   git tag 0.3.0-alpha.1-lite
-   git push origin 0.3.0-alpha.1-lite
+   git tag 0.3.0-rc.1-u1-lite
+   git push origin 0.3.0-rc.1-u1-lite
    ```
    👉 触发 `package-lite.yml`，秒级产出轻量交付物，不编译 Full 包。

@@ -12,11 +12,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 mkdir -p "$DIST_DIR"
 
-VERSION="${1:-0.3.0-alpha.1}"
+VERSION="${1:-0.3.0-rc.1-u1}"
 ROOTFS_TAG="${ROOTFS_TAG:-0.3.0-alpha.1-rootfs}"
 ROOTFS_SHA256="${ROOTFS_SHA256:-}"
 if [ -z "$ROOTFS_SHA256" ] && [ "$ROOTFS_TAG" = "0.3.0-alpha.1-rootfs" ]; then
-    ROOTFS_SHA256="7be285d07c66db9559d31521ecd846830cd2acfb952f84a5b5dcab34c998dc28"
+    ROOTFS_SHA256="cda89e46ecb71212d74d25e595ca1015aaf97b0ddeee66e9685c0e95192a70c4"
 fi
 if [[ ! "$ROOTFS_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
     echo "错误：底包必须提供有效的 64 位 SHA256；自定义 ROOTFS_TAG 时请同时设置 ROOTFS_SHA256。" >&2
