@@ -49,8 +49,8 @@ echo "前端 APK 版本号: $APK_VERSION（独立于总装版本 ${VERSION}）"
 chmod +x gradlew
 ./gradlew :app:assembleStandardRelease --stacktrace
 ORIG_APK=$(ls app/build/outputs/apk/standard/release/*.apk | head -1)
-cp -f "$ORIG_APK" "$DIST_DIR/DSHA-FR ${APK_VERSION}.apk"
-echo "✓ 产物 1 完成: $DIST_DIR/DSHA-FR ${APK_VERSION}.apk"
+cp -f "$ORIG_APK" "$DIST_DIR/DSHA-FR.${APK_VERSION}.apk"
+echo "✓ 产物 1 完成: $DIST_DIR/DSHA-FR.${APK_VERSION}.apk"
 cd "$ROOT_DIR"
 
 # 2. 检出或准备核心模块源码 (dsh-magisk 分支)
@@ -67,14 +67,13 @@ echo "✓ 产物 2 完成: $DIST_DIR/dsha_ksu_native_lite.zip"
 echo "  -> 按照 dsh-magisk 规范动态层叠熔铸底包并打包全内置 Full 包..."
 ROOTFS_TAG="$ROOTFS_TAG" ROOTFS_SHA256="$ROOTFS_SHA256" ./scripts/build-module.sh full
 cp -f dist/dsha_ksu_native_full.zip "$DIST_DIR/dsha_ksu_native_full.zip"
-cp -f dist/full-verification.json "$DIST_DIR/full-verification.json"
 echo "✓ 产物 3 完成: $DIST_DIR/dsha_ksu_native_full.zip"
 cd "$ROOT_DIR"
 
 # 3. 产物汇总与校验和计算
 echo "==> [3/3] 计算 3 大交付物 SHA-256 校验和..."
 cd "$DIST_DIR"
-sha256sum "DSHA-FR ${APK_VERSION}.apk" | tee "DSHA-FR ${APK_VERSION}.apk.sha256"
+sha256sum "DSHA-FR.${APK_VERSION}.apk" | tee "DSHA-FR.${APK_VERSION}.apk.sha256"
 sha256sum dsha_ksu_native_full.zip | tee dsha_ksu_native_full.zip.sha256
 sha256sum dsha_ksu_native_lite.zip | tee dsha_ksu_native_lite.zip.sha256
 

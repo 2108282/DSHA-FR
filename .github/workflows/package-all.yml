@@ -158,8 +158,8 @@ jobs:
         run: |
           set -euo pipefail
           APK_SRC=$(ls apk_source/app/build/outputs/apk/standard/release/*.apk | head -1)
-          cp -f "$APK_SRC" "dist/DSHA-FR ${APK_VERSION}.apk"
-          echo "✓ 产物 1 已就绪 (前端 APK): dist/DSHA-FR ${APK_VERSION}.apk ($(ls -lh "dist/DSHA-FR ${APK_VERSION}.apk" | awk '{print $5}'))"
+          cp -f "$APK_SRC" "dist/DSHA-FR.${APK_VERSION}.apk"
+          echo "✓ 产物 1 已就绪 (前端 APK): dist/DSHA-FR.${APK_VERSION}.apk ($(ls -lh "dist/DSHA-FR.${APK_VERSION}.apk" | awk '{print $5}'))"
 
       # ============================================================
       # 3.5 准备基准 RootFS 纯净底包 (0.3.0-alpha.1-rootfs)
@@ -213,7 +213,6 @@ jobs:
           
           cp -f dist/dsha_ksu_native_lite.zip "$GITHUB_WORKSPACE/dist/dsha_ksu_native_lite.zip"
           cp -f dist/dsha_ksu_native_full.zip "$GITHUB_WORKSPACE/dist/dsha_ksu_native_full.zip"
-          cp -f dist/full-verification.json "$GITHUB_WORKSPACE/dist/full-verification.json"
           cd "$GITHUB_WORKSPACE"
 
       - name: 收集产物 2 与 3：核心完整包与 Lite 包
@@ -222,6 +221,38 @@ jobs:
           echo "✓ 产物 2 已就绪 (核心完整包): dist/dsha_ksu_native_full.zip ($(ls -lh dist/dsha_ksu_native_full.zip | awk '{print $5}'))"
           echo "✓ 产物 3 已就绪 (核心 Lite 包): dist/dsha_ksu_native_lite.zip ($(ls -lh dist/dsha_ksu_native_lite.zip | awk '{print $5}'))"
 
+      - name: 验证交付包结构与 APK 签名
+        run: |
+          set -euo pipefail
+          APK="dist/DSHA-FR.${APK_VERSION}.apk"
+          FULL="dist/dsha_ksu_native_full.zip"
+          LITE="dist/dsha_ksu_native_lite.zip"
+          for artifact in "$APK" "$FULL" "$LITE"; do
+            test -s "$artifact"
+          done
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::Android SDK build-tools 中未找到 apksigner。"
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose "$APK"
+
+          for archive in "$FULL" "$LITE"; do
+            unzip -tq "$archive"
+            entries=$(unzip -Z1 "$archive")
+            for required in module.prop customize.sh; do
+              if ! grep -Fxq "$required" <<< "$entries"; then
+                echo "::error::${archive} 缺少必要条目 ${required}。"
+                exit 1
+              fi
+            done
+            if [ "$archive" = "$FULL" ] && ! grep -Fxq rootfs.tar.gz <<< "$entries"; then
+              echo "::error::Full 包缺少 rootfs.tar.gz。"
+              exit 1
+            fi
+          done
+
       # ============================================================
       # 5. 生成 3 大交付物 SHA-256 校验和清单
       # ============================================================
@@ -229,7 +260,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum "DSHA-FR ${APK_VERSION}.apk" | tee "DSHA-FR ${APK_VERSION}.apk.sha256"
+          sha256sum "DSHA-FR.${APK_VERSION}.apk" | tee "DSHA-FR.${APK_VERSION}.apk.sha256"
           sha256sum dsha_ksu_native_full.zip | tee dsha_ksu_native_full.zip.sha256
           sha256sum dsha_ksu_native_lite.zip | tee dsha_ksu_native_lite.zip.sha256
           echo "=========================================================="
@@ -263,10 +294,30 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release_tag.outputs.tag }}
-          name: ${{ steps.release_tag.outputs.tag }}
-          prerelease: true
-          generate_release_notes: false
-          body: ""
           files: |
             dist/*
           fail_on_unmatched_files: true
+
+      - name: 清理不再由当前构建生成的旧 Full 验收报告
+        if: steps.release_tag.outputs.tag != ''
+        uses: actions/github-script@v7
+        env:
+          RELEASE_TAG: ${{ steps.release_tag.outputs.tag }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const { data: release } = await github.rest.repos.getReleaseByTag({
+              owner,
+              repo,
+              tag: process.env.RELEASE_TAG,
+            });
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
+              owner,
+              repo,
+              release_id: release.id,
+              per_page: 100,
+            });
+            for (const asset of assets.filter(({ name }) => name === 'full-verification.json')) {
+              core.info(`Removing obsolete asset ${asset.name} (${asset.id})`);
+              await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: asset.id });
+            }
