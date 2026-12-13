@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 
 /**
- * Integration boundary: call only after existing task/lock/policy/confirmation checks.
+ * Integration boundary: call after task/lock/policy checks. Only new writes ask for approval.
  * Never asks for permissions, never invokes GUI, and never accepts arbitrary provider/SQL.
  * Use one facade per app; the durable write ledger and receipt updates are process-wide synchronized.
  */
@@ -15,7 +15,7 @@ class TaskNativeFacade(context: Context) {
     private val queries = TaskNativeQueries(app)
     private val telephony = TaskNativeTelephony(app, ledger)
 
-    fun execute(tool: String, args: Map<String, Any?>, beforeWrite: () -> Boolean = { !Thread.currentThread().isInterrupted }): Map<String, Any?> {
+    fun execute(tool: String, args: Map<String, Any?>, authorize: () -> Boolean, beforeWrite: () -> Boolean): Map<String, Any?> {
         val a = TaskNativeArgs(args)
         val action = if (tool == "intent") args["kind"]?.toString().orEmpty() else args["action"]?.toString().orEmpty()
         val name = if (action.isBlank()) tool else "$tool.$action"
@@ -31,15 +31,19 @@ class TaskNativeFacade(context: Context) {
                 else -> taskNativeResult(name, "unsupported", "TaskNative不处理此工具或事务", reason = "UNSUPPORTED_ACTION")
             }
             val requestId = a.text("request_id", true, 160)!!
-            if (!Regex("[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}").matches(requestId)) fail("INVALID_ARGUMENT", "request_id格式无效")
+            if (!TaskNativeRules.validRequestId(requestId)) fail("INVALID_ARGUMENT", "request_id格式无效")
             val digest = TaskNativeRules.fingerprint(tool, args)
             ledger.replay(requestId, digest)?.let { return it }
-            // All argument parsing, permission checks and non-mutating lookups happen before run().
-            val prepared = when {
-                tool == "calendar" -> calendar.prepare(a)
+            // Resolve the phone/SIM first. Never wait for a person while holding the ledger lock.
+            val phoneWrite = when {
+                tool == "calendar" -> null
                 action == "call" -> telephony.prepareCall(a)
                 else -> telephony.prepareSms(a, requestId)
             }
+            if (!beforeWrite() || !authorize()) return taskNativeResult(name, "denied", "操作未获授权，未执行。", reason = "NOT_AUTHORIZED")
+            if (!beforeWrite()) return taskNativeResult(name, "denied", "任务或设备状态已改变，未执行。", reason = "TASK_WRITE_CANCELLED")
+            // Calendar updates must read the current event after any wait for approval.
+            val prepared = phoneWrite ?: calendar.prepare(a)
             ledger.run(requestId, digest, name, beforeWrite, prepared)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()

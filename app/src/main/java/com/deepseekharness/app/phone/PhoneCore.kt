@@ -1,6 +1,9 @@
 package com.deepseekharness.app.phone
 
+import com.deepseekharness.app.phone.tasks.TaskNativeLedger
+import com.deepseekharness.app.phone.tasks.TaskNativeRules
 import java.time.ZoneId
+import java.util.UUID
 
 enum class A11yState { CONNECTED, ENABLED_NOT_CONNECTED, DISABLED }
 
@@ -33,10 +36,11 @@ interface PhoneEnv {
  * never falling back across screens), the safety rules, one serial worker with per-call budgets,
  * the post-action screen, and the action log. [call] is what the MCP server invokes.
  */
-class PhoneCore(
+class PhoneCore internal constructor(
     private val env: PhoneEnv,
     val tasks: PhoneTasks,
     val log: ActionLog,
+    private val ledger: TaskNativeLedger,
     val worker: SerialWorker = SerialWorker("dsh-phone"),
 ) {
     private val ui: PhoneUiText get() = env.uiText()
@@ -56,6 +60,8 @@ class PhoneCore(
      * task, or the handoff it named.
      */
     @Volatile private var refusal: Pair<PhoneTasks.Owner, HandoffCause>? = null
+    // Only a real GUI step or a new task ends this guard. A status lookup is not a GUI step.
+    private var submittedOwner: PhoneTasks.Owner? = null
 
     private class Out(
         val text: String,
@@ -133,9 +139,19 @@ class PhoneCore(
         )
         val shown = result.toMutableMap().apply {
             put("task_id", tasks.snapshot().id)
+            val policy = env.policies()
+            put("confirmation_mode", policy.confirmMode.wire)
+            put("confirmation_waived", safety.waived(policy))
             out.screen?.let { put("screen", it.id) }
         }
-        val statusText = "状态：${shown["status"]}；verified=${shown["verified"] ?: false}\n"
+        val statusText = buildString {
+            append("状态：${shown["status"]}；verified=${shown["verified"] ?: false}")
+            // Some MCP clients only expose the text block to the model.
+            for (key in RECEIPT_KEYS) if (shown[key] != null || key == "requires_user_action" && key in shown) {
+                append("；$key=${shown[key] ?: "unknown"}")
+            }
+            append('\n')
+        }
         return ToolOutput(statusText + text, out.error, image, if (image != null) out.screen.imageMime else null, shown)
     }
 
@@ -152,7 +168,7 @@ class PhoneCore(
     private fun execute(name: String, a: Args, scope: SerialWorker.Scope): Out {
         when (val b = tasks.begin()) {
             is PhoneTasks.Begin.Refused -> return Out(b.message + "。", error = true, summary = name, decision = "stopped")
-            is PhoneTasks.Begin.Go -> Unit
+            is PhoneTasks.Begin.Go -> if (b.newTask) submittedOwner = null
         }
         if (tasks.isPaused) {
             val go = scope.userWait { tasks.awaitResume(PAUSE_WAIT_MS) }
@@ -166,6 +182,7 @@ class PhoneCore(
                 }
             }
         }
+        if (name != PhoneToolCatalog.HANDOFF && (name in PhoneToolCatalog.SCREEN_TOOLS || name == PhoneToolCatalog.OPEN)) submittedOwner = null
         return when (name) {
             PhoneToolCatalog.APPS -> apps(a)
             PhoneToolCatalog.OPEN -> open(a, scope)
@@ -324,26 +341,72 @@ class PhoneCore(
         }
         checkNativePolicy("intent", a.map, read = false)?.let { return it }
         val owner = tasks.activeOwner() ?: return stoppedOut("intent $kind")
+        val tracked = kind in TRACKED_INTENTS
+        val id = if (tracked) {
+            when (val raw = a.map["request_id"]) {
+                null, "" -> UUID.randomUUID().toString() // Older clients receive the ID in their receipt.
+                is String -> raw
+                else -> return invalidRequest()
+            }
+        } else null
+        val digest = if (tracked) TaskNativeRules.fingerprint("intent", a.map) else ""
+        if (id != null) {
+            if (!TaskNativeRules.validRequestId(id)) return invalidRequest()
+            ledger.replay(id, digest)?.let { return nativeOut(it, "intent $kind") }
+        }
         // Native paths share the same confirmation policy as GUI writes.
-        val verdict = safety.confirmation("执行手机操作：intent $kind${shareTo?.label?.let { " → $it" } ?: ""}", shareTo?.packageName, shareTo?.label, "native-intent")
+        val verdict = safety.confirmation(intentPrompt(spec, shareTo), shareTo?.packageName, shareTo?.label, "native-intent")
         when (val v = safety.resolve(verdict, scope)) {
             is SafetyGate.Result.No -> return Out(v.message, error = true, decision = v.decision)
             is SafetyGate.Result.Go -> Unit
         }
         if (!tasks.isCurrent(owner) || tasks.isPaused || env.isLocked()) return stoppedOut("intent $kind")
         checkNativePolicy("intent", a.map, read = false)?.let { return it }
-        val r = env.system().intent(spec, shareTo)
-        if (r.ok) {
-            lastScreen = PhoneScreen.MAIN
-            tasks.setApp(r.appLabel ?: shareTo?.label)
+        var label = shareTo?.label
+        fun dispatch(): Map<String, Any?> {
+            val r = env.system().intent(spec, shareTo)
+            label = r.appLabel ?: label
+            if (r.ok) {
+                lastScreen = PhoneScreen.MAIN
+                tasks.setApp(label)
+            }
+            return mapOf("action" to "intent.$kind", "status" to r.status, "verified" to r.verified,
+                "effect" to r.effect, "backend" to "android_intent", "text" to r.message,
+                "verification_scope" to "dispatch_only")
         }
-        // Native dispatch returns its own receipt. A UI tree cannot verify an alarm,
-        // SMS draft, share or navigation transaction; observe only if a later GUI step needs it.
-        return Out(r.message, error = !r.ok, app = r.appLabel ?: shareTo?.label,
-            summary = "intent $kind", decision = r.status,
-            result = mapOf("action" to "intent.$kind", "status" to r.status,
-                "verified" to r.verified, "effect" to r.effect, "backend" to "android_intent"))
+        // Keep locations, file paths and third-party app labels out of durable intent receipts.
+        var immediateText: String? = null
+        val result = if (id == null) dispatch() else ledger.run(id, digest, "intent.$kind", {
+            canWrite(owner, "intent", a) && (shareTo?.let { safety.checkOpen(it.packageName, it.label) } == null)
+        }) {
+            val receipt = dispatch()
+            immediateText = receipt["text"] as? String
+            val summary = when (receipt["status"]) {
+                "dispatched" -> "已向 Android 提交 $kind 请求，仅记录提交状态。"
+                "unconfirmed" -> "$kind 请求结果未确认，请勿重发。"
+                else -> "$kind 请求未成功提交。"
+            }
+            receipt + ("text" to summary)
+        }
+        return nativeOut(immediateText?.let { result + ("text" to it) } ?: result, "intent $kind", label)
     }
+
+    private fun intentPrompt(spec: IntentSpec, app: AppEntry?) = when (spec) {
+        is IntentSpec.Alarm -> spec.requestDescription()
+        is IntentSpec.Timer -> "启动 ${spec.seconds} 秒倒计时"
+        is IntentSpec.Calendar -> "打开日程编辑页「${spec.title}」"
+        is IntentSpec.Dial -> "打开拨号盘并填入 ${spec.number}（不拨出）"
+        is IntentSpec.SmsDraft -> "打开短信草稿 ${spec.number.orEmpty()}（不发送）"
+        is IntentSpec.Share -> "分享${if (spec.path != null) "文件" else "文本"}到${app?.label ?: "系统分享面板"}"
+        is IntentSpec.Navigate -> "在地图中查看 ${spec.destination ?: "${spec.lat},${spec.lng}"}"
+        is IntentSpec.Settings -> "打开系统设置 ${spec.page} ${app?.label.orEmpty()}"
+    }
+
+    private fun invalidRequest() = Out("需要唯一 request_id（1–160 位，以字母或数字开头，可含 _ . : -）。未执行。", error = true)
+
+    private fun canWrite(owner: PhoneTasks.Owner, tool: String, a: Args) =
+        tasks.isCurrent(owner) && !tasks.isPaused && !env.isLocked() && env.enabled() &&
+            !Thread.currentThread().isInterrupted && checkNativePolicy(tool, a.map, read = false) == null
 
     private fun checkNativePolicy(tool: String, args: Map<String, Any?>, read: Boolean): Out? {
         for (target in env.system().policyTargets(tool, args)) {
@@ -361,28 +424,57 @@ class PhoneCore(
             tool == "calendar" && action in setOf("create", "create_many", "update", "delete")
         checkNativePolicy(tool, a.map, read = !write)?.let { return it }
         val owner = tasks.activeOwner() ?: return stoppedOut(tool)
-        if (write) {
-            if (a.str("request_id").isNullOrBlank()) return Out("原生写操作需要唯一 request_id；结果未知时用同一 ID 查询，不要换 ID 重做。", error = true)
+        var refusalOut: Out? = null
+        fun authorize(): Boolean {
+            if (!write) return false
             val text = when (action) {
-                "call" -> "拨出电话：${a.str("number") ?: "未指定号码"}；账户=${a.str("phone_account_id") ?: "唯一可用账户"}"
-                "sms_send" -> "发送短信给 ${a.str("number") ?: "未指定号码"}：${a.text("text")?.take(200).orEmpty()}；SIM=${a.int("subscription_id") ?: "系统选择"}"
-                else -> "执行日历 $action：${a.str("title") ?: a.str("event_id") ?: "指定日程"}"
+                "call" -> "拨出电话：${a.str("number") ?: "未指定号码"}；账户=${a.str("phone_account_id") ?: "按系统设置拨号或选卡"}"
+                "sms_send" -> "发送短信给 ${a.str("number") ?: "未指定号码"}：${a.text("text")?.take(200).orEmpty()}；SIM=${a.int("subscription_id") ?: "唯一可用卡或默认短信卡"}"
+                "create_many" -> "批量创建 ${(a.map["events"] as? List<*>)?.size ?: 0} 条日程"
+                "delete" -> "删除${if (a.str("scope") == "series") "整组重复" else ""}日程，ID ${a.str("event_id").orEmpty()}"
+                "update" -> "修改日程，ID ${a.str("event_id").orEmpty()} ${a.str("title").orEmpty()}"
+                else -> "新建日程「${a.str("title").orEmpty()}」 ${a.str("start_time").orEmpty()}"
             }
-            when (val r = safety.resolve(safety.confirmation(text, null, null, "native-task"), scope)) {
-                is SafetyGate.Result.No -> return Out(r.message, error = true, decision = r.decision)
-                is SafetyGate.Result.Go -> Unit
+            return when (val r = safety.resolve(safety.confirmation(text, null, null, "native-task"), scope)) {
+                is SafetyGate.Result.No -> {
+                    refusalOut = Out(r.message, error = true, decision = r.decision)
+                    false
+                }
+                is SafetyGate.Result.Go -> true
             }
         }
         if (!tasks.isCurrent(owner) || tasks.isPaused || env.isLocked()) return stoppedOut(tool)
-        val result = env.system().task(tool, a.map) {
-            tasks.isCurrent(owner) && !tasks.isPaused && !env.isLocked() && !Thread.currentThread().isInterrupted && checkNativePolicy(tool, a.map, read = false) == null
-        }
+        val result = env.system().task(tool, a.map, ::authorize) { canWrite(owner, tool, a) }
+        return refusalOut ?: nativeOut(result, "$tool $action")
+    }
+
+    private fun nativeOut(result: Map<String, Any?>, summary: String, app: String? = null): Out {
         val status = result["status"] as? String ?: "unconfirmed"
         val message = result["text"] as? String ?: "手机任务返回：$status"
-        // Keep data available to clients that only render MCP text content.
-        val data = result["data"]?.let { "\n" + Json.write(it) }.orEmpty()
-        return Out(message + data, error = status in setOf("failed", "denied", "unsupported", "invalid_arguments"),
-            summary = if (tool == "intent") "intent $action" else "$tool $action", decision = status, result = result)
+        val action = result["action"] as? String
+        val tracked = result["request_id"] != null && result["reason"] != "REQUEST_NOT_FOUND"
+        val submitted = status in setOf("dispatched", "unconfirmed", "completed") && result["effect"] != "none"
+        if (submitted && tracked) {
+            submittedOwner = tasks.activeOwner()
+            refusal = null
+        } else if ((submitted && action != "operation_status") || result["reason"] == "NEEDS_USER") {
+            submittedOwner = null
+        }
+        val details = result.toMutableMap().apply {
+            put("supports_status_query", tracked)
+            put("retry_allowed", false)
+            put("requires_user_action", when {
+                result["reason"] == "NEEDS_USER" -> true
+                status == "unconfirmed" -> null
+                submitted && action in setOf("intent.dial", "intent.sms_draft", "intent.calendar", "intent.share", "intent.settings") -> null
+                else -> false
+            })
+            if (result["reason"] in setOf("SUBSCRIPTION_REQUIRED", "CALENDAR_SELECTION_REQUIRED")) put("requires_clarification", true)
+        }
+        val data = result["data"]?.takeUnless { it is Map<*, *> && it.isEmpty() }?.let { "\n" + Json.write(it) }.orEmpty()
+        val prefix = if (result["deduplicated"] == true) "该请求已处理，未重复执行。原回执：" else ""
+        return Out(prefix + message + data, app = app, error = status in setOf("failed", "denied", "unsupported", "invalid_arguments"),
+            summary = summary, decision = status, result = details)
     }
 
     private fun notify(a: Args): Out {
@@ -704,6 +796,12 @@ class PhoneCore(
         val owner = tasks.activeOwner() ?: return stoppedOut("handoff")
         // l10n:keep agent tool result
         val reason = a.str("reason") ?: return Out("handoff 需要 reason：一句话告诉用户要做什么。", error = true)
+        if (submittedOwner?.let(tasks::isCurrent) == true && a.str("purpose") !in HANDOFF_PURPOSES) {
+            return Out("无需为已提交的原生请求重复授权、选卡或核实结果，未弹窗。确需本人操作时注明 purpose。",
+                error = true, summary = "交还用户", decision = "unnecessary",
+                result = mapOf("status" to "denied", "verified" to false, "reason" to "HANDOFF_PURPOSE_REQUIRED",
+                    "requires_user_action" to false, "effect" to "none"))
+        }
         val gate = env.gate() ?: return Out(
             // l10n:keep agent tool result
             "现在没办法把手机交给用户（DSH 不能发通知，悬浮条也没开）。直接在回复里告诉用户要做什么。",
@@ -747,6 +845,10 @@ class PhoneCore(
         summary = summary, decision = "stopped")
 
     companion object {
+        private val TRACKED_INTENTS = setOf("alarm", "timer", "share", "navigate")
+        private val HANDOFF_PURPOSES = PhoneToolCatalog.HANDOFF_PURPOSES.toSet()
+        private val RECEIPT_KEYS = listOf("confirmation_mode", "confirmation_waived", "request_id", "verification_scope",
+            "supports_status_query", "requires_user_action", "requires_clarification", "retry_allowed", "reason")
         /** Under DSH's 660 s MCP timeout, so the bridge always answers first. */
         const val MAX_TOTAL_MS = 640_000L
         const val PAUSE_WAIT_MS = 600_000L

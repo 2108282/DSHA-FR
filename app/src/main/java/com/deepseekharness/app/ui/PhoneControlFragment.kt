@@ -996,7 +996,7 @@ class PhoneControlFragment : Fragment() {
             addSelectableOptionRow(
                 holder.bodySlot,
                 "始终免确认",
-                "全程自动执行不弹窗询问（四大高危禁区仍然拦截）",
+                "跳过普通操作授权。系统选卡、登录等本人操作仍由你完成，安全限制按当前设置生效",
                 picked == ConfirmMode.ALWAYS
             ) { picked = ConfirmMode.ALWAYS; renderOptions() }
         }

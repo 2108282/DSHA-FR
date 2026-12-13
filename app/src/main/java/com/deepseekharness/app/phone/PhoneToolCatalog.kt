@@ -46,6 +46,7 @@ object PhoneToolCatalog {
     val KEYS = listOf("back", "home", "recents", "notifications")
     val DIRECTIONS = listOf("up", "down", "left", "right")
     val NAV_MODES = listOf("drive", "transit", "walk", "ride")
+    val HANDOFF_PURPOSES = listOf("user_requested", "login", "verification_code", "payment", "protected_ui")
 
     private fun str(description: String) = linkedMapOf<String, Any?>("type" to "string", "description" to description)
     private fun bool(description: String) = linkedMapOf<String, Any?>("type" to "boolean", "description" to description)
@@ -117,11 +118,11 @@ object PhoneToolCatalog {
         Tool(
             INTENT,
             // l10n:keep agent tool catalog
-            "执行这台Android手机的原生业务（闹钟、计时器、电话、短信、分享、导航等），无需先screen，结果不自动读屏；仅后续确需手机界面信息才screen。dispatched不是业务完成；未确认写操作不可重做。call/sms_send需request_id，operation_status查询同ID结果；accounts列SIM/通话账户。字段按kind：" +
+            "执行本机安卓原生操作，遵循APK确认设置。无需读屏验证或另行授权。dispatched仅表示已提交，未验证不重做、不据此handoff。call/sms_send/闹钟/计时器/分享/地图使用唯一request_id。operation_status仅按原ID查记录，时钟、地图、分享和通话只查提交情况。accounts列账户。字段按kind：" +
                 // l10n:keep agent tool catalog
                 "alarm(hour,minute,days?,message?)、timer(seconds,message?)、calendar(title,begin,end?,all_day?,location?,description?)、" +
                 // l10n:keep agent tool catalog
-                "dial(number)、call(number,phone_account_id?,request_id)、sms_draft(number?,text)、sms_send(number,text,subscription_id,request_id)、share(text?|path?,mime?,app?)、navigate(destination|lat+lng)、settings(page,app?)。日历优先calendar工具。",
+                "dial(number)仅填号、call(number,phone_account_id?,request_id)直接拨号，未指定卡交给系统，勿先问卡；sms_draft(number?,text)、sms_send(number,text,subscription_id?,request_id)、share(text?|path?,mime?,app?)、navigate(destination|lat+lng)仅打开地点、settings(page,app?)。日历写入用calendar工具，intent.calendar仅打开编辑页。",
             linkedMapOf(
                 // l10n:keep agent tool catalog
                 "kind" to enum(INTENT_KINDS, "事务类型"),
@@ -164,14 +165,15 @@ object PhoneToolCatalog {
                 // l10n:keep agent tool catalog
                 "lng" to num("经度 GCJ-02"),
                 // l10n:keep agent tool catalog
-                "mode" to enum(NAV_MODES, "出行方式，默认 drive"),
+                "mode" to enum(NAV_MODES, "兼容旧参数，通用 geo 链接不指定出行方式"),
                 // l10n:keep agent tool catalog
                 "map" to str("兼容旧参数；执行统一使用Android geo URI"),
                 "path" to str("外部存储文件绝对路径或media返回的content URI"),
                 "mime" to str("可选分享MIME类型"),
-                "request_id" to str("原生写操作唯一ID；结果未知时查询同ID，不换ID重做"),
-                "phone_account_id" to str("call的系统电话账户ID，多账户时需明确选择"),
-                "subscription_id" to int("sms_send明确指定的SIM订阅ID", 0),
+                "request_id" to str("call/sms_send必填，alarm/timer/share/navigate建议提供。每次新操作唯一，查询用原ID，勿重发"),
+                "phone_account_id" to str("省略或空串由Android决定。仅用户指定卡时按accounts的phone_accounts[].slot_index（卡一为0）唯一匹配真实账户ID，映射缺失或不唯一时停止，勿按数组顺序猜测"),
+                "subscription_id" to linkedMapOf("type" to listOf("integer", "null"), "minimum" to 0,
+                    "description" to "短信订阅ID，未指定时省略或传 null，使用唯一可用卡或默认短信卡。不要用 0 占位"),
                 // l10n:keep agent tool catalog
                 "page" to enum(SETTINGS_PAGES, "设置页；app_notifications 还需 app"),
             ),
@@ -225,7 +227,7 @@ object PhoneToolCatalog {
         Tool(
             TAP,
             // l10n:keep agent tool catalog
-            "点这台Android手机界面上的一个元素，返回新屏幕。敏感按钮或首次操作该App会先请用户确认。",
+            "点这台Android手机界面上的一个元素，返回新屏幕。按APK确认模式执行，无需额外授权。",
             // l10n:keep agent tool catalog
             linkedMapOf("screen" to SCREEN_ID, "id" to int("元素编号"), "long" to bool("长按")),
             listOf("screen", "id"),
@@ -283,9 +285,10 @@ object PhoneToolCatalog {
         Tool(
             HANDOFF,
             // l10n:keep agent tool catalog
-            "仅在手机操作流程中把这台Android手机交给用户完成登录、验证码、支付或需用户处理的界面步骤；不用于普通问答、开发任务阻塞或取不到插件数据。等用户点「继续」或「停止」，最长10分钟；继续后会观察并返回当前主屏。",
+            "仅限本人操作或用户明确要求接管。原生请求提交后禁止为授权、查结果、选卡或启动时钟再弹窗。不要用于一般问答、开发任务或插件数据。等用户点「继续」或「停止」，最长10分钟，继续后返回主屏。",
             // l10n:keep agent tool catalog
-            linkedMapOf("reason" to str("要用户做什么，一句话")),
+            linkedMapOf("reason" to str("要用户做什么，一句话"),
+                "purpose" to enum(listOf("unspecified") + HANDOFF_PURPOSES, "一般省略。user_requested 仅限用户明确要求接管，其他用途为登录、验证码、支付或受保护界面")),
             listOf("reason"),
         ),
     ) + taskTools

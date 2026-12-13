@@ -120,7 +120,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
 
     override fun uiText(): PhoneUiText = localizedUi
 
-    val core = PhoneCore(this, tasks, log)
+    val core = PhoneCore(this, tasks, log, com.deepseekharness.app.phone.tasks.TaskNativeLedger(app))
     val notificationGate = NotificationGate(app) { setStatusLine(it) }
     val prompts = PhonePrompts(app, tasks, ::isEnabled, ::isLocked, notificationGate, ::reopen)
     private val server = McpServer(PhoneToolCatalog.listJson(), core::call, SERVER_VERSION)
@@ -128,6 +128,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
 
     @Volatile private var logger: (String) -> Unit = {}
     @Volatile private var rootfs: File? = null
+    private val policyLock = Any()
     @Volatile private var policiesCache: PhonePolicies? = null
     @Volatile private var statusLine: String? = null
     @Volatile private var lastStatus: Map<String, Any?>? = null
@@ -171,7 +172,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         return true
     }
 
-    override fun policies(): PhonePolicies = policiesCache ?: run {
+    override fun policies(): PhonePolicies = policiesCache ?: synchronized(policyLock) {
+        policiesCache?.let { return it }
         val stored = prefs.getString(K_POLICIES, null)
         val p = try {
             PhonePolicies.fromMap(stored?.let { Json.parse(it) as? Map<*, *> })
@@ -182,12 +184,12 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         p
     }
 
-    fun setPolicies(map: Map<*, *>?): Boolean {
+    fun setPolicies(map: Map<*, *>?): Boolean = synchronized(policyLock) {
         // Partial updates keep what they don't mention (the 免确认 switch sends only its flag).
         val p = PhonePolicies.fromMap(map, base = policies())
         prefs.edit().putString(K_POLICIES, Json.write(p.toMap())).apply()
         policiesCache = p
-        return true
+        true
     }
 
     /** `getPolicies`: the lists, a label for every listed package, and the shipped defaults. */

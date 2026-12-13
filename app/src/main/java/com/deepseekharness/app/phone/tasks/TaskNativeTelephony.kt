@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.telecom.TelecomManager
 import android.telephony.SmsManager
 import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import java.util.ArrayList
 
 internal class TaskNativeTelephony(private val context: Context, private val ledger: TaskNativeLedger) {
@@ -20,37 +21,56 @@ internal class TaskNativeTelephony(private val context: Context, private val led
         val telecom = context.getSystemService(TelecomManager::class.java)
         // Handles are sufficient for placing a call. getPhoneAccount() additionally requires
         // READ_PHONE_NUMBERS on target SDK 31+; do not request that merely to fetch a label.
-        val accounts = checkedRead("TelecomManager.getCallCapablePhoneAccounts") {
+        val handles = checkedRead("TelecomManager.getCallCapablePhoneAccounts") {
             telecom?.callCapablePhoneAccounts.orEmpty()
-        }.map { handle ->
-            mapOf("phone_account_id" to handle.id, "component" to handle.componentName.flattenToString())
         }
-        val subscriptions = checkedRead("SubscriptionManager.getActiveSubscriptionInfoList") {
+        val active = checkedRead("SubscriptionManager.getActiveSubscriptionInfoList") {
             context.getSystemService(SubscriptionManager::class.java)?.activeSubscriptionInfoList.orEmpty()
-        }.map {
+        }
+        val subscriptions = active.map {
             mapOf("subscription_id" to it.subscriptionId, "slot_index" to it.simSlotIndex, "display_name" to it.displayName.toString())
         }
-        return taskNativeResult("intent.accounts", "observed", "已读取可选通话账户与活动SIM，请明确选择；没有自动选择", verified = true, data = mapOf("phone_accounts" to accounts, "subscriptions" to subscriptions))
+        val phone = context.getSystemService(TelephonyManager::class.java)
+        // Account IDs are opaque. Neither their numeric value nor list order identifies a slot.
+        val bindings = handles.map { handle ->
+            val subId = try { phone?.getSubscriptionId(handle) } catch (_: RuntimeException) { null }
+            handle.id to subId
+        }
+        val slots = SimSelection.accountSlots(bindings, active.map { it.subscriptionId to it.simSlotIndex })
+        val accounts = handles.map { handle ->
+            val binding = slots[handle.id]
+            mapOf("phone_account_id" to handle.id, "component" to handle.componentName.flattenToString(),
+                "subscription_id" to binding?.first, "slot_index" to binding?.second)
+        }
+        return taskNativeResult("intent.accounts", "observed", "已读取可用通话账户与活动 SIM。", verified = true, data = mapOf("phone_accounts" to accounts, "subscriptions" to subscriptions))
     }
     fun prepareCall(a: TaskNativeArgs): () -> Map<String, Any?> {
         permission(Manifest.permission.CALL_PHONE)
         val number = TaskNativeRules.number(a.text("number", true, 80)!!)
         val telecom = context.getSystemService(TelecomManager::class.java) ?: fail("UNSUPPORTED", "没有Telecom服务")
-        val phone = context.getSystemService(android.telephony.TelephonyManager::class.java)
+        val phone = context.getSystemService(TelephonyManager::class.java)
         if (phone == null || phone.isEmergencyNumber(number)) fail("NEEDS_USER", "紧急号码或无法判定的号码交由用户和系统电话界面处理")
-        // Do not silently choose an account or SIM. Querying accounts itself can require READ_PHONE_STATE.
+        // Telecom handles contact preferences, the default account and the system chooser.
         permission(Manifest.permission.READ_PHONE_STATE)
         val accounts = checkedRead("TelecomManager.getCallCapablePhoneAccounts") { telecom.callCapablePhoneAccounts }
-        if (accounts.isEmpty()) fail("NO_CALL_ACCOUNT", "没有可用通话账户")
-        val accountId = a.text("phone_account_id", false, 200)
-        val account = if (accountId == null) {
-            if (accounts.size != 1) fail("PHONE_ACCOUNT_REQUIRED", "存在多个通话账户，请明确phone_account_id")
-            accounts.single()
-        } else accounts.singleOrNull { it.id == accountId } ?: fail("PHONE_ACCOUNT_INVALID", "指定通话账户不可用或不唯一")
-        val extras = Bundle().apply { putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, account) }
-        return {
+        val account = SimSelection.callAccount(a, accounts) { it.id }
+        val extras = Bundle().apply {
+            if (account != null) putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, account)
+        }
+        return prepareCallResult@ {
+            // A disabled account can make Telecom fall back to a different SIM. Recheck after approval.
+            if (account != null) {
+                val current = try {
+                    telecom.callCapablePhoneAccounts.singleOrNull { it.id == account.id }
+                } catch (_: RuntimeException) { null }
+                if (current != account) return@prepareCallResult taskNativeResult(
+                    "intent.call", "denied", "无法再次确认指定通话账户，未拨号。", reason = "PHONE_ACCOUNT_INVALID")
+            }
             telecom.placeCall(Uri.fromParts("tel", number, null), extras)
-            taskNativeResult("intent.call", "dispatched", "已向系统提交拨号请求；振铃、接通及结束状态未知，不会自动重拨", "possible", data = mapOf("call_state" to "unknown", "phone_account_id" to account.id, "verification_scope" to "call_request_submitted_not_connected"))
+            taskNativeResult("intent.call", "dispatched", "已向系统提交拨号请求。振铃、接通及结束状态未知，不会自动重拨。", "possible", data = mapOf(
+                "call_state" to "unknown", "phone_account_id" to account?.id,
+                "account_selection" to if (account == null) "system" else "explicit",
+                "verification_scope" to "call_request_submitted_not_connected"))
         }
     }
     fun prepareSms(a: TaskNativeArgs, requestId: String): () -> Map<String, Any?> {
@@ -59,12 +79,14 @@ internal class TaskNativeTelephony(private val context: Context, private val led
         if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_MESSAGING)) fail("UNSUPPORTED", "设备没有短信功能")
         val number = TaskNativeRules.number(a.text("number", true, 80)!!)
         val text = a.text("text", true, 10000)!!
-        val subscription = a.int("subscription_id", -1, 0, Int.MAX_VALUE)
-        if (subscription < 0 || !SubscriptionManager.isValidSubscriptionId(subscription)) fail("SUBSCRIPTION_REQUIRED", "sms_send必须明确subscription_id，不使用默认SIM")
         val subscriptions = checkedRead("SubscriptionManager.getActiveSubscriptionInfoList") {
             context.getSystemService(SubscriptionManager::class.java)?.activeSubscriptionInfoList.orEmpty()
+        }.map { it.subscriptionId }.filter {
+            SubscriptionManager.isValidSubscriptionId(it) && it != SubscriptionManager.DEFAULT_SUBSCRIPTION_ID
+        }.toSet()
+        val subscription = SimSelection.smsSubscription(a, subscriptions) {
+            checkedRead("SubscriptionManager.getDefaultSmsSubscriptionId") { SubscriptionManager.getDefaultSmsSubscriptionId() }
         }
-        if (subscriptions.none { it.subscriptionId == subscription }) fail("SUBSCRIPTION_INVALID", "指定subscription_id不在当前活动SIM中")
         val manager = context.getSystemService(SmsManager::class.java)?.createForSubscriptionId(subscription) ?: fail("UNSUPPORTED", "没有短信服务")
         val parts = manager.divideMessage(text)
         if (parts.isEmpty() || parts.size > 100) fail("INVALID_ARGUMENT", "短信分段数量无效")

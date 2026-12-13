@@ -23,9 +23,6 @@ import android.provider.CalendarContract
 import android.provider.Settings
 import com.deepseekharness.app.ui.MainActivity
 import com.deepseekharness.app.R
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -68,7 +65,8 @@ class SystemActions(private val app: Context) : SystemApi {
     private val ids = AtomicInteger(4100)
     private val taskNative by lazy { com.deepseekharness.app.phone.tasks.TaskNativeFacade(app.applicationContext) }
 
-    override fun task(tool: String, args: Map<String, Any?>, canWrite: () -> Boolean): Map<String, Any?> = taskNative.execute(tool, args, canWrite)
+    override fun task(tool: String, args: Map<String, Any?>, authorize: () -> Boolean, canWrite: () -> Boolean) =
+        taskNative.execute(tool, args, authorize, canWrite)
 
     override fun policyTargets(tool: String, args: Map<String, Any?>): List<AppEntry> {
         val targets = LinkedHashSet<String>()
@@ -127,7 +125,7 @@ class SystemActions(private val app: Context) : SystemApi {
             ?: return SysResult(false, "「${app.label}」没有可以打开的界面。")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         // l10n:keep agent tool result
-        return start(intent, "打开「${app.label}」", "已打开「${app.label}」。", app.packageName, app.label, AppStrings.get(this.app, R.string.phone_notice_open_app, app.label))
+        return start(intent, "打开「${app.label}」", "打开「${app.label}」。", app.packageName, app.label, AppStrings.get(this.app, R.string.phone_notice_open_app, app.label))
     }
 
     override fun urlTarget(url: String): UrlTarget {
@@ -144,7 +142,7 @@ class SystemActions(private val app: Context) : SystemApi {
         // l10n:keep agent tool result
         val where = target.appLabel?.let { "（用「$it」）" } ?: ""
         // l10n:keep agent tool result
-        return start(viewIntent(url), "打开链接$where", "已打开链接$where。", target.packageName, target.appLabel,
+        return start(viewIntent(url), "打开链接$where", "打开链接$where。", target.packageName, target.appLabel,
             target.appLabel?.let { AppStrings.get(app, R.string.phone_notice_open_url_in, it) } ?: AppStrings.get(app, R.string.phone_notice_open_url))
     }
 
@@ -162,21 +160,19 @@ class SystemActions(private val app: Context) : SystemApi {
             val i = Intent(AlarmClock.ACTION_SET_ALARM)
                 .putExtra(AlarmClock.EXTRA_HOUR, spec.hour)
                 .putExtra(AlarmClock.EXTRA_MINUTES, spec.minute)
+                .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
             spec.message?.let { i.putExtra(AlarmClock.EXTRA_MESSAGE, it) }
             if (spec.days.isNotEmpty()) i.putExtra(AlarmClock.EXTRA_DAYS, ArrayList(spec.days.map { it % 7 + 1 }))
-            val time = "%02d:%02d".format(spec.hour, spec.minute)
             // l10n:keep agent tool result
-            val days = if (spec.days.isEmpty()) "" else "，重复：" + spec.days.joinToString("") { "一二三四五六日"[it - 1].toString() }.let { "周$it" }
-            // l10n:keep agent tool result
-            startResolved(i, "设置闹钟", "已打开时钟设置 $time 的闹钟$days。有的手机直接保存，有的要用户点一下确认。", noticeWhat = AppStrings.get(app, R.string.phone_notice_alarm))
+            startResolved(i, "设置闹钟", spec.requestDescription(), noticeWhat = AppStrings.get(app, R.string.phone_notice_alarm))
         }
         is IntentSpec.Timer -> {
             val i = Intent(AlarmClock.ACTION_SET_TIMER)
                 .putExtra(AlarmClock.EXTRA_LENGTH, spec.seconds)
-                .putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
             spec.message?.let { i.putExtra(AlarmClock.EXTRA_MESSAGE, it) }
             // l10n:keep agent tool result
-            startResolved(i, "设置计时器", "已打开时钟设置 ${spec.seconds} 秒的计时器，请用户点开始。", noticeWhat = AppStrings.get(app, R.string.phone_notice_timer))
+            startResolved(i, "设置计时器", spec.requestDescription(), noticeWhat = AppStrings.get(app, R.string.phone_notice_timer))
         }
         is IntentSpec.Calendar -> {
             val i = Intent(Intent.ACTION_INSERT)
@@ -188,23 +184,20 @@ class SystemActions(private val app: Context) : SystemApi {
             spec.location?.let { i.putExtra(CalendarContract.Events.EVENT_LOCATION, it) }
             spec.description?.let { i.putExtra(CalendarContract.Events.DESCRIPTION, it) }
             // l10n:keep agent tool result
-            val fmt = SimpleDateFormat(if (spec.allDay) "M月d日（全天）" else "M月d日 HH:mm", Locale.CHINA)
-            // l10n:keep agent tool result
-            startResolved(i, "新建日程", "已打开日历新建「${spec.title}」，${fmt.format(Date(spec.beginMs))}。请用户核对后点保存。", noticeWhat = AppStrings.get(app, R.string.phone_notice_calendar))
+            startResolved(i, "编辑日程", spec.requestDescription(), noticeWhat = AppStrings.get(app, R.string.phone_notice_calendar))
         }
         is IntentSpec.Dial -> startResolved(
             Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(spec.number))),
             // l10n:keep agent tool result
             "打开拨号盘",
-            // l10n:keep agent tool result
-            "已在拨号盘填好 ${spec.number}，没有拨出；要打的话由用户点拨号。",
+            spec.requestDescription(),
             noticeWhat = AppStrings.get(app, R.string.phone_notice_dial),
         )
         is IntentSpec.SmsDraft -> {
             val i = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + (spec.number?.let { Uri.encode(it) } ?: "")))
                 .putExtra("sms_body", spec.text)
             // l10n:keep agent tool result
-            startResolved(i, "写短信", "已打开短信草稿" + (spec.number?.let { "（发给 $it）" } ?: "") + "，没有发送；由用户确认后点发送。", noticeWhat = AppStrings.get(app, R.string.phone_notice_sms))
+            startResolved(i, "写短信", spec.requestDescription(), noticeWhat = AppStrings.get(app, R.string.phone_notice_sms))
         }
         is IntentSpec.Share -> share(spec, shareTo)
         is IntentSpec.Navigate -> navigate(spec)
@@ -226,10 +219,10 @@ class SystemActions(private val app: Context) : SystemApi {
             return if (shareTo != null) {
                 send.setPackage(shareTo.packageName)
                 // l10n:keep agent tool result
-                startResolved(send, "分享到「${shareTo.label}」", "已提交分享内容到「${shareTo.label}」，由用户选择联系人并发送。", shareTo.label, AppStrings.get(app, R.string.phone_notice_share_to, shareTo.label))
+                startResolved(send, "分享到「${shareTo.label}」", spec.requestDescription(shareTo), shareTo.label, AppStrings.get(app, R.string.phone_notice_share_to, shareTo.label))
             } else {
                 // l10n:keep agent tool result
-                start(Intent.createChooser(send, AppStrings.get(app, R.string.phone_share_chooser)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), "分享", "已打开分享面板，由用户选择发给谁。", null, null, AppStrings.get(app, R.string.phone_notice_share))
+                start(Intent.createChooser(send, AppStrings.get(app, R.string.phone_share_chooser)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), "分享", spec.requestDescription(), null, null, AppStrings.get(app, R.string.phone_notice_share))
             }
         }
 
@@ -255,9 +248,7 @@ class SystemActions(private val app: Context) : SystemApi {
             return SysResult(false, "手机上没有能处理 geo 地点链接的地图应用。")
         }
         // l10n:keep agent tool result
-        val note = if (n.map != null) "本接口使用 Android 通用 geo 链接，" else ""
-        // l10n:keep agent tool result
-        return start(geo.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), "导航", "${note}已用地图应用打开「${n.destination ?: "${n.lat},${n.lng}"}」，由用户选路线。", null, null, AppStrings.get(app, R.string.phone_notice_navigate))
+        return start(geo.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), "查询地点", n.requestDescription(), null, null, AppStrings.get(app, R.string.phone_notice_navigate))
     }
 
     private fun settings(s: IntentSpec.Settings, app: AppEntry?): SysResult {
@@ -295,7 +286,7 @@ class SystemActions(private val app: Context) : SystemApi {
             // l10n:keep agent tool result
             "打开设置",
             // l10n:keep agent tool result
-            "已打开设置页（${s.page}）。DSH 不会替用户改系统设置：请告诉用户要点哪里。",
+            if (intent === i) s.requestDescription() else "打开备用系统设置页，未修改设置。",
             "com.android.settings",
             // l10n:keep agent tool result
             "设置",
@@ -304,20 +295,21 @@ class SystemActions(private val app: Context) : SystemApi {
     }
 
     /** Starts [intent] after checking something handles it; the result names the app that does. */
-    private fun startResolved(intent: Intent, what: String, done: String, label: String? = null, noticeWhat: String = what): SysResult {
+    private fun startResolved(intent: Intent, what: String, description: String, label: String? = null, noticeWhat: String = what): SysResult {
         val ri = pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
             // l10n:keep agent tool result
             ?: return SysResult(false, "手机上没有能处理「$what」的应用。")
         val pkg = ri.activityInfo?.packageName?.takeIf { it != "android" }
-        return start(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), what, done, pkg, label ?: labelOf(pkg), noticeWhat)
+        return start(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), what, description, pkg, label ?: labelOf(pkg), noticeWhat)
     }
 
     /**
      * Android 10+ blocks activity starts from the background unless the app is visible or its
-     * accessibility service is bound. Otherwise we still try, and also post a notification the
-     * person can tap (a notification tap always may start it).
+     * accessibility service is bound. Fallback notifications return to DSHA without replaying the request.
      */
-    private fun start(intent: Intent, what: String, done: String, pkg: String?, label: String?, noticeWhat: String = what): SysResult {
+    private fun start(intent: Intent, what: String, description: String, pkg: String?, label: String?, noticeWhat: String = what): SysResult {
+        // Capture visibility before starting another activity can pause our own.
+        val exempt = AppVisibility.visible || PhoneRegistry.mainDriver != null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
         try {
             app.startActivity(intent)
         } catch (_: ActivityNotFoundException) {
@@ -327,27 +319,18 @@ class SystemActions(private val app: Context) : SystemApi {
             // l10n:keep agent tool result
             return SysResult(false, "系统不允许 DSH 执行「$what」：${e.message ?: "没有权限"}。")
         }
-        val exempt = AppVisibility.visible || PhoneRegistry.mainDriver != null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
-        if (exempt) return SysResult(true, "已提交请求：$done（业务完成仍需观察或回查。）", pkg, label, status = "dispatched", effect = "possible")
-        postOpen(intent, noticeWhat)
-        return SysResult(
-            true,
-            // l10n:keep agent tool result
-            "已提交请求但未确认界面出现：$done（DSH 不在前台，系统可能拦下后台弹出的界面；已发通知「$what」，用户点一下就能打开。）",
-            pkg,
-            label,
-            status = "unconfirmed",
-            effect = "possible",
-        )
+        return intentReceipt(description, pkg, label, backgroundRestricted = !exempt) { postReviewNotice(noticeWhat) }
     }
 
-    private fun postOpen(intent: Intent, what: String) {
+    private fun postReviewNotice(what: String): Boolean {
+        if (!nm.areNotificationsEnabled()) return false
         ensureChannel(CHANNEL_OPEN, AppStrings.get(app, R.string.phone_open_channel), NotificationManager.IMPORTANCE_HIGH)
         val id = ids.incrementAndGet()
         // Never put an already-dispatched write Intent in the notification: tapping could replay it.
         val review = Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val pi = PendingIntent.getActivity(app, id, review, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         nm.notify(TAG, id, builder(CHANNEL_OPEN).setContentTitle(AppStrings.get(app, R.string.phone_open_notice, what)).setContentText(AppStrings.get(app, R.string.phone_tap_open)).setContentIntent(pi).setAutoCancel(true).build())
+        return true
     }
 
     override fun notify(title: String, text: String): SysResult {

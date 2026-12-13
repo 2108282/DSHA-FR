@@ -49,6 +49,8 @@ internal fun fail(code: String, text: String): Nothing = throw TaskNativeFault(c
 internal data class TaskNativePage(val offset: Int, val limit: Int)
 
 internal object TaskNativeRules {
+    private val requestPattern = Regex("[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}")
+    fun validRequestId(id: String) = requestPattern.matches(id)
     fun like(value: String) = "%" + value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     fun number(value: String): String {
         val n = value.trim().replace(" ", "").replace("-", "").replace("(", "").replace(")", "")

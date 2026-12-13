@@ -1,11 +1,14 @@
 package com.deepseekharness.app.phone
 
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeParseException
+import java.util.Date
+import java.util.Locale
 
 /** A launchable app. */
 data class AppEntry(val label: String, val packageName: String)
@@ -40,7 +43,7 @@ interface SystemApi {
     fun clipboardGet(): SysResult
     /** Fixed phone-task domains; never arbitrary shell, Provider URI or SQL. */
     fun policyTargets(tool: String, args: Map<String, Any?>): List<AppEntry> = emptyList()
-    fun task(tool: String, args: Map<String, Any?>, canWrite: () -> Boolean = { !Thread.currentThread().isInterrupted }): Map<String, Any?> = mapOf(
+    fun task(tool: String, args: Map<String, Any?>, authorize: () -> Boolean, canWrite: () -> Boolean): Map<String, Any?> = mapOf(
         "status" to "unsupported", "effect" to "none", "verified" to false,
         "text" to "此手机任务接口当前不可用。",
     )
@@ -73,12 +76,19 @@ sealed interface IntentSpec {
                 "alarm" -> {
                     // l10n:keep agent tool validation
                     val hour = a.int("hour") ?: return Either.Left("alarm 需要 hour（0–23）和 minute（0–59）")
-                    val minute = a.int("minute") ?: 0
+                    // A malformed value must not silently create a different alarm when skipping the UI.
+                    val minute = if (a.has("minute")) a.int("minute") else 0
                     // l10n:keep agent tool validation
-                    if (hour !in 0..23 || minute !in 0..59) return Either.Left("alarm 的时间不对：hour 0–23，minute 0–59")
+                    if (hour !in 0..23 || minute == null || minute !in 0..59) return Either.Left("alarm 的时间不对：hour 0–23，minute 0–59")
                     val days = a.intList("days") ?: emptyList()
+                    val rawDays = a.map["days"]
+                    val expected = when (rawDays) {
+                        null -> 0
+                        is List<*> -> rawDays.size
+                        else -> 1
+                    }
                     // l10n:keep agent tool validation
-                    if (days.any { it !in 1..7 }) return Either.Left("days 用 1–7 表示周一到周日")
+                    if (days.size != expected || days.any { it !in 1..7 }) return Either.Left("days 用 1–7 表示周一到周日")
                     Either.Right(Alarm(hour, minute, a.str("message"), days.distinct().sorted()))
                 }
                 "timer" -> {
@@ -140,7 +150,9 @@ sealed interface IntentSpec {
                     val map = a.str("map")
                     // l10n:keep agent tool validation
                     if (map != null && map != "amap" && map != "baidu") return Either.Left("map 只能是 amap 或 baidu")
-                    Either.Right(Navigate(dest, lat, lng, mode, map))
+                    // Some clients fill unused numeric fields with zero. Keep a bare (0, 0) valid.
+                    if (dest != null && lat == 0.0 && lng == 0.0) Either.Right(Navigate(dest, null, null, mode, map))
+                    else Either.Right(Navigate(dest, lat, lng, mode, map))
                 }
                 "settings" -> {
                     // l10n:keep agent tool validation
@@ -187,7 +199,55 @@ sealed interface IntentSpec {
     }
 }
 
-/** Deep-link builders for `intent kind=navigate` (高德 URI API / 百度 / geo:). */
+/** Describe the request sent to Android. No activity result or completion callback is available. */
+internal fun IntentSpec.requestDescription(shareTo: AppEntry? = null): String = when (this) {
+    is IntentSpec.Alarm -> {
+        val time = "%02d:%02d".format(Locale.ROOT, hour, minute)
+        // l10n:keep agent tool result
+        val repeat = if (days.isEmpty()) "" else days.joinToString("、", prefix = "，重复日期为") { "周${"一二三四五六日"[it - 1]}" }
+        // l10n:keep agent tool result
+        "设置 $time 的闹钟$repeat。"
+    }
+    // l10n:keep agent tool result
+    is IntentSpec.Timer -> "设置 ${seconds} 秒的倒计时。"
+    is IntentSpec.Calendar -> {
+        // l10n:keep agent tool result
+        val fmt = SimpleDateFormat(if (allDay) "M月d日（全天）" else "M月d日 HH:mm", Locale.CHINA)
+        // l10n:keep agent tool result
+        "打开日历编辑页，预填「$title」和 ${fmt.format(Date(beginMs))}。日程保存状态未知。"
+    }
+    // l10n:keep agent tool result
+    is IntentSpec.Dial -> "在拨号盘预填 $number，未发起呼叫。"
+    // l10n:keep agent tool result
+    is IntentSpec.SmsDraft -> "打开短信编辑页${number?.let { "（收件人 $it）" }.orEmpty()}，未发送短信。"
+    // l10n:keep agent tool result
+    is IntentSpec.Share -> (shareTo?.let { "交给「${it.label}」处理分享。" } ?: "打开系统分享面板。") + "发送结果未知。"
+    // l10n:keep agent tool result
+    is IntentSpec.Navigate -> "通过 Android 通用 geo 链接查询地点「${destination ?: "$lat,$lng"}」。此链接不支持指定出行方式或地图应用，未请求启动路线导航。"
+    // l10n:keep agent tool result
+    is IntentSpec.Settings -> "打开系统设置（$page），未修改设置。"
+}
+
+/** A dispatch receipt does not imply a successful write or a visible activity. */
+internal fun intentReceipt(
+    description: String,
+    pkg: String?,
+    label: String?,
+    backgroundRestricted: Boolean,
+    postReviewNotice: () -> Boolean,
+): SysResult {
+    // l10n:keep agent tool result
+    val receipt = "已向 Android 提交请求：$description"
+    if (!backgroundRestricted) return SysResult(true, receipt, pkg, label)
+    // A notification failure cannot undo the original request. Never retry the activity here.
+    val posted = try { postReviewNotice() } catch (_: RuntimeException) { false }
+    // l10n:keep agent tool result
+    val note = if (posted) "通知仅用于返回 DSHA。" else ""
+    // l10n:keep agent tool result
+    return SysResult(true, "${receipt}系统可能限制后台启动，执行结果未知。$note", pkg, label, status = "unconfirmed")
+}
+
+/** Android uses [NavUris.geo] only. Retain legacy URI builders for compatibility. */
 object NavUris {
     const val AMAP = "com.autonavi.minimap"
     const val BAIDU = "com.baidu.BaiduMap"
