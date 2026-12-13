@@ -72,7 +72,7 @@ dsh-magisk 分支仓库根目录
 Full 的容器完整文件集与 Lite 的显式容器热更载荷分别维护。共享 `rootfs-overlay/` 仅作为 Full 输入；`magisk-module/scripts/` 的全部七个基础控制脚本同时进入 Full 与 Lite。Lite 的额外容器更新只读取 `lite-update/rootfs-overlay/` 中手工选择的文件。现行规则以 [BUILD.md](./BUILD.md) 为准。
 
 ### 🎯 为什么要双轨？
-* **新用户 / 完整刷机用户（Full 包）**：使用约 694MiB 的完整模块包，容器代码**在打包时直接装入底包**，并附带全部宿主基础控制脚本；
+* **新用户 / 完整刷机用户（Full 包）**：使用完整模块包，容器代码**在打包时直接装入底包**，并附带全部宿主基础控制脚本；
 * **老用户 / 已有环境热更新用户（Lite 包）**：固定分发七个基础控制脚本，用户确认后才覆盖；额外容器文件按本次明确选择的载荷分发。当前容器热更为空，不改写 rootfs，也不携带完整底包。
 
 ---
@@ -108,7 +108,7 @@ Full 的容器完整文件集与 Lite 的显式容器热更载荷分别维护。
 ## 五、 本地与云端编译打包指令
 
 ### 1. 本地一键打包（执行 `scripts/build-module.sh`）
-- **打包 Full 完整包**（含底包，约 694MiB；基准 rootfs 约 687.6MiB）：
+- **打包 Full 完整包**（含底包；基准 rootfs 约 673.06 MiB）：
   ```bash
   bash scripts/build-module.sh
   ```
@@ -123,4 +123,4 @@ Full 的容器完整文件集与 Lite 的显式容器热更载荷分别维护。
 1. **`dsha_ksu_native_lite` (`dsha_ksu_native_lite.zip`)**：模块入口、全部七个基础脚本与 `lite-update/rootfs-overlay/` 中显式选择的容器载荷；
 2. **`dsha_ksu_native_full` (`dsha_ksu_native_full.zip`)**：全内置完整刷机包。
 
-当前模块版本为 `0.3.0-alpha.1`，`versionCode=166`。本次 Full 共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包同步移动端 `1.0.14`、设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单，修复旧 overlay 合成时的组件回退。该工作流上传 GitHub Actions 构建产物；联合发版由 `dsha-for-root.x` 分支管理，见 [BUILD.md](./BUILD.md)。
+当前模块版本为 `0.3.0-rc.1-u1`，`versionCode=167`。本次 Full 共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包同步移动端 `1.0.14`、设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单，修复旧 overlay 合成时的组件回退。该工作流上传 GitHub Actions 构建产物；联合发版由 `dsha-for-root.x` 分支管理，见 [BUILD.md](./BUILD.md)。

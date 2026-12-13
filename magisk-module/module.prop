@@ -1,6 +1,6 @@
 id=dsha_native
 name=DSHA Native Chroot Core
-version=0.3.0-alpha.1
-versionCode=166
+version=0.3.0-rc.1-u1
+versionCode=167
 author=2108282
 description=DSH for chroot 核心模块

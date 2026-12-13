@@ -2,7 +2,7 @@
 # ============================================================
 # 本地一键打包 Magisk / KernelSU 刷机包
 # 用法:
-#   ./scripts/build-module.sh          # 默认打包全内置完整版（当前约 694 MiB）
+#   ./scripts/build-module.sh          # 默认打包全内置完整版
 #   ./scripts/build-module.sh --lite   # 打包 Lite（保留基础 scripts，热更新仅取 lite-update/ 显式载荷）
 # ============================================================
 set -euo pipefail
@@ -60,7 +60,7 @@ ROOTFS_TAG="${ROOTFS_TAG:-0.3.0-alpha.1-rootfs}"
 ROOTFS_EXPECTED_SHA256="${ROOTFS_SHA256:-}"
 if [ -z "$ROOTFS_EXPECTED_SHA256" ]; then
     if [ "$ROOTFS_TAG" = "0.3.0-alpha.1-rootfs" ]; then
-        ROOTFS_EXPECTED_SHA256="7be285d07c66db9559d31521ecd846830cd2acfb952f84a5b5dcab34c998dc28"
+        ROOTFS_EXPECTED_SHA256="cda89e46ecb71212d74d25e595ca1015aaf97b0ddeee66e9685c0e95192a70c4"
     else
         echo "错误: 自定义 ROOTFS_TAG=$ROOTFS_TAG 时必须显式设置 ROOTFS_SHA256" >&2
         exit 1

@@ -43,7 +43,7 @@ bash tools/export-rootfs.sh --clone
 
 - 公开模式不携带 classic-chat 的旧实体、安装立牌、普通插件源码及旧 profile 锁文件；Web profile 仅注册当前五个内置插件，避免残留第三方路径。
 - `--include-smooth-stream` 从当前 Web profile 复制 smooth-stream 的发行清单文件到归档中的 `/root/dsh-smooth-stream`，注册为附加内置插件，并链接 DSH 自带的 schemastery；不携带其开发依赖、个人配置或插件归档缓存。当前运行 profile 不变。
-- Git 登录凭据、远程访问 TLS 私钥/配对状态、维护备份、私人技能副本、后装语音模型和临时 obscura 工具均不进入公开底包。活动 Node 二进制保留，`n` 下载缓存不保留。
+- Git 登录凭据、远程访问 TLS 私钥/配对状态、侧栏线索数据、维护备份、私人技能副本、后装语音模型和临时 obscura 工具均不进入公开底包。公开导出自动排除下表中的 Node.js 开发工具。个人克隆不受此规则影响。
 - 前代已含的 Java 21 运行时、JADX、REA、DSH 官方生产闭包及共享运行模块继续保留，不因目录大就裁剪。
 - pigz 默认使用两个线程；可用 `PIGZ_THREADS=2 bash tools/export-rootfs.sh --output <新产物路径>` 显式控制并行度，降低手机负载。
 - 导出前可运行 `python3 scripts/test-rootfs-export.py -v`，用隔离归档验证脱敏排除、内置清单及软链过滤。该测试不读取或修改真实系统文件。
@@ -54,7 +54,7 @@ bash tools/export-rootfs.sh --clone
 
 ## 四、公开精简版的固定规则与步骤
 
-本节是人工或代理执行的发布 SOP，不是导出器已经自动实现的功能。`--clean` 只表示脱敏；直接运行导出命令，仍可能把当前环境后装的系统工具带入底包。每次交付精简版，都必须完成以下离线裁剪和验收，不能把初始导出包当成最终产物。禁止为了打包而卸载正在运行的系统软件。
+`--clean` 自动脱敏并排除指定的 Node.js 开发工具。后装系统包仍需按以下步骤离线裁剪和验收。禁止为了打包而卸载正在运行的系统软件。
 
 ### 内容边界
 
@@ -62,10 +62,10 @@ bash tools/export-rootfs.sh --clone
 |---|---|
 | FFmpeg / ffprobe、Tesseract OCR、aapt | 从交付归档剔除工具、OCR 模型及仅供它们使用的依赖 |
 | 工具带入的音视频、Mesa/LLVM、OCR 等库 | 按包归属与依赖检查裁剪；保留程序仍需使用的库必须留下，不能按库名通配删除 |
-| DSH 官方生产闭包、Node / pnpm、Python、curl | 保留；升级后重新检查依赖，不能机械套用旧版文件列表 |
+| DSH 官方生产闭包、Node / npm / pnpm、Python、curl | 保留。插件预览和打包需要 `npm view` 与 `npm pack`。保留包管理器内部依赖（包括私有 node-gyp），不要递归删除同名模块或所有类型声明 |
 | 五个原有内置插件及 smooth-stream | 本次发布方案保留；smooth-stream 只带发行文件、依赖链接与默认配置，不带开发依赖或个人配置 |
 | Java 21 运行时、JADX、REA、DSH 共享运行模块 | 继续保留 |
-| Node 开发头文件 | 当前方案保留。旧基准曾额外裁剪，未经另行确定不扩大裁剪范围 |
+| Node.js 开发工具 | 禁止预装 Node SDK 头文件、GDB / LLDB 脚本、全局 TypeScript（tsc、tsserver）、esbuild、独立 node-gyp、n、Corepack 和下载缓存。同步排除全局命令、`.bin` 与 profile 中对应的软链接 |
 | 会话、凭据、工作区、浏览器记录、维护备份、插件缓存 | 按上文纯净导出规则排除 |
 
 ### 执行顺序
@@ -80,6 +80,7 @@ bash tools/export-rootfs.sh --clone
 
 - gzip 完整性与 SHA-256 通过；归档路径无绝对路径或 `..` 越界，硬链接目标有效，保留文件的内容、权限和所有者与裁剪计划一致。
 - 归档内 `ffmpeg`、`ffprobe`、`tesseract`、`aapt` 不存在；包登记与载荷一致；保留包和 ELF 不因本次裁剪新增缺失依赖。
+- 检查最终归档及 Full 合成结果。`/usr/local/include/node`、`/usr/include/node{,js}`、`/usr/local/share/doc/node` 以及上表中独立工具的全局包和命令链接均须缺席。检查 `/usr/local/bin`、全局 `.bin` 和 profile 软链接，避免残留断链。新增安装位置或由 dpkg 管理的开发包须核对归属并同步更新排除规则和包登记。用 `npm --version` 和离线 `npm pack --ignore-scripts` 验证插件打包能力。
 - 在独立解包目录执行 chroot 检查：`node --version`、`dsh --version`、Python 导入 `ssl` / `ctypes` / `sqlite3`、`pnpm --version`、`curl --version`、smooth-stream Host 模块导入。检查插件实体、profile 注册及全局软链接。不得启动额外 DSH 服务或占用现有端口。
 - 对比压缩后的精确字节数，报告解压后目录增量时注明统计口径；新 DSH 版本可能合理增大，不能用固定体积阈值代替内容验收。
 
@@ -89,8 +90,9 @@ bash tools/export-rootfs.sh --clone
 |---|---:|---:|
 | 2026-11-24 旧发布基准（DSH 0.2.3-alpha.2） | 650,296,574 | 620.17 MiB |
 | 2026-12-12 精简交付（DSH 0.3.0-alpha.1、smooth-stream 0.12.2） | 721,001,235 | 687.60 MiB |
+| 2026-12-13 精简交付（DSH 0.3.0-rc.1、smooth-stream 0.12.4，排除 Node.js 开发工具） | 705,753,800 | 673.06 MiB |
 
-12 月精简版剔除 162 个系统包，保留 268 个系统包，六项运行检查通过；其 SHA-256 为 `7be285d07c66db9559d31521ecd846830cd2acfb952f84a5b5dcab34c998dc28`。这些数字是本次审计结果，不是下一版必须照搬的包数量。曾生成的 861,987,733 字节（822.06 MiB）原始版本已作废，不作为后续发布基准。
+12 月 12 日版的 SHA-256 为 `7be285d07c66db9559d31521ecd846830cd2acfb952f84a5b5dcab34c998dc28`。12 月 13 日版的 SHA-256 为 `cda89e46ecb71212d74d25e595ca1015aaf97b0ddeee66e9685c0e95192a70c4`，九项 chroot 检查通过。两版均剔除 162 个系统包，保留 268 个。后续版本按实际依赖重新核算。曾生成的 861,987,733 字节（822.06 MiB）原始版本已作废，不作为后续发布基准。
 
 ## 五、交付
 

@@ -6,8 +6,8 @@ Only Python's standard library is needed. Archives are never extracted: file
 contents are hashed in 1 MiB chunks, and only metadata, digests and a few small
 manifests remain in memory. Exit 0 means every check passed; exit 1 means the
 JSON report contains exact failures. New paths are allowed; base paths cannot
-disappear. Smooth Stream is pinned to the adjacent release manifest; other
-synchronized payloads must already be present in the fresh base.
+disappear. Smooth Stream is inherited from the base. Both tar archives must
+match the adjacent release manifest and the outer overlay must omit it.
 """
 from __future__ import annotations
 
@@ -37,8 +37,13 @@ ENTITIES = {
     "dsh-smooth-stream": "root/dsh-smooth-stream",
 }
 VERSIONS = {"dsh-mobile-lite": "1.0.14", "dsh-device-shell-guide": "0.1.19",
-            "dsh-smooth-stream": "0.12.3"}
+            "dsh-smooth-stream": "0.12.4"}
+DSH_VERSION = "0.3.0-rc.1"
+DSH_ROOT = "usr/local/lib/node_modules/@deepseek-ai/dsh/"
+DSH_PACKAGE = DSH_ROOT + "package.json"
 SMOOTH_ROOT = "root/dsh-smooth-stream/"
+SMOOTH_DEP = SMOOTH_ROOT + "node_modules/@deepseek-ai/schemastery"
+SCHEMASTERY = DSH_ROOT + "node_modules/@deepseek-ai/schemastery"
 SMOOTH_RELEASE = Path(__file__).with_name("smooth-stream-release.json")
 SMOOTH_REQUIRED = {"package.json", "cordis.patch.yml", "lib/index.js", "lib/client.js"}
 SMOOTH_COMPAT = ">=0.3.0-alpha.1 <0.4.0"
@@ -50,7 +55,7 @@ GUIDE = ("root/dsha-device-shell-guide/package.json",
          "root/dsha-device-shell-guide/lib/index.js")
 MANAGEMENT = ("root/.dsh/plugin-lifecycle.py", "root/.dsh/plugin-manager.py",
               "root/.dsh/register-builtin-plugins.py", BUILTIN)
-CAPTURE = {PROFILE, BUILTIN, "root/.dsh/AGENTS.md",
+CAPTURE = {PROFILE, BUILTIN, DSH_PACKAGE, "root/.dsh/AGENTS.md",
            *(p + "/package.json" for p in ENTITIES.values())}
 # These are the only non-overlay regular files the current offline migrations
 # can rewrite. Their final semantic state is checked below; every change is
@@ -267,8 +272,25 @@ def compare_overlay(report, base, inner, overlay):
           synchronized_files=evidence, base_gitignore_optional=True)
 
 
-def smooth_stream_release(report, inner, overlay, captures):
-    """Pin both archive layers to the reviewed npm payload, independently of base."""
+def dsh_version(report, base_captures, captures):
+    failures, versions = [], {}
+    for layer, data in (("base", base_captures), ("inner", captures)):
+        try:
+            package = json.loads(data[DSH_PACKAGE])
+            if not isinstance(package, dict) or package.get("name") != "@deepseek-ai/dsh":
+                raise ValueError("invalid DSH package identity")
+            versions[layer] = package.get("version")
+            if versions[layer] != DSH_VERSION:
+                failures.append({"layer": layer, "path": DSH_PACKAGE, "expected": DSH_VERSION,
+                                 "actual": versions[layer]})
+        except (KeyError, ValueError, UnicodeError) as exc:
+            failures.append({"layer": layer, "path": DSH_PACKAGE, "error": str(exc)})
+    check(report, "dsh_version", failures, versions=versions)
+    report["versions"]["dsh"] = versions.get("inner")
+
+
+def smooth_stream_release(report, base, inner, overlay, captures):
+    """Pin the complete inherited distribution and reject installer overrides."""
     failures, evidence, compatibility = [], [], {}
     try:
         release = json.loads(SMOOTH_RELEASE.read_text(encoding="utf-8"))
@@ -294,15 +316,27 @@ def smooth_stream_release(report, inner, overlay, captures):
     for rel in sorted(SMOOTH_REQUIRED - files.keys()):
         failures.append({"path": SMOOTH_ROOT + rel,
                          "reason": "critical entry absent from release manifest"})
+    for path in sorted(overlay):
+        if path == SMOOTH_ROOT.rstrip("/") or path.startswith(SMOOTH_ROOT):
+            failures.append({"path": path, "layer": "outer",
+                             "reason": "smooth-stream must be inherited from the base"})
+    for layer, entries in (("base", base), ("inner", inner)):
+        for path, entry in entries.items():
+            if (path.startswith(SMOOTH_ROOT) and entry["kind"] != "directory"
+                    and path != SMOOTH_DEP and path[len(SMOOTH_ROOT):] not in files):
+                failures.append({"path": path, "layer": layer, "reason": "unlisted release entry"})
+        link = entries.get(SMOOTH_DEP, {})
+        if (link.get("kind") != "symlink" or link_target(SMOOTH_DEP, link["target"]) != "/" + SCHEMASTERY
+                or entries.get(SCHEMASTERY + "/package.json", {}).get("kind") != "file"):
+            failures.append({"path": SMOOTH_DEP, "layer": layer, "reason": "invalid schemastery link or target"})
     for rel, digest in sorted(files.items()):
         path = SMOOTH_ROOT + rel
-        outer = overlay.get(path)
-        after = effective(inner, path) if path in inner else None
+        before, after = base.get(path), inner.get(path)
         row = {"path": path, "release_sha256": digest,
                "inner_sha256": after.get("sha256") if after else None,
-               "outer_sha256": outer.get("sha256") if outer else None}
+               "base_sha256": before.get("sha256") if before else None}
         evidence.append(row)
-        for layer, entry in (("inner", after), ("outer", outer)):
+        for layer, entry in (("base", before), ("inner", after)):
             if not entry or entry["kind"] != "file" or entry.get("sha256") != digest:
                 failures.append({**row, "layer": layer,
                                  "reason": "release file missing, not ordinary, or sha256 differs"})
@@ -452,7 +486,7 @@ def verify(base_path, zip_path, report):
                 if key.strip() in properties:
                     raise ValueError("duplicate module property: " + key)
                 properties[key.strip()] = value.strip()
-        expected = {"version": "0.3.0-alpha.1", "versionCode": "166"}
+        expected = {"version": DSH_VERSION + "-u1", "versionCode": "167"}
         failures = [{"field": k, "expected": v, "actual": properties.get(k)}
                     for k, v in expected.items() if properties.get(k) != v]
         check(report, "module_version", failures, properties=properties)
@@ -487,7 +521,8 @@ def verify(base_path, zip_path, report):
         overlay_manifest(report, archive, members, base, overlay)
     compare_archives(report, base, inner, overlay, base_captures, captures)
     compare_overlay(report, base, inner, overlay)
-    smooth_stream_release(report, inner, overlay, captures)
+    dsh_version(report, base_captures, captures)
+    smooth_stream_release(report, base, inner, overlay, captures)
     plugin_state(report, inner, captures)
     report["counts"] = {"base_paths": len(base), "full_paths": len(inner),
                         "outer_overlay_paths": len(overlay),

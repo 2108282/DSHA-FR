@@ -72,11 +72,11 @@ dsh-magisk 分支仓库根目录
 
 ## 三、 模块安装使用与免 Magisk 解压部署说明
 
-当前模块版本为 `0.3.0-alpha.1`（`versionCode=166`）。完整部署使用 `dsha_ksu_native_full.zip`（约 694MiB，内含全部宿主基础控制脚本与完整 Ubuntu 底包；基准 `rootfs.tar.gz` 约 687.6MiB）。
+当前模块版本为 `0.3.0-rc.1-u1`（`versionCode=167`）。完整部署使用 `dsha_ksu_native_full.zip`（内含全部宿主基础控制脚本与完整 Ubuntu 底包；基准 `rootfs.tar.gz` 约 673.06 MiB）。
 
 另有 `dsha_ksu_native_lite.zip`：包含 `META-INF/`、`module.prop`、`customize.sh`（源自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh`，以及 `magisk-module/scripts/` 的全部七个基础控制脚本。安装器仅在用户确认后覆盖 `/data/adb/dsha/scripts/`，拒绝或超时则跳过；基础脚本不是 `lite-update/scripts/` 中的可选载荷。当前容器热更载荷为空，不改写已有 rootfs；后续容器文件由 `lite-update/rootfs-overlay/` 显式选择并另行确认应用。Lite 不携带 rootfs、共享 overlay 或历史补丁。
 
-本次 Full 的共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包同步移动端 `1.0.14`、设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单，修复旧 overlay 覆盖新底包导致的组件回退。配套 APK 保持已通过验证的 `0.3.0-alpha.1-u1`（`versionCode=162`）。
+本次 Full 的共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包同步移动端 `1.0.14`、设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单，修复旧 overlay 覆盖新底包导致的组件回退。配套 APK 更新为 `0.3.0-rc.1-u1`（`versionCode=163`）。
 
 你可以根据当前设备环境，从以下两种方式中二选一：
 

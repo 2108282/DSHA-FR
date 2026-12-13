@@ -52,9 +52,14 @@ class FullPackageFixtureTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.inner, self.overlay = {}, {}
+        self.module_prop = b"version=0.3.0-rc.1-u1\nversionCode=167\n"
+        self.inner[VERIFY.DSH_PACKAGE] = regular(encoded({
+            "name": "@deepseek-ai/dsh", "version": "0.3.0-rc.1"}))
+        self.inner[VERIFY.SCHEMASTERY + "/package.json"] = regular(b"{}\n")
+        self.inner[VERIFY.SMOOTH_DEP] = {"target": "/" + VERIFY.SCHEMASTERY, "mode": 0o777}
         compat = ">=0.2.3-alpha.3 <0.4.0 || >=0.3.0-alpha.1 <0.4.0"
         self.package = {
-            "name": "dsh-smooth-stream", "version": "0.12.3", "main": "lib/index.js",
+            "name": "dsh-smooth-stream", "version": "0.12.4", "main": "lib/index.js",
             "engines": {"dsh": compat},
             "peerDependencies": {
                 "@deepseek-ai/dsh-client-ui-chat": compat,
@@ -80,21 +85,17 @@ class FullPackageFixtureTest(unittest.TestCase):
         self.inner[VERIFY.SMOOTH_ROOT + "src/client/index.ts"] = regular(b"// npm source\n")
         self.inner["etc/unrelated.conf"] = regular(b"preserved\n")
         for path, entry in self.inner.items():
-            if path in VERIFY.GUIDE + VERIFY.MANAGEMENT or path.startswith(
-                    (VERIFY.MOBILE, VERIFY.SMOOTH_ROOT)):
+            if path in VERIFY.GUIDE + VERIFY.MANAGEMENT or path.startswith(VERIFY.MOBILE):
                 self.overlay[path] = copy.deepcopy(entry)
         self.base = copy.deepcopy(self.inner)
-        old = dict(self.package, version="0.12.2")
-        self.base[VERIFY.SMOOTH_ROOT + "package.json"] = regular(encoded(old))
-        self.base[VERIFY.SMOOTH_ROOT + "lib/client.js"] = regular(b"// old release\n")
         self.pin_release()
 
     def pin_release(self):
-        self.release = {"version": "0.12.3", "source_commit": "a" * 40,
+        self.release = {"version": "0.12.4", "source_commit": "a" * 40,
                         "files": {path.removeprefix(VERIFY.SMOOTH_ROOT):
                                   hashlib.sha256(entry["data"]).hexdigest()
-                                  for path, entry in self.overlay.items()
-                                  if path.startswith(VERIFY.SMOOTH_ROOT)}}
+                                  for path, entry in self.base.items()
+                                  if path.startswith(VERIFY.SMOOTH_ROOT) and "data" in entry}}
 
     def run_verifier(self):
         base, full, report = (self.root / name for name in ("base.tar.gz", "full.zip", "report.json"))
@@ -107,7 +108,7 @@ class FullPackageFixtureTest(unittest.TestCase):
                 info.create_system = 3
                 info.external_attr = (stat.S_IFREG | mode) << 16
                 archive.writestr(info, data)
-            add("module.prop", b"version=0.3.0-alpha.1\nversionCode=166\n")
+            add("module.prop", self.module_prop)
             for script in VERIFY.SCRIPTS:
                 add("scripts/" + script, b"#!/bin/sh\n", 0o755)
             for path, entry in self.overlay.items():
@@ -121,21 +122,74 @@ class FullPackageFixtureTest(unittest.TestCase):
             status = VERIFY.main()
         return status, json.loads(report.read_text())
 
-    def test_old_base_upgrade_passes_all_checks(self):
+    def test_fresh_base_inheritance_passes_all_checks(self):
         status, report = self.run_verifier()
         self.assertEqual(status, 0, report)
         self.assertTrue(report["passed"])
+        self.assertEqual(report["versions"]["dsh"], "0.3.0-rc.1")
         self.assertEqual(report["checks"]["smooth_stream_release"]["release_files"], 5)
 
-    def test_identical_inner_outer_tampering_fails_release_hash(self):
+    def test_repository_manifest_for_0124(self):
+        release = json.loads(VERIFY.SMOOTH_RELEASE.read_text(encoding="utf-8"))
+        self.assertEqual(release["version"], "0.12.4")
+        self.assertEqual(len(release["files"]), 83)
+        self.assertTrue(VERIFY.SMOOTH_REQUIRED <= release["files"].keys())
+        self.assertIn("docs/changes-0.12.4.md", release["files"])
+        self.assertIn("dist/README.md", release["files"])
+
+    def test_identical_base_inner_tampering_fails_release_hash(self):
         path = VERIFY.SMOOTH_ROOT + "lib/client.js"
-        self.inner[path] = self.overlay[path] = regular(b"// tampered in both layers\n")
+        self.inner[path] = self.base[path] = regular(b"// tampered in both layers\n")
         status, report = self.run_verifier()
         self.assertEqual(status, 1)
         self.assertTrue(report["checks"]["overlay_content"]["passed"])
         check = report["checks"]["smooth_stream_release"]
         self.assertFalse(check["passed"])
-        self.assertEqual({row["layer"] for row in check["failures"]}, {"inner", "outer"})
+        self.assertEqual({row["layer"] for row in check["failures"]}, {"base", "inner"})
+
+    def test_smooth_overlay_rejected_even_if_identical(self):
+        path = VERIFY.SMOOTH_ROOT + "lib/client.js"
+        self.overlay[path] = self.inner[path]
+        status, report = self.run_verifier()
+        self.assertEqual(status, 1)
+        self.assertTrue(report["checks"]["overlay_content"]["passed"])
+        self.assertEqual(report["checks"]["smooth_stream_release"]["failures"][0]["layer"], "outer")
+
+    def test_unlisted_inner_file_fails(self):
+        self.inner[VERIFY.SMOOTH_ROOT + "extra.js"] = regular(b"extra")
+        status, report = self.run_verifier()
+        self.assertEqual(status, 1)
+        self.assertIn("unlisted release entry", str(report["checks"]["smooth_stream_release"]))
+
+    def test_unpinned_source_fails(self):
+        self.release["files"].pop("src/client/index.ts")
+        status, report = self.run_verifier()
+        self.assertEqual(status, 1)
+        self.assertIn("unlisted release entry", str(report["checks"]["smooth_stream_release"]))
+
+    def test_missing_dependency_link_fails(self):
+        for layer in (self.base, self.inner):
+            layer.pop(VERIFY.SMOOTH_DEP)
+        status, report = self.run_verifier()
+        self.assertEqual(status, 1)
+        self.assertFalse(report["checks"]["smooth_stream_release"]["passed"])
+
+    def test_old_runtime_in_either_archive_fails(self):
+        for layer in (self.base, self.inner):
+            with self.subTest(layer="base" if layer is self.base else "inner"):
+                old = regular(encoded({"name": "@deepseek-ai/dsh", "version": "0.3.0-alpha.1"}))
+                with patch.dict(layer, {VERIFY.DSH_PACKAGE: old}):
+                    status, report = self.run_verifier()
+                self.assertEqual(status, 1)
+                self.assertFalse(report["checks"]["dsh_version"]["passed"])
+
+    def test_old_module_version_or_code_fails(self):
+        for version, code in (("0.3.0-alpha.1", 167), ("0.3.0-rc.1-u1", 166)):
+            with self.subTest(version=version, code=code):
+                self.module_prop = f"version={version}\nversionCode={code}\n".encode()
+                status, report = self.run_verifier()
+                self.assertEqual(status, 1)
+                self.assertFalse(report["checks"]["module_version"]["passed"])
 
     def test_inner_hash_mismatch_fails(self):
         self.inner[VERIFY.SMOOTH_ROOT + "lib/client.js"] = regular(b"// stale inner\n")
@@ -163,7 +217,7 @@ class FullPackageFixtureTest(unittest.TestCase):
                 original = self.package[group][key]
                 self.package[group][key] = ">=0.2.3-alpha.3 <0.3.0"
                 path = VERIFY.SMOOTH_ROOT + "package.json"
-                self.inner[path] = self.overlay[path] = regular(encoded(self.package))
+                self.inner[path] = self.base[path] = regular(encoded(self.package))
                 self.pin_release()
                 status, report = self.run_verifier()
                 self.assertEqual(status, 1)

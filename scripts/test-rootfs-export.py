@@ -2,7 +2,6 @@
 """Regression checks for the public exporter; uses only an isolated tar fixture."""
 import json
 import pathlib
-import re
 import subprocess
 import tempfile
 import unittest
@@ -13,8 +12,11 @@ SOURCE = EXPORTER.read_text()
 
 class PublicRootfsExportTest(unittest.TestCase):
     def test_clean_excludes_secrets_and_local_extras_but_keeps_runtime(self):
-        section = SOURCE.split('CLEAN_EXCLUDES=(', 1)[1].split('\n    )', 1)[0]
-        excludes = re.findall(r'"(--exclude=[^"]+)"', section)
+        # Run the actual array and CLI loop with empty, fixture-independent inputs.
+        section = SOURCE[SOURCE.index('    CLEAN_EXCLUDES=('):].split('\n    mkdir -p', 1)[0]
+        script = 'BASE_EXCLUDES=(); SYMLINK_EXCLUDES=(); SKILL_EXCLUDES=(); PYTHON_EXCLUDES=()\n'
+        script += section + '\nprintf "%s\\n" "${CLEAN_EXCLUDES[@]}"'
+        excludes = subprocess.check_output(['bash', '-eu', '-c', script], text=True).splitlines()
         excluded = [
             'root/.git-credentials', 'root/.git-credentials.backup',
             'root/.claude.json', 'root/.claude/credentials.json',
@@ -34,6 +36,7 @@ class PublicRootfsExportTest(unittest.TestCase):
             'root/.dsh/maintenance-backups/deploy/config.yml',
             'root/.dsh/backups/approval/config.yml',
             'root/.dsh/browser-hub-data/history.json',
+            'root/.dsh/better-sidebar-data/clues/private.json',
             'root/.dsh/state/environment-ssh/connection.json',
             'root/.dsh/.dsh-mobile-lite/session/prefs.json',
             'root/.dsh/AGENTS.md.bak',
@@ -50,10 +53,24 @@ class PublicRootfsExportTest(unittest.TestCase):
             'root/.dsh/planners-form/state.json',
             'root/obscura/v0.2.6/obscura',
             'usr/local/n/versions/node/24.22.3/bin/node',
+            'usr/local/include/node/node.h', 'usr/include/nodejs/src/node.h',
+            'usr/include/node/v8.h', 'usr/local/share/doc/node/gdbinit',
+            'root/.node-gyp/cache', 'root/.nvm/nvm.sh',
+            'root/.dsh/profiles/node_modules/typescript',
+            'usr/local/lib/node_modules/@esbuild/linux-arm64/bin/esbuild',
+            'usr/local/lib/node_modules/.package-lock.json',
             'root/workspaces/project/private.txt',
         ]
+        for tool in ('tsc', 'tsserver', 'esbuild', 'node-gyp', 'n', 'corepack'):
+            excluded.extend(['usr/local/bin/' + tool, 'usr/local/lib/node_modules/.bin/' + tool])
+        for package in ('typescript', 'esbuild', 'node-gyp', 'n', 'corepack'):
+            excluded.append('usr/local/lib/node_modules/' + package + '/package.json')
         preserved = [
             'usr/local/bin/node',
+            'usr/local/bin/pnpm', 'usr/local/bin/npm', 'usr/local/bin/npx',
+            'usr/local/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js',
+            'usr/local/lib/dsha-pnpm/bin/pnpm.cjs',
+            'usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@types/node/index.d.ts',
             'usr/local/lib/node_modules/@deepseek-ai/dsh/package.json',
             'usr/local/lib/node_modules/rea-agents/package.json',
             'root/.dsh/node_modules/runtime/index.js',

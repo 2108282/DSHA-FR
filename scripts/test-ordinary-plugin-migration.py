@@ -293,7 +293,9 @@ timeout() { shift; "$@"; }
             self.assertEqual(7, len([name for name in files if name.startswith("scripts/")]))
             self.assertFalse(any(name.startswith(("rootfs-overlay/", "patches/")) or
                                  name == "rootfs.tar.gz" for name in files))
-            self.assertIn("version=0.3.0-alpha.1\n", archive.read("module.prop").decode())
+            metadata = archive.read("module.prop").decode().splitlines()
+            self.assertIn("version=0.3.0-rc.1-u1", metadata)
+            self.assertIn("versionCode=167", metadata)
         data = self.root / "data"
         (data / "rootfs/usr").mkdir(parents=True)
         sentinel = data / "existing-user-file"

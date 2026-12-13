@@ -2,7 +2,7 @@
 
 本文档面向 DSHA (KernelSU / Magisk 原生 Linux chroot 极速运行时) 开发者与 CI 自动化流水线，明确规定代码提交规范、本地打包流程、以及 GitHub Actions（`.yml` 工作流）的发版机制。
 
-当前模块版本为 `0.3.0-alpha.1`，`versionCode=166`。基准 `rootfs.tar.gz` 约 687.6MiB，Full 约 694MiB；Lite 保留全部七个宿主基础控制脚本，当前无容器热更载荷，不含 rootfs，实际体积以构建产物为准。配套 APK 为已通过验证的 `0.3.0-alpha.1-u1`（`versionCode=162`），本轮不改 APK。
+当前模块版本为 `0.3.0-rc.1-u1`，`versionCode=167`。基准 `rootfs.tar.gz` 约 673.06 MiB；Lite 保留全部七个宿主基础控制脚本，当前无容器热更载荷，不含 rootfs，实际体积以构建产物为准。配套 APK 为 `0.3.0-rc.1-u1`（`versionCode=163`）。
 
 ---
 
@@ -13,7 +13,7 @@ DSHA 采用清晰的职责隔离架构，杜绝在单个分支内混合不同平
 | 分支名称 | 定位与职责 | 产出物 |
 | :--- | :--- | :--- |
 | **`magisk-apk`** | **Android 前端客户端源码** (Java 17, minSdk 31, 纯 64 位)<br>承载 WebView UI (`:3080`)、3095 硬件能力桥 (`HttpShellService`)、PTY 终端会话连接器，包体约 25MB。 | `DSHA-FR <版本>.apk` |
-| **`dsh-magisk`** | **Linux 底座与模块源码**<br>包含控制脚本（`scripts/`）、模块安装器（`customize.sh` / `customize.lite.sh`）、Full 共享层叠（`rootfs-overlay/`）与 Lite 显式容器载荷（`lite-update/`）。 | `dsha_ksu_native_lite.zip`（七个基础控制脚本，无 rootfs）<br>`dsha_ksu_native_full.zip`（约 694MiB） |
+| **`dsh-magisk`** | **Linux 底座与模块源码**<br>包含控制脚本（`scripts/`）、模块安装器（`customize.sh` / `customize.lite.sh`）、Full 共享层叠（`rootfs-overlay/`）与 Lite 显式容器载荷（`lite-update/`）。 | `dsha_ksu_native_lite.zip`（七个基础控制脚本，无 rootfs）<br>`dsha_ksu_native_full.zip` |
 | **`dsha-for-root.x`** | **统一发版调度分支（流水线收口）**<br>本分支不存放任何业务源码，专职管理 GitHub Actions 联合总装流水线（`.github/workflows/package-*.yml`）。 | 自动拉取上述两分支源码，联合打包并发布 GitHub Releases |
 
 ---
@@ -54,7 +54,7 @@ Full 的完整文件集与 Lite 的选定更新分别维护，**代码修改与�
 * **定位**：对外交付的**全家桶正式大版本**。
 * **交付产物（三大件齐全）**：
   1. `DSHA-FR <版本>.apk`（Android 前端安装包）
-  2. `dsha_ksu_native_full.zip`（全内置完整刷机模块，含底包，约 694MiB）
+  2. `dsha_ksu_native_full.zip`（全内置完整刷机模块，含底包）
   3. `dsha_ksu_native_lite.zip`（含七个基础控制脚本，当前无容器热更载荷）
   4. 对应的 SHA-256 校验和文件。
 * **触发标签（Tags）规则**：
@@ -84,7 +84,7 @@ Full 的完整文件集与 Lite 的选定更新分别维护，**代码修改与�
     - "*Lite*"
   ```
 * **核心红线**：
-  - **轻量打包严禁编译 Full 完整包，严禁下载约 687.6MiB 的基准底包！**
+  - **轻量打包严禁编译 Full 完整包，严禁下载约 673.06 MiB 的基准底包！**
   - 构建产物只保留 APK + Lite，实现秒级编译与极速交付。
 
 ---
@@ -111,7 +111,8 @@ bash tools/export-rootfs.sh --clone
 ```
 * **导出边界**：脚本只读检查已安装的 DSH，将脱敏配置、依赖链接和清单写入临时导出目录及产物，不修补官方安装目录、运行插件或仓库 overlay；`--full` 另生成本地构建产物，不部署到设备；
 * **解耦修复**：打包纯净底包时动态排除 `plugin-src/*`，并自动注入纯净版 `profiles/web/package.json`，确保新设备刷入后无死软链、健康自愈启动。
-* **公开精简版必须另行验收**：`--clean` 是脱敏导出，不会自动裁掉本机后装的 FFmpeg、Tesseract OCR、aapt 及专用依赖。按 [导出指南的精简规则与步骤](docs/HOW_TO_UPDATE_ROOTFS.md#四公开精简版的固定规则与步骤) 完成离线裁剪、包登记同步、依赖检查和运行验证后，才可交付或作为 Full 输入；不要用 `--full` 跳过这一过程。当前方案保留 Node 开发头文件及 smooth-stream。Full 打包默认获取 `0.3.0-alpha.1-rootfs`，并在 overlay 合成前强制校验 SHA-256；自定义 tag 必须同时设置其校验值。
+* **公开底包不预装 Node.js 开发工具**。`--clean` 排除 Node 头文件、调试脚本、全局 TypeScript、esbuild、独立 node-gyp、n 和 Corepack。保留 Node、插件管理所需的 npm / pnpm 及其内部依赖，保留 smooth-stream。不要通过 overlay 把开发工具加回成品。
+* **公开精简版必须另行验收**。`--clean` 不会自动裁掉本机后装的 FFmpeg、Tesseract OCR、aapt 及专用依赖。按 [导出指南的精简规则与步骤](docs/HOW_TO_UPDATE_ROOTFS.md#四公开精简版的固定规则与步骤) 完成离线裁剪、包登记同步、依赖检查和运行验证后，才可交付或作为 Full 输入。不要用 `--full` 跳过这一过程。Full 打包默认获取 `0.3.0-alpha.1-rootfs`，并在 overlay 合成前强制校验 SHA-256。自定义 tag 必须同时设置其校验值。
 
 在 `dsh-magisk` 分支根目录下，执行 `scripts/build-module.sh`：
 
@@ -130,7 +131,7 @@ bash scripts/build-module.sh full
 * 特性：自动检测本地 `rootfs.tar.gz`（若无则自动拉取基准底包），调用 `dynamic-rootfs-merge.sh` 将 `rootfs-overlay/` 深度熔铸入底包。
 * 本次同步：共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包对齐移动端 `1.0.14`、设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单，修复旧 overlay 在合成时回退这些组件的问题。Full 继续应用共享 overlay，发布前仍须核对合成结果与来源。
 * 权限与验收：合成归档逐路径保留原底包 uid/gid/mode；ZIP 外层 overlay 附带权限清单，安装时恢复特殊权限位。打包末尾强制核验 Full 内嵌文件、插件登记、基础脚本及元数据，任一不符即失败，输出 `dist/full-verification.json`；云构建将报告作为 Artifact 保留。
-* smooth-stream 更新：原发布底包继续保留 0.12.2；Full overlay 携带来自插件 `main` 提交 `22f0a7b` 的 0.12.3 完整发行文件，兼容当前 DSH 0.3.0-alpha.1 且上限为 `<0.4.0`。`tools/smooth-stream-release.json` 固定每个发行文件的 SHA-256，成品验收同时检查内嵌 rootfs 与外层 overlay；这次插件更新不进入 Lite，不重新导出或替换原 rootfs Release。
+* Full 直接使用基准底包的 DSH `0.3.0-rc.1` 和 smooth-stream `0.12.4`。已移除旧插件覆盖层。`tools/smooth-stream-release.json` 固定发行文件 SHA-256，验收时检查内嵌插件和外层覆盖路径，避免版本回退。
 
 ### 3. 本地模拟流水线总装 (在 `dsha-for-root.x` 分支)
 ```bash
@@ -146,14 +147,14 @@ bash scripts/package-all.sh
 
 1. **发布常规正式版本（产出 APK + Full + Lite 三大件）**：
    ```bash
-   git tag 0.3.0-alpha.1
-   git push origin 0.3.0-alpha.1
+   git tag 0.3.0-rc.1-u1
+   git push origin 0.3.0-rc.1-u1
    ```
    👉 触发 `package-all.yml`，自动构建三大交付物并同步发布至 Release。
 
 2. **发布轻量补丁版本（产出 APK + Lite 两件套）**：
    ```bash
-   git tag 0.3.0-alpha.1-lite
-   git push origin 0.3.0-alpha.1-lite
+   git tag 0.3.0-rc.1-u1-lite
+   git push origin 0.3.0-rc.1-u1-lite
    ```
    👉 触发 `package-lite.yml`，仅构建 APK + Lite 模块，绝不编译 Full 包。

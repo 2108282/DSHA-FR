@@ -454,6 +454,7 @@ PY_SMOOTH
         "--exclude=./root/.dsh/maintenance"
         "--exclude=./root/.dsh/maintenance-backups"
         "--exclude=./root/.dsh/backups"
+        "--exclude=./root/.dsh/better-sidebar-data"
         "--exclude=./root/.dsh/browser-hub-data"
         "--exclude=./root/.dsh/state"
         "--exclude=./root/.dsh/.dsh-mobile-lite"
@@ -471,8 +472,23 @@ PY_SMOOTH
         "--exclude=./root/.android"
         "--exclude=./root/.android/cache"
         "--exclude=./root/.guard-rm-test"
-        # n 的下载副本不是活动 Node 运行时（活动二进制仍保留在 usr/local/bin）。
+        # 公开底包排除 Node SDK、调试脚本、独立构建工具与版本管理器。
+        # 限定全局路径，保留 DSH 和插件管理所需的 npm/pnpm 私有依赖。
+        "--exclude=./usr/local/include/node"
+        "--exclude=./usr/include/node"
+        "--exclude=./usr/include/nodejs"
+        "--exclude=./usr/local/share/doc/node"
+        "--exclude=./usr/local/lib/node_modules/.package-lock.json"
+        "--exclude=./usr/local/lib/node_modules/typescript"
+        "--exclude=./root/.dsh/profiles/node_modules/typescript"
+        "--exclude=./usr/local/lib/node_modules/esbuild"
+        "--exclude=./usr/local/lib/node_modules/@esbuild"
+        "--exclude=./usr/local/lib/node_modules/node-gyp"
+        "--exclude=./usr/local/lib/node_modules/n"
+        "--exclude=./usr/local/lib/node_modules/corepack"
         "--exclude=./usr/local/n"
+        "--exclude=./root/.node-gyp"
+        "--exclude=./root/.nvm"
         # 排除用户 SSH 个人公私钥、资产密码与主机指纹 (绝不外泄，确保每机独立性)
         "--exclude=./root/.ssh"
         "--exclude=./root/.ssh/*"
@@ -557,6 +573,9 @@ PY_SMOOTH
         "--exclude=./usr/share/doc/*"
         "--exclude=./usr/share/man/*"
     )
+    for tool in tsc tsserver esbuild node-gyp n corepack; do
+        CLEAN_EXCLUDES+=("--exclude=./usr/local/bin/$tool" "--exclude=./usr/local/lib/node_modules/.bin/$tool")
+    done
 
     mkdir -p "$(dirname "$OUTPUT_TAR")"
     TMP_RAW_TAR="$STAGE_DIR/raw_rootfs.tar"
