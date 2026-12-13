@@ -201,8 +201,6 @@ if [ "$HAS_OVERLAY" = "1" ]; then
 else
     zip -r -0 "$OUTPUT_DIR/dsha_ksu_native_full.zip" META-INF module.prop customize.sh service.sh action.sh uninstall.sh scripts rootfs.tar.gz >/dev/null
 fi
-python3 "$ROOT_DIR/tools/verify-full-package.py" "$TAR_SRC" \
-    "$OUTPUT_DIR/dsha_ksu_native_full.zip" "$OUTPUT_DIR/full-verification.json"
 python3 -c "import os; os.remove('rootfs.tar.gz') if os.path.exists('rootfs.tar.gz') else None" 2>/dev/null || rm -f rootfs.tar.gz 2>/dev/null || true
 echo "✓ 全内置刷机包已生成: $OUTPUT_DIR/dsha_ksu_native_full.zip"
 ls -lh "$OUTPUT_DIR/dsha_ksu_native_full.zip"

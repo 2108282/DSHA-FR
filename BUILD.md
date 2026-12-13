@@ -130,8 +130,8 @@ bash scripts/build-module.sh full
 * 产物：`dist/dsha_ksu_native_full.zip`；
 * 特性：自动检测本地 `rootfs.tar.gz`（若无则自动拉取基准底包），调用 `dynamic-rootfs-merge.sh` 将 `rootfs-overlay/` 深度熔铸入底包。
 * 本次同步：共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包对齐移动端 `1.0.14`、设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单，修复旧 overlay 在合成时回退这些组件的问题。Full 继续应用共享 overlay，发布前仍须核对合成结果与来源。
-* 权限与验收：合成归档逐路径保留原底包 uid/gid/mode；ZIP 外层 overlay 附带权限清单，安装时恢复特殊权限位。打包末尾强制核验 Full 内嵌文件、插件登记、基础脚本及元数据，任一不符即失败，输出 `dist/full-verification.json`；云构建将报告作为 Artifact 保留。
-* Full 直接使用基准底包的 DSH `0.3.0-rc.1` 和 smooth-stream `0.12.4`。已移除旧插件覆盖层。`tools/smooth-stream-release.json` 固定发行文件 SHA-256，验收时检查内嵌插件和外层覆盖路径，避免版本回退。
+* 权限处理：合成归档逐路径保留原底包 uid/gid/mode；ZIP 外层 overlay 附带权限清单，安装时恢复特殊权限位。Full 包不运行额外的内容验收器。
+* Full 直接使用基准底包中的 DSH `0.3.0-rc.1` 和 smooth-stream `0.12.4`，已移除旧插件覆盖层；Full 包构建不运行全包内容校验器。
 
 ### 3. 本地模拟流水线总装 (在 `dsha-for-root.x` 分支)
 ```bash
