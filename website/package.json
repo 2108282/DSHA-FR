@@ -1,6 +1,6 @@
 {
   "name": "dsha-marketplace",
-  "version": "0.3.0-alpha.1-u1",
+  "version": "0.3.0-rc.1-u1",
   "private": true,
   "type": "module",
   "scripts": {
