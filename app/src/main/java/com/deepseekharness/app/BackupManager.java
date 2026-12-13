@@ -67,6 +67,7 @@ public final class BackupManager {
     private static String backup(Context ctx, HarnessController c, int scope, boolean includeApiKey, boolean includeSshKey) {
         synchronized (BACKUP_LOCK) {
             lastError = "";
+            boolean cleanupNeeded = false;
             try {
                 if (!c.proot().isEnvironmentReady()) {
                     lastError = "环境未就绪，无法备份（请先启动一次）";
@@ -75,7 +76,9 @@ public final class BackupManager {
                 boolean isKsu = "ksu_chroot".equals(c.proot().runtime().id());
                 // 1. rootfs 内打包 + 验证条目数并直接就地输出
                 String dshVersion = c.proot().execAndRead("dsh --version 2>/dev/null || true", 3000);
-                String out = c.proot().execChecked(buildTarScript(scope, includeApiKey, c.config().getApiKey(), includeSshKey, dshVersion));
+                String script = buildTarScript(scope, includeApiKey, c.config().getApiKey(), includeSshKey, dshVersion);
+                cleanupNeeded = true;
+                String out = c.proot().execChecked(script);
 
                 int entries = parseEntries(out);
                 if (entries <= 0) {
@@ -92,19 +95,15 @@ public final class BackupManager {
                         lastError = "备份导出验证失败：/sdcard/Download/DSHA 里未生成有效备份";
                         return null;
                     }
-                    // sdcard 上已生成 latest 与时间戳两份，容器内临时包不再需要，删掉避免在 rootfs 里堆积
-                    cleanupRootfsTemp(c);
                     return target.getAbsolutePath();
                 }
 
                 File tmp = new File(c.proot().getRootfsDir(), "root/.dsha-backup.tar.gz");
                 if (!tmp.isFile() || tmp.length() == 0) {
                     lastError = "打包产物未生成（tar 没产出 .dsha-backup.tar.gz）";
-                    cleanupRootfsTemp(c);
                     return null;
                 }
                 String path = exportArchive(ctx, tmp, latestName);
-                cleanupRootfsTemp(c);
                 if (path == null) {
                     lastError = "导出到 Download/DSHA 失败（存储权限或空间不足）";
                     return null;
@@ -117,8 +116,9 @@ public final class BackupManager {
                 return path;
             } catch (Exception e) {
                 lastError = classifyError(e);
-                cleanupRootfsTemp(c);
                 return null;
+            } finally {
+                if (cleanupNeeded) cleanupRootfsTemp(c);
             }
         }
     }
@@ -138,6 +138,11 @@ public final class BackupManager {
                     "root/.dsha-backup-manifest.json",
             };
             for (String rel : rels) {
+                // APK 无权直接访问 root 的临时包，必须在 File.exists() 之前通过 chroot 清理。
+                if ("root/.dsha-backup.tar.gz".equals(rel) && "ksu_chroot".equals(c.proot().runtime().id())) {
+                    c.proot().execChecked("rm -f -- /root/.dsha-backup.tar.gz && test ! -e /root/.dsha-backup.tar.gz");
+                    continue;
+                }
                 File f = new File(c.proot().getRootfsDir(), rel);
                 if (!f.exists()) continue;
                 if (f.isDirectory()) deleteRecursively(f);
