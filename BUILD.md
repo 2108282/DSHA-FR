@@ -2,7 +2,7 @@
 
 本文档面向 DSHA (KernelSU / Magisk 原生 Linux chroot 极速运行时) 开发者与 CI 自动化流水线，明确规定代码提交规范、本地打包流程、以及 GitHub Actions（`.yml` 工作流）的发版机制。
 
-当前模块版本为 `0.3.0-rc.1-u1`，`versionCode=167`。基准 `rootfs.tar.gz` 约 673.06 MiB；Lite 保留全部七个宿主基础控制脚本，当前无容器热更载荷，不含 rootfs，实际体积以构建产物为准。配套 APK 为 `0.3.0-rc.1-u1`（`versionCode=163`）。
+当前模块版本为 `0.3.0-rc.1-u1`，`versionCode=167`。基准 `rootfs.tar.gz` 约 673.06 MiB。Lite 保留七个基础控制脚本和 Mobile Lite `1.0.15` 热更，不含 rootfs。配套 APK 为 `0.3.0-rc.1-u1`（`versionCode=163`）。
 
 ---
 
@@ -41,7 +41,7 @@ Full 的完整文件集与 Lite 的选定更新分别维护，**代码修改与�
 
 ### 3. 历史补丁归档（`patches/` 与 `magisk-module/patches/`）
 * **定位**：历史补丁源码暂时保留，仅供历史审计，不属于当前 Full / Lite 打包输入。
-* **当前状态**：本轮清空 Lite 的历史补丁与容器热更载荷，保留七个基础控制脚本；安装器不扫描或执行历史补丁。这不代表脱敏底包复制了本机全部状态；宿主控制脚本、首次启动逻辑与出厂排除项仍有各自边界。
+* **当前状态**为保留七个基础控制脚本和移动插件更新。安装器不扫描或执行历史现场补丁。
 * **维护规则**：未来热更文件通过 `lite-update/` 显式选择；若需要新的现场迁移动作，须另行设计，不得恢复默认执行历史补丁的规则。
 
 ---
@@ -55,7 +55,7 @@ Full 的完整文件集与 Lite 的选定更新分别维护，**代码修改与�
 * **交付产物（三大件齐全）**：
   1. `DSHA-FR <版本>.apk`（Android 前端安装包）
   2. `dsha_ksu_native_full.zip`（全内置完整刷机模块，含底包）
-  3. `dsha_ksu_native_lite.zip`（含七个基础控制脚本，当前无容器热更载荷）
+   3. `dsha_ksu_native_lite.zip`（七个基础控制脚本和选定的容器更新）
   4. 对应的 SHA-256 校验和文件。
 * **触发标签（Tags）规则**：
   ```yaml
@@ -75,7 +75,7 @@ Full 的完整文件集与 Lite 的选定更新分别维护，**代码修改与�
 * **定位**：快速迭代修复、补丁升级的**极速发布通道**。
 * **交付产物（两件套）**：
   1. `DSHA-FR <版本>.apk`（Android 前端安装包）
-  2. `dsha_ksu_native_lite.zip`（含七个基础控制脚本，当前无容器热更载荷）
+   2. `dsha_ksu_native_lite.zip`（七个基础控制脚本和选定的容器更新）
   3. 对应的 SHA-256 校验和文件。
 * **触发标签（Tags）规则**：
   ```yaml
@@ -93,7 +93,7 @@ Full 的完整文件集与 Lite 的选定更新分别维护，**代码修改与�
 
 Lite 包含 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和来自 `magisk-module/scripts/` 的全部七个基础控制脚本。额外容器热更载荷仅来自 `lite-update/rootfs-overlay/`，占位 `.gitkeep` 不进入包内；不复制 Full 的共享 `rootfs-overlay/`。
 
-当前无容器热更载荷，刷入时直接跳过容器更新，不改写已有 rootfs。基础控制脚本独立询问是否覆盖 `/data/adb/dsha/scripts/`；音量 + 确认覆盖，音量 - 或超时跳过。后续存在容器载荷时，安装器另行询问是否应用。Lite 不携带底包，不执行历史 `patches/`。
+第 1 步按音量 + 将已有环境的 Mobile Lite 更新到 `1.0.15`。第 2 步独立询问是否覆盖 `/data/adb/dsha/scripts/`。每步按音量 - 或超时均跳过该步。Lite 不携带底包，不执行历史现场补丁。
 
 ## 五、 本地一键打包指令（开发者自测）
 
@@ -121,7 +121,7 @@ bash tools/export-rootfs.sh --clone
 bash scripts/build-module.sh --lite
 ```
 * 产物：`dist/dsha_ksu_native_lite.zip`；
-* 特性：固定携带全部七个基础控制脚本，确认后才覆盖；当前无容器热更载荷。未来容器热更文件由 `lite-update/rootfs-overlay/` 显式选择，不复制共享 overlay 或历史 patches，不携带 rootfs。
+* 固定携带七个基础控制脚本，确认后才覆盖。容器更新由 `lite-update/rootfs-overlay/` 显式选择，不复制共享 overlay 或历史现场补丁，不携带 rootfs。
 
 ### 2. 打包全内置完整包 (Full)
 ```bash
@@ -129,7 +129,7 @@ bash scripts/build-module.sh full
 ```
 * 产物：`dist/dsha_ksu_native_full.zip`；
 * 特性：自动检测本地 `rootfs.tar.gz`（若无则自动拉取基准底包），调用 `dynamic-rootfs-merge.sh` 将 `rootfs-overlay/` 深度熔铸入底包。
-* Full 共享 overlay 将基准底包中的 Mobile Lite `1.0.14` 更新为 `1.0.15`。同步 `rootfs-overlay/root/dsh-mobile-lite/` 时保留 `vendor/typescript/` 中的私有解析库、许可与第三方声明。可在插件目录运行 `npm run test:distribution` 验证离线安装、缺失降级与恢复。全局 TypeScript 仍由精简规则排除，Lite 热更载荷不变。
+* Full 和 Lite 均将 Mobile Lite `1.0.14` 更新为 `1.0.15`。两处均保留 `vendor/typescript/` 中的私有解析库、许可与第三方声明。可在插件目录运行 `npm run test:distribution` 验证离线安装、缺失降级与恢复。全局 TypeScript 仍由精简规则排除。
 * 设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单保持与基准底包对齐。发布前仍须核对合成结果与来源。
 * 权限处理：合成归档逐路径保留原底包 uid/gid/mode；ZIP 外层 overlay 附带权限清单，安装时恢复特殊权限位。Full 包不运行额外的内容验收器。
 * Full 直接使用基准底包中的 DSH `0.3.0-rc.1` 和 smooth-stream `0.12.4`，已移除旧插件覆盖层；Full 包构建不运行全包内容校验器。

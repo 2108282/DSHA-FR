@@ -11,7 +11,7 @@ Ubuntu ARM64 运行时直接部署于手机真实的 `ext4` 分区，使用原�
 > **💡 架构演进与开发维护指引（核心必读）**：
 > * **核心开发铁律（双轨修补原则）**：Full 完整文件集与 Lite 显式热更载荷分别维护：
 >   1. **Full 文件**：容器文件按 1:1 目录放入 `rootfs-overlay/` 合成底包，宿主基础脚本来自 `magisk-module/scripts/`；
->   2. **Lite 载荷**：固定保留 `magisk-module/scripts/` 的全部七个基础脚本，用户确认后才覆盖；容器热更文件另行显式放入 `lite-update/rootfs-overlay/`，当前为空。Lite 不带 rootfs 或共享 overlay；历史 `patches/` 仅供审计，不属于打包输入。
+>   2. **Lite 载荷**固定保留 `magisk-module/scripts/` 的七个基础脚本，用户确认后才覆盖。`lite-update/rootfs-overlay/` 当前只更新 Mobile Lite。Lite 不带 rootfs、共享 overlay 或历史现场补丁。
 > * 打包机制请参阅：👉 **[ARCHITECTURE_AND_PACKAGING.md](./ARCHITECTURE_AND_PACKAGING.md)**；
 > * 基准底包由 `scripts/build-module.sh` 的 `ROOTFS_TAG` / `ROOTFS_URL` 选择；本地构建与发版分工见 [BUILD.md](./BUILD.md)。
 
@@ -28,7 +28,7 @@ dsh-magisk 分支仓库根目录
 │   ├── service.sh                    # 开机守护 (幽灵进程解除限制)
 │   ├── patches/                      # 历史现场迁移脚本，仅供审计，不打包
 │   └── scripts/                      # Full / Lite 均保留全部七个基础控制脚本
-├── lite-update/                      # Lite 额外容器热更载荷；当前仅有占位文件
+├── lite-update/                      # Lite 容器热更，目前只更新 Mobile Lite
 │   ├── scripts/                      # 占位目录，不作为基础脚本打包来源
 │   └── rootfs-overlay/               # 手工选择需要热更的容器文件，保持 1:1 路径
 ├── rootfs-overlay/                   # 👈 【核心】：Full 的 1:1 反射式动态镜像层
@@ -74,7 +74,7 @@ dsh-magisk 分支仓库根目录
 
 当前模块版本为 `0.3.0-rc.1-u1`（`versionCode=167`）。完整部署使用 `dsha_ksu_native_full.zip`（内含全部宿主基础控制脚本与完整 Ubuntu 底包；基准 `rootfs.tar.gz` 约 673.06 MiB）。
 
-另有 `dsha_ksu_native_lite.zip`：包含 `META-INF/`、`module.prop`、`customize.sh`（源自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh`，以及 `magisk-module/scripts/` 的全部七个基础控制脚本。安装器仅在用户确认后覆盖 `/data/adb/dsha/scripts/`，拒绝或超时则跳过；基础脚本不是 `lite-update/scripts/` 中的可选载荷。当前容器热更载荷为空，不改写已有 rootfs；后续容器文件由 `lite-update/rootfs-overlay/` 显式选择并另行确认应用。Lite 不携带 rootfs、共享 overlay 或历史补丁。
+已有 Full 环境的用户可刷入 `dsha_ksu_native_lite.zip` 更新 Mobile Lite 至 `1.0.15`。第 1 步按音量 + 应用容器文件更新。第 2 步单独确认是否覆盖 `/data/adb/dsha/scripts/` 的七个基础脚本，只更新插件可按音量 - 跳过。两步超时均默认跳过。更新后重新启动 DSH 服务并刷新 QuickChat。Lite 不携带 rootfs、共享 overlay 或历史现场补丁。
 
 Full 共享 overlay 预装 Mobile Lite `1.0.15`，开启输入法保护时才加载随插件分发的 TypeScript 解析库。缺少解析库时仍可使用聊天区左右侧滑。设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐。配套 APK 为 `0.3.0-rc.1-u1`（`versionCode=163`）。
 

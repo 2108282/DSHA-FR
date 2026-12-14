@@ -243,12 +243,17 @@ class DistributionCleanupTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def lite_project(self):
+    def lite_project(self, *, with_update=True):
         project = self.root / "project"
         module = project / "magisk-module"
         shutil.copytree(REPO / "magisk-module", module)
         shutil.copytree(REPO / "rootfs-overlay", project / "rootfs-overlay")
-        shutil.copytree(REPO / "lite-update", project / "lite-update")
+        if with_update:
+            shutil.copytree(REPO / "lite-update", project / "lite-update")
+        else:
+            empty = project / "lite-update/rootfs-overlay"
+            empty.mkdir(parents=True)
+            (empty / ".gitkeep").touch()
         (project / "scripts").mkdir()
         shutil.copy2(REPO / "scripts/build-module.sh", project / "scripts/build-module.sh")
         return project
@@ -259,20 +264,27 @@ class DistributionCleanupTest(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         return project / "dist/dsha_ksu_native_lite.zip"
 
-    def install_lite(self, package, data, apply_scripts=True):
-        installer = (REPO / "magisk-module/customize.lite.sh").read_text()
+    def install_lite(self, package, data, apply_scripts=True, *, apply_container=False):
+        with zipfile.ZipFile(package) as archive:
+            installer = archive.read("customize.sh").decode()
         installer = installer.replace('DATA_DIR="/data/adb/dsha"', 'DATA_DIR="$TEST_DATA"')
         installer = installer.replace('ACTIVE_MOD="/data/adb/modules/dsha_native"',
                                       'ACTIVE_MOD="$TEST_ACTIVE"')
         harness = '''
 ui_print() { printf '%s\\n' "$*"; }
 abort() { printf '%s\\n' "$*" >&2; exit 1; }
-getevent() { printf '%s\\n' "$TEST_KEY"; }
+getevent() {
+    case "$title" in
+        *rootfs-overlay*) printf '%s\\n' "$TEST_CONTAINER_KEY" ;;
+        *) printf '%s\\n' "$TEST_KEY" ;;
+    esac
+}
 timeout() { shift; "$@"; }
 '''
         env = dict(os.environ, ZIPFILE=str(package), MODPATH=str(self.root / "installed"),
                     TEST_DATA=str(data), TEST_ACTIVE=str(self.root / "inactive"),
-                    TEST_KEY="KEY_VOLUMEUP" if apply_scripts else "KEY_VOLUMEDOWN")
+                    TEST_KEY="KEY_VOLUMEUP" if apply_scripts else "KEY_VOLUMEDOWN",
+                    TEST_CONTAINER_KEY="KEY_VOLUMEUP" if apply_container else "KEY_VOLUMEDOWN")
         result = subprocess.run(["sh", "-s"], input=harness + installer,
                                 env=env, capture_output=True, text=True, timeout=5)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
@@ -289,10 +301,12 @@ timeout() { shift; "$@"; }
                             (project / "magisk-module/META-INF").rglob("*") if p.is_file())
             expected.update(str(p.relative_to(project / "magisk-module")) for p in
                             (project / "magisk-module/scripts").rglob("*") if p.is_file())
+            payload = project / "lite-update/rootfs-overlay/root/dsh-mobile-lite"
+            expected.update(str(p.relative_to(project / "lite-update")) for p in
+                            payload.rglob("*") if p.is_file() and p.name != ".gitkeep")
             self.assertEqual(expected, files)
             self.assertEqual(7, len([name for name in files if name.startswith("scripts/")]))
-            self.assertFalse(any(name.startswith(("rootfs-overlay/", "patches/")) or
-                                 name == "rootfs.tar.gz" for name in files))
+            self.assertFalse(any(name.startswith("patches/") or name == "rootfs.tar.gz" for name in files))
             metadata = archive.read("module.prop").decode().splitlines()
             self.assertIn("version=0.3.0-rc.1-u1", metadata)
             self.assertIn("versionCode=167", metadata)
@@ -306,14 +320,52 @@ timeout() { shift; "$@"; }
         (self.root / "installed/rootfs-overlay/root").mkdir(parents=True)
         (self.root / "installed/rootfs-overlay/root/old-file").write_text("stale overlay")
         output = self.install_lite(package, data, apply_scripts=False)
+        self.assertIn("已跳过 rootfs-overlay", output)
         self.assertIn("已跳过基础脚本覆盖", output)
         self.assertEqual("unchanged", sentinel.read_text())
         self.assertFalse((data / "scripts").exists())
         self.assertEqual([], list((data / "rootfs/usr").iterdir()))
         self.assertFalse((data / "rootfs/root").exists())
 
-    def test_lite_confirm_updates_all_base_scripts_without_container_patch(self):
+    def test_lite_mobile_update_without_scripts(self):
         project = self.lite_project()
+        package = self.build_lite(project)
+        data = self.root / "data"
+        (data / "rootfs/usr").mkdir(parents=True)
+        mobile = data / "rootfs/root/dsh-mobile-lite"
+        mobile.mkdir(parents=True)
+        (mobile / "package.json").write_text('{"version":"1.0.14"}')
+        (mobile / "patches").mkdir()
+        (mobile / "patches/command-menu-focus.mjs").write_text("throw Error('old plugin')")
+        sentinel = mobile / "patches/command-menu-focus.local/deployment.json"
+        sentinel.parent.mkdir()
+        sentinel.write_text("existing backup")
+        output = self.install_lite(package, data, apply_scripts=False, apply_container=True)
+        self.assertIn("rootfs-overlay 已应用", output)
+        self.assertIn("已跳过基础脚本覆盖", output)
+        self.assertFalse((data / "scripts").exists())
+        self.assertEqual("existing backup", sentinel.read_text())
+        self.assertEqual("1.0.15", json.loads((mobile / "package.json").read_text())["version"])
+        for name in ("lib/index.js", "lib/client.js", "cordis.patch.yml", "patches/command-menu-focus.mjs",
+                     "patches/typescript.mjs", "vendor/typescript/typescript.cjs",
+                     "vendor/typescript/LICENSE.txt", "vendor/typescript/ThirdPartyNoticeText.txt"):
+            self.assertEqual((REPO / "rootfs-overlay/root/dsh-mobile-lite" / name).read_bytes(),
+                             (mobile / name).read_bytes(), name)
+        subprocess.run(["node", "--input-type=module", "-e", """
+            import assert from 'node:assert/strict'
+            import { createRequire } from 'node:module'
+            const require = createRequire(import.meta.url)
+            const parser = require.resolve('./vendor/typescript/typescript.cjs')
+            const host = await import('./lib/index.js')
+            assert.equal(typeof host.apply, 'function')
+            assert.equal(require.cache[parser], undefined)
+            const {parse} = await import('./patches/command-menu-focus.mjs')
+            assert.equal(parse('const x = 1', 'example.js').statements.length, 1)
+            assert.equal(require.cache[parser].exports.version, '6.0.3')
+        """], cwd=mobile, check=True)
+
+    def test_lite_confirm_updates_all_base_scripts_without_container_patch(self):
+        project = self.lite_project(with_update=False)
         # Obsolete lite-update/scripts must not replace the authoritative base scripts.
         payload = project / "lite-update"
         (payload / "scripts").mkdir(parents=True, exist_ok=True)

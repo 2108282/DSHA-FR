@@ -1,10 +1,10 @@
 # classic-chat 改为普通插件
 
-classic-chat 不再属于 DSHA 固有插件。新 Full 包不预装；已完成身份迁移的旧环境可作为普通插件管理，保留插件版本与启用状态，可禁用、导出、更新、删除。当前 `0.3.0-rc.1-u1`（`versionCode=167`）Lite 保留七个基础控制脚本，但无容器热更载荷，刷入不会执行这项历史迁移。
+classic-chat 不再属于 DSHA 固有插件。新 Full 包不预装。已完成身份迁移的旧环境可作为普通插件管理，保留插件版本与启用状态，可禁用、导出、更新、删除。当前 Lite 的容器更新仅涉及 Mobile Lite，刷入不会执行这项历史迁移。
 
 ## Full / Lite 提交位置
 
-遵循 [BUILD.md](../BUILD.md) 的现行规则：Full 容器文件位于共享 `rootfs-overlay/`；未来需要 Lite 容器热更时，手工选择文件放入 `lite-update/rootfs-overlay/`，当前仅有 `.gitkeep`。Full 与 Lite 均从 `magisk-module/scripts/` 打包全部七个基础脚本，基础脚本不是 `lite-update/scripts/` 中的可选载荷。Lite 不复制共享 overlay，也不执行历史 patches。安装器不硬编码插件名。
+按 [BUILD.md](../BUILD.md) 的规则，Full 使用共享 `rootfs-overlay/`，Lite 只打包 `lite-update/rootfs-overlay/` 下选定的容器文件。两者均从 `magisk-module/scripts/` 打包全部七个基础脚本。Lite 不执行历史 patches。安装器不硬编码插件名。
 
 - `rootfs-overlay/root/.dsh/rootfs-migrations/ordinary-plugins.py`：幂等迁移工具。普通模式迁移已有安装；`--fresh` 只允许离线目录，清除旧基准底包中的预装实体、注册、清单和立牌。
 - `tools/dynamic-rootfs-merge.sh`：复制 overlay 后、扫描插件前，以 `--fresh` 执行迁移目录内的 Python 文件，避免 Full 从旧基准底包重新带回 classic-chat。
@@ -27,7 +27,7 @@ APK 会从自身 assets 覆盖插件注册脚本。因此配套 `magisk-apk` 提
 
 旧版第 2 步独立选择是否覆盖 7 个控制脚本：start、stop、status、term、lan-proxy、idle-freezer、block-guard。
 
-当前 Lite 保留全部七个基础脚本，不携带上述历史补丁、共享 overlay 或新的 DSH / Node / Ubuntu 底包，也不会自动更新 APK。空容器热更不写入已有 rootfs；安装器独立询问是否覆盖 `/data/adb/dsha/scripts/`，仅在用户确认后应用，拒绝或超时跳过。后续包有显式容器载荷时才另行询问是否应用。本轮清空历史补丁与容器热更不代表脱敏 rootfs 复制了本机全部状态。
+当前 Lite 保留全部七个基础脚本，不携带上述历史补丁、共享 overlay 或新的 DSH / Node / Ubuntu 底包，也不会自动更新 APK。安装器分别确认容器更新和基础脚本覆盖，拒绝或超时跳过对应步骤。
 
 ## 验证
 

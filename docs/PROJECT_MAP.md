@@ -23,7 +23,7 @@ dsh-magisk/
 │   └── patches/                             # 历史现场迁移补丁，仅供审计，不打包
 ├── scripts/                                 # 控制脚本镜像、本地打包与测试
 ├── patches/                                 # 历史补丁镜像，仅供审计，不打包
-├── lite-update/                             # Lite 额外容器载荷；当前仅占位 .gitkeep
+├── lite-update/                             # Lite 容器热更，目前只更新 Mobile Lite
 │   ├── scripts/                             # 占位目录，不作为基础脚本打包来源
 │   └── rootfs-overlay/                      # 选定的容器文件更新
 ├── rootfs-overlay/                          # Full 共享容器文件
@@ -41,7 +41,7 @@ dsh-magisk/
 
 Full 容器文件放入共享 overlay 对应路径，Full 与 Lite 均打包 `magisk-module/scripts/` 的七个基础脚本。Lite 不复制共享 overlay；未来需要容器热更时，手工将选定文件放入 `lite-update/rootfs-overlay/`。基础脚本不是 `lite-update/scripts/` 中的可选载荷。历史 patches 不再作为构建输入，也不会由当前 Lite 执行。
 
-Lite 保留 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和七个基础脚本。当前无容器热更载荷，跳过容器更新；安装器仍独立询问是否覆盖 `/data/adb/dsha/scripts/`，仅确认后覆盖，拒绝或超时跳过。Lite 不带 rootfs。
+Lite 保留 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和七个基础脚本。当前容器更新仅包含 Mobile Lite `1.0.15`。安装器分别确认容器更新和基础脚本覆盖，拒绝或超时跳过。Lite 不带 rootfs。
 
 ## 三、设备部署路径
 

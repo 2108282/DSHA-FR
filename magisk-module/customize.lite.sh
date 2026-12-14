@@ -1,7 +1,7 @@
 SKIPUNZIP=1
 ui_print "*****************************************"
 ui_print "      DSHA Native 极速热更新包           "
-ui_print "      保留基础脚本 · 默认无容器补丁      "
+ui_print "      容器文件与基础脚本分别确认更新      "
 ui_print "*****************************************"
 
 DATA_DIR="/data/adb/dsha"
@@ -56,7 +56,7 @@ fi
 if [ "$HAS_ROOTFS_UPDATE" = "1" ] && [ -d "$MODPATH/rootfs-overlay" ] && [ -n "$(ls -A "$MODPATH/rootfs-overlay" 2>/dev/null)" ]; then
     [ -d "$ROOTFS_DIR/usr" ] || abort "未发现已有 RootFS，请先安装 Full 包"
     if choose_step "【第 1 步】：是否应用 rootfs-overlay 容器文件更新？"; then
-        cp -af "$MODPATH/rootfs-overlay/." "$ROOTFS_DIR/"
+        cp -af "$MODPATH/rootfs-overlay/." "$ROOTFS_DIR/" || abort "容器文件未完整复制，请检查可用空间后重新刷入"
         find "$MODPATH/rootfs-overlay" -type f \( -name "*.sh" -o -name "*.js" -o -name "*.py" \) 2>/dev/null | while read -r f; do
             rel_path="${f#$MODPATH/rootfs-overlay/}"
             [ -f "$ROOTFS_DIR/$rel_path" ] && chmod 755 "$ROOTFS_DIR/$rel_path" 2>/dev/null || true

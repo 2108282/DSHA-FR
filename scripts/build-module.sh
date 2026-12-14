@@ -15,7 +15,7 @@ mkdir -p "$OUTPUT_DIR"
 MODE="${1:-full}"
 
 if [ "$MODE" = "--lite" ] || [ "$MODE" = "lite" ]; then
-    echo "==> 正在准备打包【DSHA 极速热更新包】(Lite, 保留基础脚本，默认无容器补丁)..."
+    echo "==> 正在准备打包【DSHA 极速热更新包】(Lite, 基础脚本与选定的容器更新)..."
     STAGE_LITE="/tmp/dsha_build_lite_$$"
     mkdir -p "$STAGE_LITE"
     cleanup_lite() {
