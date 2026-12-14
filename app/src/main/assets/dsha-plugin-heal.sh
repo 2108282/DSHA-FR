@@ -4,6 +4,14 @@
 set -e
 TARGET="/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai"
 
+# 恢复时只补缺失链接，已有入口可能来自归档或工作区。
+link_plugin() {
+  if [ "${DSHA_RESTORE_LINKS_ONLY:-0}" = 1 ] && [ -e "$2" ]; then
+    return 0
+  fi
+  ln -sfn "$1" "$2"
+}
+
 # 1. 修复 /root/.dsh/plugin-src/* 下的所有第三方插件 (如 dsh-agy, @easytz/dsh-git)
 if [ -d "/root/.dsh/plugin-src" ]; then
   for p in /root/.dsh/plugin-src/*; do
@@ -26,8 +34,8 @@ if [ -d "/root/.dsh/plugin-src" ]; then
         [ -d "$sub_p" ] || continue
         sub_name=$(basename "$sub_p")
         [ -f "$sub_p/package.json" ] || continue
-        ln -sfn "$sub_p" "/usr/local/lib/node_modules/$name/$sub_name"
-        ln -sfn "$sub_p" "/root/.dsh/profiles/web/node_modules/$name/$sub_name"
+        link_plugin "$sub_p" "/usr/local/lib/node_modules/$name/$sub_name"
+        link_plugin "$sub_p" "/root/.dsh/profiles/web/node_modules/$name/$sub_name"
         if [ -L "$sub_p/node_modules/@deepseek-ai" ]; then
           unlink "$sub_p/node_modules/@deepseek-ai" 2>/dev/null || true
         fi
@@ -37,9 +45,9 @@ if [ -d "/root/.dsh/plugin-src" ]; then
     fi
 
     # 普通非 scope 插件
-    ln -sfn "$p" "/usr/local/lib/node_modules/$name"
+    link_plugin "$p" "/usr/local/lib/node_modules/$name"
     mkdir -p "/root/.dsh/profiles/web/node_modules"
-    ln -sfn "$p" "/root/.dsh/profiles/web/node_modules/$name"
+    link_plugin "$p" "/root/.dsh/profiles/web/node_modules/$name"
     if [ -L "$p/node_modules/@deepseek-ai" ]; then
       unlink "$p/node_modules/@deepseek-ai" 2>/dev/null || true
     fi
@@ -55,9 +63,9 @@ for p in /root/dsha-*; do
     continue
   fi
   name="dsh-${bname#dsha-}"
-  ln -sfn "$p" "/usr/local/lib/node_modules/$name"
+  link_plugin "$p" "/usr/local/lib/node_modules/$name"
   mkdir -p "/root/.dsh/profiles/web/node_modules"
-  ln -sfn "$p" "/root/.dsh/profiles/web/node_modules/$name"
+  link_plugin "$p" "/root/.dsh/profiles/web/node_modules/$name"
   if [ -L "$p/node_modules/@deepseek-ai" ]; then
     unlink "$p/node_modules/@deepseek-ai" 2>/dev/null || true
   fi
@@ -68,9 +76,9 @@ done
 for cp in dsh-mobile-lite dsh-classic-chat dsh-quickchat-gesture; do
   tgt="/root/$cp"
   if [ -d "$tgt" ]; then
-    ln -sfn "$tgt" "/usr/local/lib/node_modules/$cp"
+    link_plugin "$tgt" "/usr/local/lib/node_modules/$cp"
     mkdir -p "/root/.dsh/profiles/web/node_modules"
-    ln -sfn "$tgt" "/root/.dsh/profiles/web/node_modules/$cp"
+    link_plugin "$tgt" "/root/.dsh/profiles/web/node_modules/$cp"
     echo "Fixed core plugin: $cp (-> $tgt)"
   fi
 done

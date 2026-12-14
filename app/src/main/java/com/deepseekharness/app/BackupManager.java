@@ -76,7 +76,11 @@ public final class BackupManager {
                 boolean isKsu = "ksu_chroot".equals(c.proot().runtime().id());
                 // 1. rootfs 内打包 + 验证条目数并直接就地输出
                 String dshVersion = c.proot().execAndRead("dsh --version 2>/dev/null || true", 3000);
-                String script = buildTarScript(scope, includeApiKey, c.config().getApiKey(), includeSshKey, dshVersion);
+                String prepare = BackupScope.includesPluginSrc(scope) ? c.readAsset("backup-prepare.py") : "";
+                if (prepare == null || (BackupScope.includesPluginSrc(scope) && prepare.isEmpty())) {
+                    throw new java.io.IOException("缺少插件备份脚本");
+                }
+                String script = buildTarScript(scope, includeApiKey, c.config().getApiKey(), includeSshKey, dshVersion, prepare);
                 cleanupNeeded = true;
                 String out = c.proot().execChecked(script);
 
@@ -169,7 +173,8 @@ public final class BackupManager {
                 + "\"}";
     }
 
-    private static String buildTarScript(int scope, boolean includeApiKey, String apiKey, boolean includeSshKey, String dshVersion) {
+    private static String buildTarScript(int scope, boolean includeApiKey, String apiKey, boolean includeSshKey,
+                                         String dshVersion, String prepare) {
         String[] paths = BackupScope.dshPaths(scope);
         String prefix = BackupScope.fileNamePrefix(scope);
         String latestName = prefix + "latest.tar.gz";
@@ -358,18 +363,47 @@ public final class BackupManager {
         sb.append("[ -f .dsha-backup-manifest.json ] && set -- \"$@\" .dsha-backup-manifest.json\n")
           .append("[ $# -gt 0 ] || { echo NOTHING_TO_PACK; exit 1; }\n");
 
+        boolean plugins = BackupScope.includesPluginSrc(scope);
+        if (plugins) {
+            sb.append("plugin_stage=$(mktemp -d /root/.dsha-plugin-stage.XXXXXXXX)\n")
+              .append("trap 'python3 -I -c \"import shutil,sys; shutil.rmtree(sys.argv[1])\" \"$plugin_stage\"' EXIT\n")
+              .append("python3 -I - --plugin-snapshot \"$plugin_stage\" <<'DSHA_PREPARE_PLUGINS'\n")
+              .append(prepare).append("\nDSHA_PREPARE_PLUGINS\n");
+        }
         sb.append("tar -czf .dsha-backup.tar.gz --exclude='.ssh/askpass.sh' --exclude='.ssh/dsha-ssh.py' ");
+        if (plugins) {
+            // 从原目录排除历史副本，当前插件由独立暂存目录下的 ./.dsh 提供。
+            sb.append("--anchored --exclude=.dsh/plugin-archives --exclude=.dsh/plugin-src ")
+              .append("--exclude=.dsh/plugin-sources.json --exclude=.dsh/plugin-history --exclude=.dsh/plugin-retired ")
+              .append("--exclude=.dsh/plugin-migration-backups --exclude=.dsh/plugin-previews ")
+              .append("--exclude=.dsh/.dsha-plugin-src --exclude=.dsh/.dsha-backup-manifest.json ")
+              .append("--exclude='.dsh/profiles.pre-restore-*' --exclude='.dsh/plugin-*.pre-restore-*' ")
+              .append("--exclude='.dsh/profiles/*/node_modules/*.pre-restore-*' --no-anchored ");
+        }
         if (!includeSshKey) {
             sb.append("--exclude='.dsh/state/environment-ssh/known_hosts' ");
         }
         if (!includeApiKey) {
             sb.append("--exclude='.env' --exclude='*/.env' --exclude='*.env' ");
         }
-        sb.append("--ignore-failed-read \"$@\" || { echo TAR_FAIL; exit 1; }\n");
+        sb.append("--ignore-failed-read \"$@\" ");
+        if (plugins) sb.append("-C \"$plugin_stage\" ./.dsh ");
+        sb.append("|| { echo TAR_FAIL; exit 1; }\n");
         sb.append("rm -rf .dsha-workspaces .dsha-tools .dsha-backup-manifest.json\n")
-          .append("test -s .dsha-backup.tar.gz || { echo EMPTY; exit 1; }\n")
-          .append("CNT=$(tar -tzf .dsha-backup.tar.gz 2>/dev/null | wc -l)\n")
-          .append("echo \"VERIFY_ENTRIES=$CNT\"\n")
+          .append("test -s .dsha-backup.tar.gz || { echo EMPTY; exit 1; }\n");
+        if (plugins) {
+            String verify = "import sys,json\n"
+                    + "with open(sys.argv[1], encoding='utf-8') as f: required=set(json.load(f))\n"
+                    + "count=0\n"
+                    + "for count,line in enumerate(sys.stdin,1): required.discard(line.rstrip('\\n').removeprefix('./'))\n"
+                    + "if required: sys.exit('插件备份缺少文件：' + ', '.join(sorted(required)[:4]))\n"
+                    + "print(count)";
+            sb.append("set -o pipefail\nCNT=$(tar --quoting-style=literal -tzf .dsha-backup.tar.gz | python3 -I -c ")
+              .append(ShellQuote.arg(verify)).append(" \"$plugin_stage/required.json\")\n");
+        } else {
+            sb.append("CNT=$(tar -tzf .dsha-backup.tar.gz 2>/dev/null | wc -l)\n");
+        }
+        sb.append("echo \"VERIFY_ENTRIES=$CNT\"\n")
           .append("mkdir -p /sdcard/Download/DSHA 2>/dev/null || true\n")
           .append("cp -f .dsha-backup.tar.gz /sdcard/Download/DSHA/").append(latestName).append("\n")
           .append("TS=$(date +%Y%m%d-%H%M%S)\n")
@@ -528,11 +562,11 @@ public final class BackupManager {
             // 恢复后的原生环境自愈与软链修补
             String healScript = c.readAsset("dsha-plugin-heal.sh");
             String healCmd = "";
-            if (healScript != null && !healScript.isEmpty()) {
+            if (out != null && out.contains("RESTORE_PLUGIN_LINKS") && healScript != null && !healScript.isEmpty()) {
                 String healB64 = android.util.Base64.encodeToString(healScript.getBytes(java.nio.charset.StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
                 healCmd = "printf '%s' '" + healB64 + "' | base64 -d > /root/.dsh/dsha-plugin-heal.sh; "
                         + "chmod 755 /root/.dsh/dsha-plugin-heal.sh; "
-                        + "/bin/bash /root/.dsh/dsha-plugin-heal.sh 2>&1 || true; ";
+                        + "DSHA_RESTORE_LINKS_ONLY=1 /bin/bash /root/.dsh/dsha-plugin-heal.sh 2>&1 || true; ";
             }
             String postHealCmd = "mkdir -p /sdcard/Download/DSHA/工作区 /root/.dsh 2>/dev/null || true; "
                     + "ln -sfn /sdcard/Download/DSHA /root/内部存储 2>/dev/null || true; "
@@ -549,7 +583,8 @@ public final class BackupManager {
             trySyncRestoredApiKey(c);
             int sessionCount = countSessions(c);
             boolean isTools = out != null && out.contains("「工具、技能与 MCP」");
-            String statusDesc = committed ? "已完整提交" : (isTools ? "工具与技能已落地" : "部分恢复");
+            String statusDesc = out.contains("RESTORE_PARTIAL") ? "部分恢复"
+                    : (isTools ? "工具与技能已落地" : "已完整提交");
             return "恢复完成（" + statusDesc + "）"
                     + (!isTools && sessionCount > 0 ? "\n会话条目数：" + sessionCount : "")
                     + "\n\n" + tail(out);

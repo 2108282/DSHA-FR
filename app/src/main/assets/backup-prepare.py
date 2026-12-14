@@ -12,13 +12,17 @@
 2. 生成 /root/.dsha-backup-manifest.json：记录格式版本、App/dsh 版本、工作目录、
    各 profile 的 bundles 与 link 依赖原始路径，供恢复端决策与提示。
 
-用法：python3 backup-prepare.py [--app-version 1.1.5] [--app-code 26] [--workdir deepseek-harness]
+APK 用 --plugin-snapshot <临时目录> 仅整理当前插件，不改写正在使用的 .dsh。
+旧入口：python3 backup-prepare.py [--app-version 1.1.5] [--app-code 26] [--workdir deepseek-harness]
 输出：最后一行打印需要额外打包的相对路径（空格分隔，供 tar 使用）。
 """
+import hashlib
 import json
 import os
+import re
 import shutil
 import sys
+import tarfile
 import time
 
 # 路径可配：不然测「磁盘满 / 权限被拒时会不会留下半个备份」只能拿真实环境试，
@@ -173,7 +177,137 @@ def write_readme(manifest, extra):
         print("[backup-prepare] 说明文件写入失败（不影响备份）: %s" % e, file=sys.stderr)
 
 
+def read_object(path):
+    if not os.path.isfile(path):
+        return {}
+    with open(path, encoding='utf-8') as stream:
+        obj = json.load(stream)
+    if not isinstance(obj, dict):
+        raise ValueError('插件清单格式错误：' + path)
+    return obj
+
+
+def snapshot_plugins(stage):
+    """按所有 profile 的直接依赖收集当前版本，保留未启用的安装。历史/回滚目录不参与。"""
+    manifest = read_object(MANIFEST_LEGACY)
+    if manifest.get('scope') not in ('full', 'plugins'):
+        raise ValueError('缺少有效的插件备份范围')
+    snapshot = manifest['pluginSnapshot'] = {}
+    dest = os.path.join(stage, '.dsh')
+    os.makedirs(dest, mode=0o700)
+    sources = read_object(os.path.join(DSH_HOME, 'plugin-sources.json'))
+    selected = {}
+    copied = {}
+    for prof in sorted(os.listdir(PROFILES)) if os.path.isdir(PROFILES) else []:
+        directory = os.path.join(PROFILES, prof)
+        if '.pre-restore-' in prof or prof.startswith('.') or prof == 'node_modules':
+            continue
+        pkg = read_object(os.path.join(directory, 'package.json'))
+        if not pkg:
+            continue
+        bundles = pkg.get('dsh', {}).get('profile', {}).get('bundles', [])
+        deps = {}
+        for section in ('devDependencies', 'dependencies', 'optionalDependencies'):
+            deps.update(pkg.get(section) or {})
+        records = snapshot[prof] = {}
+        for name in dict.fromkeys([*deps, *bundles]):
+            if not isinstance(name, str) or not re.fullmatch(r'(?:@[\w~-][\w.~-]*/)?[\w~-][\w.~-]*', name, re.ASCII):
+                raise ValueError('非法插件名：%r' % name)
+            spec = deps.get(name)
+            local = local_path_dep(spec)
+            path = os.path.realpath(os.path.join(directory, local)) if local else None
+            installed = read_object(os.path.join(directory, 'node_modules', name, 'package.json'))
+            record = records[name] = dict(spec=spec, enabled=name in bundles,
+                                          installed=bool(installed), version=installed.get('version'))
+            if name in sources:
+                selected[name] = sources[name]
+            if not path:
+                continue
+            if spec.startswith('file:') and path.lower().endswith(('.tgz', '.tar.gz')):
+                if not os.path.isfile(path):
+                    if not installed:
+                        raise ValueError('插件安装包和安装目录均缺失：' + name)
+                    record['missing'] = True
+                    continue
+                with open(path, 'rb') as f:
+                    digest = hashlib.file_digest(f, 'sha256').hexdigest()
+                stem = os.path.basename(path).split('.')[0]
+                if re.fullmatch('[a-f0-9]{64}', stem) and digest != stem:
+                    raise ValueError('插件归档校验失败：' + name)
+                record['sha256'] = digest
+                out = os.path.join(dest, 'plugin-archives', digest + '.tgz')
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                if not os.path.exists(out):
+                    shutil.copy2(path, out)
+                with open(out, 'rb') as f:
+                    if hashlib.file_digest(f, 'sha256').hexdigest() != digest:
+                        raise ValueError('复制期间插件包已变动：' + name)
+                with tarfile.open(out, 'r:gz') as archive:
+                    for member in archive:
+                        if member.name.removeprefix('./') not in ('package/package.json', 'package.json'):
+                            continue
+                        if not member.isfile() or member.size > 1024 * 1024:
+                            raise ValueError('插件包清单异常：' + name)
+                        with archive.extractfile(member) as stream:
+                            info = json.load(stream)
+                        if info.get('name') != name or (record['version'] and info.get('version') != record['version']):
+                            raise ValueError('插件包与安装版本不一致：' + name)
+                        record['version'] = info.get('version')
+                        break
+                    else:
+                        raise ValueError('插件包缺少清单：' + name)
+                continue
+            # CLI 和 profile 间的链接由运行环境提供，不能把整个运行时递归复制进插件目录。
+            if name == '@deepseek-ai/dsh' or path.startswith(os.path.realpath(PROFILES) + os.sep):
+                continue
+            meta = read_object(os.path.join(path, 'package.json'))
+            if not meta or meta.get('name') != name:
+                record['missing'] = True
+                continue
+            if name not in bundles and not (meta.get('dsh') or {}).get('bundle'):
+                continue
+            if name in copied and copied[name] != path:
+                raise ValueError('多个 profile 的同名插件源码路径不同：' + name)
+            if name not in copied:
+                out = os.path.join(dest, 'plugin-src', name)
+                if os.path.commonpath([path, os.path.realpath(dest)]) == path:
+                    raise ValueError('插件路径包含备份目录：' + name)
+                # 本地插件的 dist 和运行依赖也可能是启动必需项。保留软链，不跟随外部目录。
+                shutil.copytree(path, out, symlinks=True, ignore=shutil.ignore_patterns(
+                    '.git', '.pnpm-store', '.cache', '__pycache__', 'dist-cache', '.dsh', '.ssh', '.npmrc'))
+                copied[name] = path
+            record['version'] = meta.get('version')
+            record['sourceIncluded'] = True
+    with open(os.path.join(dest, 'plugin-sources.json'), 'x', encoding='utf-8') as f:
+        json.dump(selected, f, ensure_ascii=False)
+    # 仅扩展 APK 已生成的清单，保留 scope、SSH 和 API key 选择。
+    with open(MANIFEST_LEGACY, 'w', encoding='utf-8') as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+    # 与 tar 自检共用一次解压，防止 --ignore-failed-read 静默跳过插件资源。
+    required = {'.dsha-backup-manifest.json'}
+    for prof, records in snapshot.items():
+        prefix = '.dsh/profiles/' + prof
+        required.add(prefix + '/package.json')
+        for name, record in records.items():
+            if record['installed']:
+                entry = prefix + '/node_modules/' + name
+                if not os.path.islink(os.path.join(_BP_ROOT, entry)):
+                    entry += '/package.json'
+                required.add(entry)
+    for base, dirs, files in os.walk(dest):
+        for filename in files:
+            if not manifest.get('includeApiKey') and filename.endswith('.env'):
+                continue
+            required.add(os.path.relpath(os.path.join(base, filename), stage))
+    with open(os.path.join(stage, 'required.json'), 'x', encoding='utf-8') as f:
+        json.dump(sorted(required), f)
+
+
 def main():
+    if '--plugin-snapshot' in sys.argv:
+        snapshot_plugins(arg('plugin-snapshot'))
+        return 0
     manifest = {
         "formatVersion": 2,
         "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S"),

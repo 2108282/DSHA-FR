@@ -7,8 +7,7 @@
   · 包内布局不同：.dsh / root/.dsh / 任意层级/.dsh / stage 本身就是 .dsh 内容
   · 工作目录名不同：备份里 old-wd/.env → 落到本机当前 workdir/.env
   · 跨设备的本机路径插件：link:/root/plugin-src/x 在新机不存在 →
-    用备份内联的源码（.dsha-plugin-src）落地并重写路径；找不到则把该 bundle
-    摘掉（宁可少一个插件，也要让 dsh web 能启动），并在报告里列出
+    优先还原工作区、插件源码和归档。无法加载时保留依赖，只隔离失效的启动项。
   · 老备份（无 manifest）：走启发式推断，不报错
 
 用法：
@@ -18,10 +17,14 @@
 全量 .dsh 原子提交后额外输出 RESTORE_DSH_COMMITTED，供宿主决定是否可以
 轮换本机凭据；校验/rename 失败时绝不输出该标记。
 """
+import hashlib
 import json
 import os
+import re
 import shutil
 import sys
+import tarfile
+import tempfile
 import time
 
 TS = time.strftime("%Y%m%d-%H%M%S")
@@ -583,6 +586,35 @@ def restore_dsh_subtree(stage, root, subdirs, alpha=False):
                 retain_stage = True
                 say("· Alpha 隔离旧 profiles 失败：%s" % e)
             continue
+        if sub == 'plugin-archives':
+            # 同一目录里还有本机回滚包。逐文件合并，不能把整个目录换掉。
+            archive_dir = os.path.join(dst_dsh, sub)
+            try:
+                if os.path.islink(src) or os.path.islink(archive_dir):
+                    raise ValueError('归档目录不能是软链')
+                os.makedirs(archive_dir, mode=0o700, exist_ok=True)
+                for filename in os.listdir(src):
+                    path = os.path.join(src, filename)
+                    if not filename.endswith(('.tgz', '.tar.gz')) or os.path.islink(path) or not os.path.isfile(path):
+                        continue
+                    target = os.path.join(archive_dir, filename)
+                    with open(path, 'rb') as f:
+                        digest = hashlib.file_digest(f, 'sha256').hexdigest()
+                    stem = filename.split('.')[0]
+                    if re.fullmatch('[0-9a-f]{64}', stem) and digest != stem:
+                        raise ValueError('归档摘要不符：' + filename)
+                    if os.path.isfile(target) and not os.path.islink(target):
+                        with open(target, 'rb') as f:
+                            if hashlib.file_digest(f, 'sha256').hexdigest() == digest:
+                                continue
+                    _land(path, target)
+                say('· 已合并插件归档，保留本机回滚包')
+            except (ValueError, OSError) as e:
+                partial = True
+                retain_stage = True
+                say('· 插件归档合并失败，跳过后续插件覆盖：%s' % e)
+                return False
+            continue
         dst = _link_target_or_self(os.path.join(dst_dsh, sub))
         try:
             bak = _land(src, dst)
@@ -651,38 +683,114 @@ def restore_env(stage, root, workdir):
         return False
 
 
+def valid_package_name(name):
+    return isinstance(name, str) and re.fullmatch(r'(?:@[\w~-][\w.~-]*/)?[\w~-][\w.~-]*', name, re.ASCII)
+
+
 def restore_inlined_plugins(stage, root):
-    """把备份内联的插件源码落地到 /root/plugin-src/<name>，返回 {name: 目标路径}"""
+    """兼容老包的 .dsha-plugin-src，按单个包落地，不能替换整个 @scope。"""
+    global partial
     landed = {}
-    src_root = None
-    for root_dir, dirs, _f in os.walk(stage):
-        if os.path.basename(root_dir) == INLINE_DIRNAME:
-            src_root = root_dir
-            break
-        dirs[:] = [d for d in dirs if d != "node_modules"]
-    if not src_root:
+    src_root = find_stage_dir(stage, INLINE_DIRNAME)
+    if not src_root or os.path.islink(src_root):
         return landed
     dst_root = os.path.join(root, PLUGIN_SRC_DIRNAME)
-    for name in sorted(os.listdir(src_root)):
+    names = []
+    for entry in sorted(os.listdir(src_root)):
+        path = os.path.join(src_root, entry)
+        if os.path.islink(path) or not os.path.isdir(path):
+            continue
+        if entry.startswith('@'):
+            names.extend(entry + '/' + sub for sub in os.listdir(path))
+        else:
+            names.append(entry)
+    for name in names:
         s = os.path.join(src_root, name)
-        if not os.path.isdir(s):
+        if not valid_package_name(name) or os.path.islink(s) or not pkg_dir_ok(s, name):
             continue
         d = os.path.join(dst_root, name)
         try:
-            os.makedirs(dst_root, exist_ok=True)
-            if os.path.isdir(d):
-                shutil.rmtree(d, ignore_errors=True)
-            shutil.copytree(s, d, symlinks=True)
+            if os.path.islink(dst_root) or os.path.islink(os.path.dirname(d)):
+                raise ValueError('源码父目录不能是软链')
+            _land(s, d)
             landed[name] = d
         except Exception as e:
+            partial = True
             say("· 插件源码 %s 落地失败：%s" % (name, e))
     if landed:
         say("· 已从备份还原 %d 个本机插件源码：%s" % (len(landed), "、".join(sorted(landed))))
     return landed
 
 
-def pkg_dir_ok(path):
-    return os.path.isdir(path) and os.path.isfile(os.path.join(path, "package.json"))
+def pkg_dir_ok(path, name=None, version=None):
+    manifest = os.path.join(path, 'package.json')
+    if not os.path.isfile(manifest):
+        return False
+    try:
+        with open(manifest, encoding='utf-8') as f:
+            pkg = json.load(f)
+        if not isinstance(pkg, dict) or (name and pkg.get('name') != name):
+            return False
+        if version and pkg.get('version') != version:
+            return False
+        patch = ((pkg.get('dsh') or {}).get('bundle') or {}).get('patch')
+        return not isinstance(patch, str) or os.path.isfile(os.path.join(path, patch))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def restore_archive(path, prof_dir, name, expected=None, version=None):
+    """校验 file: 归档。仅在安装实体缺失时从标准 npm 包离线补齐，不运行安装脚本。"""
+    nm = os.path.join(prof_dir, 'node_modules')
+    dst = os.path.join(nm, name)
+    if os.path.islink(nm) or os.path.islink(os.path.dirname(dst)) or os.path.islink(path):
+        raise ValueError('插件目录或归档为软链')
+    stem = os.path.basename(path).split('.')[0]
+    with open(path, 'rb') as f:
+        digest = hashlib.file_digest(f, 'sha256').hexdigest()
+    if (expected and digest != expected) or (re.fullmatch('[0-9a-f]{64}', stem) and digest != stem):
+        raise ValueError('SHA-256 校验失败')
+    with tarfile.open(path, 'r:gz') as archive:
+        total = 0
+        entries = []
+        manifest = None
+        for item in archive:
+            total += item.size
+            if total > 768 * 1024 * 1024 or len(entries) >= 50000:
+                raise ValueError('插件归档过大')
+            rel = item.name.removeprefix('./')
+            if rel.startswith('/') or '..' in rel.split('/') or not (item.isfile() or item.isdir()):
+                raise ValueError('插件归档含非法路径或非普通文件')
+            entries.append((rel, item))
+            if rel in ('package/package.json', 'package.json') and item.isfile():
+                if manifest or item.size > 1024 * 1024:
+                    raise ValueError('插件清单重复或过大')
+                manifest = item
+        if manifest is None:
+            raise ValueError('缺少插件清单')
+        with archive.extractfile(manifest) as f:
+            meta = json.load(f)
+        if meta.get('name') != name:
+            raise ValueError('归档包名不符')
+        if version and meta.get('version') != version:
+            raise ValueError('归档版本与备份清单不符')
+        if pkg_dir_ok(dst, name, meta.get('version')):
+            return
+        os.makedirs(nm, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=nm, prefix='.restore-') as temp:
+            for rel, item in entries:
+                if item.isdir():
+                    continue
+                target = os.path.join(temp, rel)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with archive.extractfile(item) as src, open(target, 'xb') as out:
+                    shutil.copyfileobj(src, out)
+                os.chmod(target, 0o755 if item.mode & 0o111 else 0o644)
+            source = os.path.dirname(os.path.join(temp, manifest.name))
+            if not pkg_dir_ok(source, name, meta.get('version')):
+                raise ValueError('插件实体不完整')
+            _land(source, dst)
+            say('· 已从归档离线还原插件 %s' % name)
 
 
 def ensure_nm_link(prof_dir, name, target):
@@ -695,6 +803,8 @@ def ensure_nm_link(prof_dir, name, target):
     nm = os.path.join(prof_dir, "node_modules")
     link = os.path.join(nm, name)
     try:
+        if os.path.islink(nm):
+            raise ValueError('node_modules 为软链，跳过写入')
         parent = os.path.dirname(link)
         if os.path.islink(parent):
             try:
@@ -727,11 +837,9 @@ def ensure_nm_link(prof_dir, name, target):
 
 
 def bundle_resolvable(name, prof_dir, deps):
-    spec = deps.get(name)
-    p = local_path_dep(spec)
-    if p and pkg_dir_ok(p):
-        return True
-    if pkg_dir_ok(os.path.join(prof_dir, "node_modules", name)):
+    if not valid_package_name(name):
+        return False
+    if pkg_dir_ok(os.path.join(prof_dir, "node_modules", name), name if local_path_dep(deps.get(name)) else None):
         return True
     for base in GLOBAL_NM:
         if pkg_dir_ok(os.path.join(base, name)):
@@ -739,17 +847,18 @@ def bundle_resolvable(name, prof_dir, deps):
     return False
 
 
-def fix_profiles(root, landed):
-    """link 依赖重映射 + bundle 预检：不可解析的 bundle 摘掉，保证 dsh web 能起。"""
+def fix_profiles(root, landed, manifest=None):
+    """插件实体落地后补链。依赖是安装登记，bundles 只决定是否启动。"""
     global partial
     profiles = os.path.join(root, ".dsh", "profiles")
-    if not os.path.isdir(profiles):
+    if not os.path.isdir(profiles) or os.path.islink(profiles):
         return
-    remapped, dropped, kept_missing, auto_installable = [], [], [], []
+    remapped, unresolved, kept_missing, auto_installable = [], [], [], []
+    snapshots = (manifest or {}).get('pluginSnapshot') or {}
     for prof in sorted(os.listdir(profiles)):
         prof_dir = os.path.join(profiles, prof)
         pkg_path = os.path.join(prof_dir, "package.json")
-        if not os.path.isfile(pkg_path):
+        if os.path.islink(prof_dir) or not os.path.isfile(pkg_path) or os.path.islink(pkg_path):
             continue
         try:
             with open(pkg_path) as f:
@@ -758,28 +867,55 @@ def fix_profiles(root, landed):
             say("· profile「%s」的 package.json 读不动（%s），跳过修正" % (prof, e))
             partial = True
             continue
-        deps = pkg.get("dependencies") or {}
+        snapshot = snapshots.get(prof, {}) if isinstance(snapshots, dict) else {}
+        groups = {}
+        for section in ('devDependencies', 'dependencies', 'optionalDependencies'):
+            group = pkg.get(section)
+            if isinstance(group, dict):
+                groups.update({name: group for name in group})
+        deps = {name: group[name] for name, group in groups.items()}
         changed = False
-        # 1. 本机路径依赖：不存在就换成本机能找到的路径；存在的顺手补 node_modules 链接
-        for name in list(deps):
-            p = local_path_dep(deps[name])
-            if p is None:
+        for name, spec in deps.items():
+            if not valid_package_name(name):
                 continue
-            if pkg_dir_ok(p):
-                ensure_nm_link(prof_dir, name, p)
+            local = local_path_dep(spec)
+            installed = os.path.join(prof_dir, 'node_modules', name)
+            record = snapshot.get(name) if isinstance(snapshot, dict) else None
+            record = record if isinstance(record, dict) else {}
+            if not local:
+                if record.get('installed') and not pkg_dir_ok(installed, version=record.get('version')):
+                    unresolved.append(name)
                 continue
-            cand = landed.get(name) or os.path.join(root, PLUGIN_SRC_DIRNAME, name)
-            if pkg_dir_ok(cand):
-                deps[name] = "link:" + cand
-                ensure_nm_link(prof_dir, name, cand)
-                remapped.append("%s→%s" % (name, cand))
+            p = os.path.normpath(os.path.join(prof_dir, local))
+            if spec.startswith('file:') and p.lower().endswith(('.tgz', '.tar.gz')):
+                # 旧包用原路径；外部归档和换机后的绝对路径按内容摘要定位。
+                digest = record.get('sha256')
+                filename = digest + '.tgz' if isinstance(digest, str) and re.fullmatch('[a-f0-9]{64}', digest) else os.path.basename(p)
+                archived = os.path.join(root, '.dsh', 'plugin-archives', filename)
+                target = archived if os.path.isfile(archived) else p
+                try:
+                    if not os.path.isfile(target):
+                        raise ValueError('找不到原安装包')
+                    restore_archive(target, prof_dir, name, digest, record.get('version'))
+                    if target != p:
+                        groups[name][name] = 'file:' + target
+                        changed = True
+                        remapped.append('%s→%s' % (name, target))
+                except (OSError, EOFError, ValueError, tarfile.TarError, AttributeError) as e:
+                    say('· %s 归档无法还原，保留安装登记和已有实体：%s' % (name, e))
+                    unresolved.append(name)
+                continue
+            if not pkg_dir_ok(p, name, record.get('version')):
+                cand = landed.get(name) or os.path.join(root, PLUGIN_SRC_DIRNAME, name)
+                if not pkg_dir_ok(cand, name, record.get('version')):
+                    unresolved.append(name)
+                    continue
+                p = cand
+                groups[name][name] = 'link:' + p
+                remapped.append('%s→%s' % (name, p))
                 changed = True
-            else:
-                del deps[name]
-                dropped.append(name)
-                # 源码没了，但 npm 上可能有同名包 —— 交给 App 后台静默试装（失败无感）
-                auto_installable.append(name)
-                changed = True
+            if not ensure_nm_link(prof_dir, name, p):
+                unresolved.append(name)
         # 2. bundles 预检：解析不了的摘掉（内置插件由 App 启动时自动补回）
         dsh = pkg.get("dsh")
         prof_node = (dsh or {}).get("profile") if isinstance(dsh, dict) else None
@@ -805,8 +941,8 @@ def fix_profiles(root, landed):
             try:
                 # 原子写 + fsync：这是 profile 的核心文件，
                 # 半个 JSON 会让 dsh 完全无法加载该 profile
-                tmp_pkg = pkg_path + ".dsha-tmp"
-                with open(tmp_pkg, "w") as f:
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=prof_dir, delete=False) as f:
+                    tmp_pkg = f.name
                     json.dump(pkg, f, ensure_ascii=False, indent=2)
                     f.write("\n")
                     f.flush()
@@ -817,8 +953,9 @@ def fix_profiles(root, landed):
                 partial = True
     if remapped:
         say("· 插件路径已按本机重映射：%s" % "、".join(remapped))
-    if dropped:
-        say("· 找不到源码、已从依赖里摘除：%s" % "、".join(dropped))
+    if unresolved:
+        partial = True
+        say("· 插件资源缺失或版本异常，已保留安装登记：%s" % "、".join(sorted(set(unresolved))))
     if kept_missing:
         partial = True
         say("· 以下插件本机缺失，已暂时从启用列表摘掉：%s" % "、".join(sorted(set(kept_missing))))
@@ -1204,6 +1341,9 @@ def heal_plugin_links(root):
 
 def _force_symlink(target, link_path):
     try:
+        # 旧 plugin-src / 内置副本不得覆盖已恢复的 pnpm 实体或有效工作区链接。
+        if os.path.exists(link_path):
+            return
         parent = os.path.dirname(link_path)
         if os.path.islink(parent):
             try:
@@ -1215,11 +1355,6 @@ def _force_symlink(target, link_path):
             if os.readlink(link_path) == target:
                 return
             os.unlink(link_path)
-        elif os.path.lexists(link_path):
-            if os.path.isdir(link_path):
-                shutil.rmtree(link_path, ignore_errors=True)
-            else:
-                os.unlink(link_path)
         os.symlink(target, link_path)
     except Exception:
         pass
@@ -1566,13 +1701,12 @@ def main():
         ok_dsh = restore_pub_snapshot(stage, root, only=["settings.yaml"]) or ok_dsh
     elif scope == "plugins":
         say("· 这是「只插件」备份：只覆盖插件，对话与配置保持现状")
-        ok_dsh = restore_dsh_subtree(stage, root, ["profiles"], alpha=alpha)
+        subdirs = ['profiles'] if alpha else [
+            'plugin-archives', 'plugin-src', 'plugin-sources.json', 'plugins',
+            'installed-plugins.json', 'profiles']
+        ok_dsh = restore_dsh_subtree(stage, root, subdirs, alpha=alpha)
         if alpha:
             say("· Alpha 不把旧 profile/plugin/bundle 激活，已保留在隔离目录供排查")
-        else:
-            landed = restore_inlined_plugins(stage, root)
-            fix_profiles(root, landed)
-            ok_dsh = ok_dsh or bool(landed)
     else:
         ok_dsh = restore_dsh(stage, root, alpha=alpha,
                              include_ssh=bool(man and man.get("includeSshKey") is True))
@@ -1580,9 +1714,6 @@ def main():
             restore_env(stage, root, workdir)
             if alpha:
                 say("· Alpha 保留会话/设置原字节；旧 web profile/plugin/bundle 已隔离，交由官方 dsh 初始化")
-            else:
-                landed = restore_inlined_plugins(stage, root)
-                fix_profiles(root, landed)
             # 全量也要落快照：.dsh 里的 sessions 等可能只是软链
             restore_pub_snapshot(stage, root)
             # 恢复工作区代码与文件
@@ -1594,10 +1725,16 @@ def main():
     # 无论全量/部分恢复，只要 .dsh 落位了就补建工作区目录：dsh 启动时会按
     # cwd 校验每个会话，工作目录缺失会把恢复的会话从注册表剪掉（文件还在但
     # 界面里消失）。备份只带 .dsh、不带工作目录，这一步必须在 dsh 启动前做。
-    if os.path.isdir(os.path.join(root, ".dsh")):
+    if ok_dsh and os.path.isdir(os.path.join(root, ".dsh")):
+        restore_plugins = scope in ('full', 'plugins') and not alpha
+        if restore_plugins:
+            landed = restore_inlined_plugins(stage, root)
         purge_legacy_symlinks(root)
         ensure_workspace_dirs(root)
-        heal_plugin_links(root)
+        if restore_plugins:
+            fix_profiles(root, landed, man)
+            heal_plugin_links(root)
+            print('RESTORE_PLUGIN_LINKS')
         sync_agents_skills(root)
     # SSH material is restored only after the selected backup scope committed successfully.
     # Legacy archives and backups without explicit consent leave the live .ssh untouched.

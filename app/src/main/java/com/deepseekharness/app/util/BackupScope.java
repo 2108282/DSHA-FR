@@ -129,9 +129,10 @@ public final class BackupScope {
                     ".dsh/sessions", ".dsh/storages", ".dsh/attachments",
                     ".dsh/books", ".dsh/library", ".dsh/documents", ".dsh/sessions-index.json"
             };
-            // 插件数据：profiles 配置、plugin-src 第三方插件源码、plugins 扩展存储
+            // 归档、源码和来源由 backup-prepare.py 按 profile 过滤后从暂存区添加。
             case PLUGINS:  return new String[] {
-                    ".dsh/profiles", ".dsh/plugin-src", ".dsh/plugins", ".dsh/installed-plugins.json"
+                    ".dsh/profiles", ".dsh/plugin-src", ".dsh/plugin-archives", ".dsh/plugin-sources.json",
+                    ".dsh/plugins", ".dsh/installed-plugins.json"
             };
             case SETTINGS: return new String[] { ".dsh/settings.yaml", ".dsh/.env" };
             default:       return new String[0];   // 空 = 整个 .dsh (包含所有上述目录及配置文件)
@@ -146,7 +147,7 @@ public final class BackupScope {
                     "sessions", "storages", "attachments", "books", "library", "documents", "sessions-index.json"
             };
             case PLUGINS:  return new String[] {
-                    "profiles", "plugin-src", "plugins", "installed-plugins.json"
+                    "profiles", "plugin-src", "plugin-archives", "plugin-sources.json", "plugins", "installed-plugins.json"
             };
             case SETTINGS: return new String[] { "settings.yaml", ".env" };
             default:       return new String[0];
