@@ -1,9 +1,10 @@
-/** DSHA 设备能力引导：使用 dsh 0.1.5 的消息工厂与已提交事件判重。 */
+/** DSHA 设备能力引导：使用 DSH 的消息工厂与已提交事件判重。 */
+import { createRequire } from 'node:module';
+
 // 消除 LD_PRELOAD 环境变量泄漏至子进程与宿主 Android nsenter 命令
 if (process.env.LD_PRELOAD) {
   delete process.env.LD_PRELOAD;
 }
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
 export const name = 'dsh-device-shell-guide';
 
 const PROMPT = [
@@ -89,6 +90,8 @@ export function apply(ctx) {
       if (session.snapshotEvents?.().some(isGuide)) guided.add(session);
     }
     if (guided.has(session)) return decision;
+    // 仅备用引导需要消息工厂，使用启动脚本通过 NODE_PATH 提供的 DSH 依赖。
+    const { createUserMessage } = createRequire(import.meta.url)('@deepseek-ai/dsh-llm');
     const guide = createUserMessage({
       content: [{ type: 'text', text: PROMPT }],
       source: { kind: 'plugin', plugin: name, form: 'snapshot', sections: [{ name, text: PROMPT }] },

@@ -89,7 +89,7 @@ Full 的容器完整文件集与 Lite 的显式容器热更载荷分别维护。
 #### 轨道 2：选择本次需要分发的热更文件（面向 Lite 包）
 - **容器文件**：放入 `lite-update/rootfs-overlay/`，保持容器路径 1:1 对应；构建后为包内 `rootfs-overlay/`，确认后复制到 `/data/adb/dsha/rootfs/`。
 - **宿主基础脚本**：始终从 `magisk-module/scripts/` 打包全部七个脚本，用户确认后覆盖 `/data/adb/dsha/scripts/`；基础脚本不是 `lite-update/scripts/` 中的可选载荷。
-- **当前容器载荷**包含 `root/.dsh/dsha-lan-proxy.js` 和 `root/dsh-mobile-lite/` 下的 Mobile Lite `1.0.15` 更新，含私有 TypeScript 解析库。占位文件不打包。
+- **当前容器载荷**包含 `root/.dsh/dsha-lan-proxy.js`、`root/dsha-device-shell-guide/` 下的设备指南 `0.1.20` 和 `root/dsh-mobile-lite/` 下的 Mobile Lite `1.0.15` 更新，含私有 TypeScript 解析库。占位文件不打包。
 - **历史边界**为 `patches/` 与 `magisk-module/patches/` 仅供审计，Lite 不扫描或执行这些历史补丁。插件内部的 `patches/` 由插件按需调用。
 
 ---
@@ -123,4 +123,4 @@ Full 的容器完整文件集与 Lite 的显式容器热更载荷分别维护。
 1. **`dsha_ksu_native_lite` (`dsha_ksu_native_lite.zip`)**：模块入口、全部七个基础脚本与 `lite-update/rootfs-overlay/` 中显式选择的容器载荷；
 2. **`dsha_ksu_native_full` (`dsha_ksu_native_full.zip`)**：全内置完整刷机包。
 
-当前模块版本为 `0.3.0-rc.1-u1`，`versionCode=167`。Full 共享 overlay 将移动插件更新为 Mobile Lite `1.0.15`，在插件目录内提供按需加载的私有 TypeScript 解析库。设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐。该工作流上传 GitHub Actions 构建产物。联合发版由 `dsha-for-root.x` 分支管理，见 [BUILD.md](./BUILD.md)。
+当前模块版本为 `0.3.0-rc.1-u1`，`versionCode=167`。Full 共享 overlay 将移动插件更新为 Mobile Lite `1.0.15`，在插件目录内提供按需加载的私有 TypeScript 解析库。Full 和 Lite 同步设备指南 `0.1.20`。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐。该工作流上传 GitHub Actions 构建产物。联合发版由 `dsha-for-root.x` 分支管理，见 [BUILD.md](./BUILD.md)。

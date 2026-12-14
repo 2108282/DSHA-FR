@@ -1,6 +1,8 @@
 # Lite 热更新载荷
 
-当前容器更新包含局域网代理和 Mobile Lite。
+当前容器更新包含设备指南、局域网代理和 Mobile Lite。
+
+- `/root/dsha-device-shell-guide/` 更新到 `0.1.20`。只有备用引导需要创建消息时，才从启动脚本设置的 `NODE_PATH` 加载 DSH 自带的 `@deepseek-ai/dsh-llm`。无需单独安装依赖。
 
 - `/root/.dsh/dsha-lan-proxy.js` 修复同一浏览器在 3081 反复登记的问题。安装后将「局域网访问」关闭再打开一次，刷新远端页面。代理在内存中按浏览器保存登录，重启代理后可能需要重新输入局域网 Token。更换 Token 时旧连接和旧登录均失效。
 - `/root/dsh-mobile-lite/` 从 1.0.14 更新为 1.0.15。插件自带 TypeScript 6.0.3，开启输入法保护时才加载。解析库缺失或损坏时仍可侧滑。此更新保留旧备份和插件启用状态，不添加全局 TypeScript。

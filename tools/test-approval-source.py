@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -14,19 +15,46 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ApprovalSourceTest(unittest.TestCase):
+    def test_guide_uses_node_path_only_for_fallback(self):
+        probe = r'''
+import assert from 'node:assert/strict';
+import { apply, name } from './lib/index.js';
+let step, prompt;
+apply({
+  inject(keys, fn) {
+    if (keys.includes('systemPrompt') && !process.env.NODE_PATH) {
+      fn({systemPrompt: {section(value) { prompt = value; }}, effect: setup => setup()});
+    }
+  },
+  on(key, fn) { if (key === 'agent/pre-step') step = fn; },
+});
+const decision = {kind: 'enter', messages: [{}]};
+const result = await step({agent: {session: {}}, step: 1}, () => decision);
+if (!process.env.NODE_PATH) {
+  assert.equal(prompt.name, 'dsh:device-shell-guide');
+  assert.equal(result, decision);
+} else {
+  assert.equal(result.messages.length, 2);
+  assert.equal(result.messages[0].source.plugin, name);
+  assert.equal(result.messages[0].role, 'user');
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / 'runtime/@deepseek-ai/dsh-llm'
+            package.mkdir(parents=True)
+            (package / 'index.js').write_text("exports.createUserMessage = data => ({...data, role: 'user'});")
+            for tree in (ROOT, ROOT / 'lite-update'):
+                for path in ('', str(Path(tmp) / 'runtime')):
+                    subprocess.run(['node', '--input-type=module', '-e', probe], check=True,
+                                   cwd=tree / 'rootfs-overlay/root/dsha-device-shell-guide',
+                                   env=dict(os.environ, NODE_PATH=path))
+
     def test_plugin_resolves_request_local_root_and_child_labels(self):
         plugin = ROOT / 'rootfs-overlay/root/dsha-device-shell-guide/lib/index.js'
         probe = r'''
-const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
+const assert = require('node:assert/strict');
 (async () => {
-  const module = new vm.SourceTextModule(fs.readFileSync(process.argv[1], 'utf8'));
-  await module.link(async () => {
-    const stub = new vm.SyntheticModule(['createUserMessage'], function() {
-      this.setExport('createUserMessage', value => value);
-    });
-    return stub;
-  });
-  await module.evaluate();
+  const plugin = await import(require('node:url').pathToFileURL(process.argv[1]));
   let contributor;
   const roots = new Map(), values = new Map();
   const ctx = {
@@ -39,7 +67,7 @@ const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:a
     },
     on() {},
   };
-  module.namespace.apply(ctx);
+  plugin.apply(ctx);
   const make = id => ({ session: { header: { id }, isOwnSeq: seq => seq === 10 } });
   const main = make('root-A'), child = make('child-A'), nested = make('nested-A'), other = make('root-B');
   for (const agent of [main, child, nested]) roots.set(agent, main);
@@ -74,7 +102,7 @@ const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:a
   assert.equal(Object.keys(contributor.resolve({})).length, 0);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''
-        subprocess.run(['node', '--experimental-vm-modules', '-e', probe, str(plugin)], check=True)
+        subprocess.run(['node', '-e', probe, str(plugin)], check=True)
 
     def test_all_http_clients_preserve_origin_and_command(self):
         paths = [ROOT / 'rootfs-overlay/root/dsh-confirm.sh', ROOT / 'scripts/start.sh',
