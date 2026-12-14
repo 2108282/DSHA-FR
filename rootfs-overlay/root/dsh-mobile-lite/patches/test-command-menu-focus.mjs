@@ -4,7 +4,7 @@ import vm from 'node:vm'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import ts from '/usr/local/lib/node_modules/typescript/lib/typescript.js'
+import ts from '../vendor/typescript/typescript.cjs'
 import {
   applyForHost, statusForHost, restoreForHost, buildPlan, findOne, parse, mobileGate, writeChecked, hash, installationLockPath, run,
   transformCommandMenu, transformRootBinding,

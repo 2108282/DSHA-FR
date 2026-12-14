@@ -4,7 +4,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import ts from '/usr/local/lib/node_modules/typescript/lib/typescript.js'
+import { loadTypeScript } from './typescript.mjs'
+let ts
 
 export const install = '/usr/local/lib/node_modules/@deepseek-ai/dsh'
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -90,6 +91,7 @@ function permissionInjection(text,file){
 
 export function buildPlan(){
   if(plans.length)return plans
+  ts = loadTypeScript()
   plan('dsh-api-session-controller','src/client/sessions/projection-store.ts',projection)
   plan('dsh-api-session-controller','src/client/sessions/manager.ts',manager)
   plan('dsh-api-session-controller','lib/client.js',(text,file)=>manager(projection(text,file),file))

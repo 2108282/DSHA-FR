@@ -129,7 +129,8 @@ bash scripts/build-module.sh full
 ```
 * 产物：`dist/dsha_ksu_native_full.zip`；
 * 特性：自动检测本地 `rootfs.tar.gz`（若无则自动拉取基准底包），调用 `dynamic-rootfs-merge.sh` 将 `rootfs-overlay/` 深度熔铸入底包。
-* 本次同步：共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包对齐移动端 `1.0.14`、设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单，修复旧 overlay 在合成时回退这些组件的问题。Full 继续应用共享 overlay，发布前仍须核对合成结果与来源。
+* Full 共享 overlay 将基准底包中的 Mobile Lite `1.0.14` 更新为 `1.0.15`。同步 `rootfs-overlay/root/dsh-mobile-lite/` 时保留 `vendor/typescript/` 中的私有解析库、许可与第三方声明。可在插件目录运行 `npm run test:distribution` 验证离线安装、缺失降级与恢复。全局 TypeScript 仍由精简规则排除，Lite 热更载荷不变。
+* 设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单保持与基准底包对齐。发布前仍须核对合成结果与来源。
 * 权限处理：合成归档逐路径保留原底包 uid/gid/mode；ZIP 外层 overlay 附带权限清单，安装时恢复特殊权限位。Full 包不运行额外的内容验收器。
 * Full 直接使用基准底包中的 DSH `0.3.0-rc.1` 和 smooth-stream `0.12.4`，已移除旧插件覆盖层；Full 包构建不运行全包内容校验器。
 

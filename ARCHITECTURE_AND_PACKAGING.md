@@ -123,4 +123,4 @@ Full 的容器完整文件集与 Lite 的显式容器热更载荷分别维护。
 1. **`dsha_ksu_native_lite` (`dsha_ksu_native_lite.zip`)**：模块入口、全部七个基础脚本与 `lite-update/rootfs-overlay/` 中显式选择的容器载荷；
 2. **`dsha_ksu_native_full` (`dsha_ksu_native_full.zip`)**：全内置完整刷机包。
 
-当前模块版本为 `0.3.0-rc.1-u1`，`versionCode=167`。本次 Full 共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包同步移动端 `1.0.14`、设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单，修复旧 overlay 合成时的组件回退。该工作流上传 GitHub Actions 构建产物；联合发版由 `dsha-for-root.x` 分支管理，见 [BUILD.md](./BUILD.md)。
+当前模块版本为 `0.3.0-rc.1-u1`，`versionCode=167`。Full 共享 overlay 将移动插件更新为 Mobile Lite `1.0.15`，在插件目录内提供按需加载的私有 TypeScript 解析库。设备指南 `0.1.19`、`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐。该工作流上传 GitHub Actions 构建产物。联合发版由 `dsha-for-root.x` 分支管理，见 [BUILD.md](./BUILD.md)。

@@ -1,5 +1,13 @@
 # dsh-mobile-lite 宿主补丁
 
+## 1.0.15 私有 TypeScript 运行库
+
+`vendor/typescript/typescript.cjs` 来自 [Microsoft TypeScript 6.0.3 官方 npm 包](https://registry.npmjs.org/typescript/-/typescript-6.0.3.tgz) 的 `lib/typescript.js`。文件内容保持原样，扩展名改为 `.cjs`，以便在 ESM 插件中按 CommonJS 读取。随包保留 [Apache-2.0 许可证](../vendor/typescript/LICENSE.txt)和[第三方声明](../vendor/typescript/ThirdPartyNoticeText.txt)。不包含 `tsc`、`tsserver` 或类型声明库。开发时重新编译才需要独立的 `tsc`。
+
+`patches/typescript.mjs` 在显式开启保护时校验并加载私有运行库，成功后在当前模块内复用。加载失败可在补齐插件文件后重试。设置查询与关闭操作通过已应用的格式 2 记录核对三个目标和原始备份的 SHA-256，无需重新生成代码。旧手动记录需要先显式验证迁移。命令行生成候选和手动应用补丁也会按需使用同一运行库。
+
+更新运行库时先核对官方包的 `dist.integrity`，同步替换上述三个文件，更新加载器中的版本与 SHA-256、`devDependencies` 及本文。执行 `npm run test:distribution` 检查实际打包内容、解析器缺失与损坏、模拟侧滑、开关重试及无解析器恢复。
+
 ## 历史会话与菜单输入法保护（1.0.14 手动设置开关）
 
 在已有「设置 → Mobile Lite」中打开“启用输入法保护”后，`src/index.ts` 的受认证操作接口使用当前 `profileContext.installAnchor` 确定 DSH 安装根目录，并使用 `clientModules.clientPath('@deepseek-ai/dsh-client-ui-conversation')` 锁定实际发布的 conversation bundle。没有按 DSH 版本字符串白名单放行；准入依据是下述精确 AST 形状、唯一目标和当前 bundle 路径一致。关闭开关校验后恢复原始备份，操作后均需刷新页面。开关作用于整个 DSH 安装，同一安装的多个 profile 共用磁盘补丁。
@@ -88,7 +96,7 @@ node patches/command-menu-focus.mjs --restore
 
 ## 应用与回退
 
-脚本当前适配这台 Android 容器的安装布局：DSH 位于 `/usr/local/lib/node_modules/@deepseek-ai/dsh`，TypeScript 位于 `/usr/local/lib/node_modules/typescript`。其他安装路径需先调整脚本中的路径；不要直接跨版本应用。
+此历史重连脚本使用容器内的 `/usr/local/lib/node_modules/@deepseek-ai/dsh` 和插件私有的 TypeScript。其他宿主安装路径需先调整脚本中的路径，请勿跨版本应用。
 
 在插件目录执行：
 

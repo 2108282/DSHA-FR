@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({ id: "dsh-mobile-lite", factory: (require) => {
-const __DSH_MOBILE_LITE_VERSION__ = "1.0.14";
+const __DSH_MOBILE_LITE_VERSION__ = "1.0.15";
 var __modules = {};
 __modules["effects/phone-chrome.js"] = function (require, module, exports) {
 "use strict";

@@ -3,7 +3,7 @@
 // React, Android IME, or browser selection behavior is claimed by this suite.
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
-import ts from '/usr/local/lib/node_modules/typescript/lib/typescript.js'
+import ts from '../vendor/typescript/typescript.cjs'
 import { buildPlan, findOne, parse, transformCommandMenu } from './command-menu-focus.mjs'
 
 let checks = 0

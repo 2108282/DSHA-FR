@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
-import ts from '/usr/local/lib/node_modules/typescript/lib/typescript.js'
+import ts from '../vendor/typescript/typescript.cjs'
 import * as patcher from './command-menu-focus.mjs'
 
 let checks = 0

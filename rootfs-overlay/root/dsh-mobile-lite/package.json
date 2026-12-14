@@ -1,6 +1,6 @@
 {
   "name": "dsh-mobile-lite",
-  "version": "1.0.14",
+  "version": "1.0.15",
   "description": "极简轻量版 DSH 移动端适配插件：输入框/性能用量优化 + 左右侧边栏滑动手势",
   "type": "module",
   "main": "lib/index.js",
@@ -21,6 +21,10 @@
     "src",
     "cordis.patch.yml",
     "README.md",
+    "vendor/typescript/typescript.cjs",
+    "vendor/typescript/LICENSE.txt",
+    "vendor/typescript/ThirdPartyNoticeText.txt",
+    "patches/typescript.mjs",
     "patches/README.md",
     "patches/reconnect-display.mjs",
     "patches/test-reconnect.mjs",
@@ -30,7 +34,8 @@
     "patches/test-editor-root-focus.mjs"
   ],
   "scripts": {
-    "build": "node /usr/local/lib/node_modules/typescript/bin/tsc -p tsconfig.json && node /usr/local/lib/node_modules/typescript/bin/tsc -p tsconfig.client.json && node scripts/build-client.mjs",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.client.json && node scripts/build-client.mjs",
+    "test:distribution": "node scripts/test-distribution.mjs",
     "test:reconnect": "node patches/test-reconnect.mjs",
     "test:command-menu": "node patches/test-command-menu-focus.mjs && node patches/test-focus-settings.mjs",
     "test:editor-root": "node patches/test-editor-root-focus.mjs",
@@ -50,6 +55,9 @@
         "@deepseek-ai/dsh-client-ui-settings"
       ]
     }
+  },
+  "devDependencies": {
+    "typescript": "6.0.3"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",

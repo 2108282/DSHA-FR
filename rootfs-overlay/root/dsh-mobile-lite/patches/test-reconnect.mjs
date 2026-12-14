@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import vm from 'node:vm'
-import ts from '/usr/local/lib/node_modules/typescript/lib/typescript.js'
+import ts from '../vendor/typescript/typescript.cjs'
 import { buildPlan, readingKeys } from './reconnect-display.mjs'
 const plans = buildPlan()
 let checks = 0

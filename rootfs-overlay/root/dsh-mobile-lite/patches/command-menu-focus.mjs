@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import ts from '/usr/local/lib/node_modules/typescript/lib/typescript.js'
+import { loadTypeScript } from './typescript.mjs'
 
 // Manual CLI default only. Settings actions resolve the live DSH installation
 // from profileContext.installAnchor and never gates on a version string.
@@ -41,6 +41,7 @@ export function atomicWriteChecked(target, content, expected) {
 export const writeChecked = atomicWriteChecked
 
 export function parse(text, file) {
+  const ts = loadTypeScript()
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true,
     file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.JS)
   if (source.parseDiagnostics.length) throw new Error(`Syntax error: ${file}`)
@@ -48,6 +49,7 @@ export function parse(text, file) {
 }
 
 export function findOne(root, predicate) {
+  const ts = loadTypeScript()
   const matches = []
   const visit = node => { if (predicate(node)) matches.push(node); ts.forEachChild(node, visit) }
   visit(root)
@@ -57,6 +59,7 @@ export function findOne(root, predicate) {
 
 export function transformCommandMenu(text, file) {
   if (text.includes(marker)) throw new Error(`Already patched without a matching deployment record: ${file}`)
+  const ts = loadTypeScript()
   const source = parse(text, file)
   const js = file.endsWith('.js')
   const toggle = findOne(source, node => ts.isVariableDeclaration(node) && node.name.getText(source) === 'onToggleCommandMenu')
@@ -132,6 +135,7 @@ export function transformCommandMenu(text, file) {
 export function transformRootBinding(text, file) {
   const rootMarker = 'dsh-mobile-lite: editor-root-focus'
   if (text.includes(rootMarker)) throw new Error(`Already patched root binding: ${file}`)
+  const ts = loadTypeScript()
   const source = parse(text, file)
   const owner = findOne(source, node => ts.isFunctionDeclaration(node)
     && node.name?.getText(source) === 'ComposerContentEditable')
@@ -470,7 +474,9 @@ function apply(context, record) {
 
 function runLocked(mode, context) {
   if (![undefined, '--apply', '--restore'].includes(mode)) throw new Error('Use no arguments, --apply, or --restore')
-  if (mode !== undefined) importLegacyDeployment(context)
+  // Validating an unowned legacy record requires replaying the AST transform.
+  // Only explicit activation may import it, never a status read or a restore.
+  if (mode === '--apply') importLegacyDeployment(context)
   const record = readManifest(context)
   if (mode === undefined) {
     const plans = buildPlan(context)
@@ -497,20 +503,36 @@ export function run(mode, options = {}) {
 /** Called only by an explicit settings action. Paths come from DSH's live registry. */
 export function applyForHost(options) {
   const context = resolveHostContext(options)
+  loadTypeScript() // Fail before creating state, acquiring the lock or writing backups.
   fs.mkdirSync(context.stateDir, { recursive: true })
   return withLock(context, () => runLocked('--apply', context))
 }
 
-/** Read-only: opening settings must never deploy or create backup/state files. */
+/** Read-only, including after a restart with an applied patch. The recorded
+ * hashes cover the exact AST output and its original, without loading TS. */
 export function statusForHost(options) {
   const context = resolveHostContext(options)
   const current = relatives.map(relative => fs.readFileSync(path.join(context.packageRoot, relative), 'utf8'))
   if (current.every((text, index) => !hasPatchMarker(text, relatives[index]))) {
     return { state: 'disabled', enabled: false, message: '未注入输入法保护。打开开关后应用。' }
   }
-  const plans = buildPlan(context)
-  if (!plans.every(plan => hash(plan.current) === hash(plan.result))) {
-    throw new Error('Focus protection is incomplete or differs from the recorded transform')
+  const record = readManifest(context)
+  if (!record && fs.existsSync(manifestPath({ stateDir: context.legacyStateDir }))) {
+    return { state: 'failed', enabled: null, retryEnabled: true,
+      message: '检测到旧版输入法保护记录。请点击“重试生效”验证并迁移备份，然后即可关闭保护。' }
+  }
+  if (record?.format !== 2 || record.state !== 'applied') {
+    throw new Error('输入法保护缺少完整的部署记录，已停止操作。')
+  }
+  for (const [index, entry] of record.files.entries()) {
+    const text = current[index]
+    const complete = entry.relative.endsWith('.js')
+      ? text.includes(marker) && text.includes(rootMarker)
+      : hasPatchMarker(text, entry.relative)
+    if (!complete || hash(text) !== entry.after
+      || hash(fs.readFileSync(backupPath(context, record, entry))) !== entry.before) {
+      throw new Error(`输入法保护文件或备份与部署记录不一致，已停止操作。${entry.relative}`)
+    }
   }
   return { state: 'active', enabled: true, message: '输入法保护已注入宿主。' }
 }
@@ -521,6 +543,7 @@ export function restoreForHost(options) {
   fs.mkdirSync(context.stateDir, { recursive: true })
   return withLock(context, () => {
     const status = statusForHost(options)
+    if (status.enabled === null) throw new Error(status.message)
     if (!status.enabled) return { state: 'disabled', changed: false, message: status.message }
     return runLocked('--restore', context)
   })
