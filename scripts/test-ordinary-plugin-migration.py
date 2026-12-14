@@ -304,6 +304,7 @@ timeout() { shift; "$@"; }
             payload = project / "lite-update/rootfs-overlay/root/dsh-mobile-lite"
             expected.update(str(p.relative_to(project / "lite-update")) for p in
                             payload.rglob("*") if p.is_file() and p.name != ".gitkeep")
+            expected.add("rootfs-overlay/root/.dsh/dsha-lan-proxy.js")
             self.assertEqual(expected, files)
             self.assertEqual(7, len([name for name in files if name.startswith("scripts/")]))
             self.assertFalse(any(name.startswith("patches/") or name == "rootfs.tar.gz" for name in files))
@@ -345,6 +346,8 @@ timeout() { shift; "$@"; }
         self.assertIn("已跳过基础脚本覆盖", output)
         self.assertFalse((data / "scripts").exists())
         self.assertEqual("existing backup", sentinel.read_text())
+        self.assertEqual((ASSETS / 'dsha-lan-proxy.js').read_bytes(),
+                         (data / 'rootfs/root/.dsh/dsha-lan-proxy.js').read_bytes())
         self.assertEqual("1.0.15", json.loads((mobile / "package.json").read_text())["version"])
         for name in ("lib/index.js", "lib/client.js", "cordis.patch.yml", "patches/command-menu-focus.mjs",
                      "patches/typescript.mjs", "vendor/typescript/typescript.cjs",

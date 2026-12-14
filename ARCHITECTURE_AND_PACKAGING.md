@@ -32,7 +32,7 @@ dsh-magisk 分支仓库根目录
 │       ├── lan-proxy.sh              # 局域网代理
 │       ├── idle-freezer.sh           # 闲置休眠控制
 │       └── block-guard.sh            # 块设备隔离控制
-├── lite-update/                      # Lite 容器热更，目前只更新 Mobile Lite
+├── lite-update/                      # Lite 容器热更，载荷清单见 lite-update/README.md
 │   ├── scripts/                      # 占位目录，不作为基础脚本打包来源
 │   └── rootfs-overlay/               # 手工选择需要热更的容器文件，保持 1:1 路径
 ├── rootfs-overlay/                   # 👈 【Full底包直接装入层】：1:1 反射式动态镜像层
@@ -89,7 +89,7 @@ Full 的容器完整文件集与 Lite 的显式容器热更载荷分别维护。
 #### 轨道 2：选择本次需要分发的热更文件（面向 Lite 包）
 - **容器文件**：放入 `lite-update/rootfs-overlay/`，保持容器路径 1:1 对应；构建后为包内 `rootfs-overlay/`，确认后复制到 `/data/adb/dsha/rootfs/`。
 - **宿主基础脚本**：始终从 `magisk-module/scripts/` 打包全部七个脚本，用户确认后覆盖 `/data/adb/dsha/scripts/`；基础脚本不是 `lite-update/scripts/` 中的可选载荷。
-- **当前容器载荷**仅含 `root/dsh-mobile-lite/` 下的 Mobile Lite `1.0.15` 更新，含私有 TypeScript 解析库。占位文件不打包。
+- **当前容器载荷**包含 `root/.dsh/dsha-lan-proxy.js` 和 `root/dsh-mobile-lite/` 下的 Mobile Lite `1.0.15` 更新，含私有 TypeScript 解析库。占位文件不打包。
 - **历史边界**为 `patches/` 与 `magisk-module/patches/` 仅供审计，Lite 不扫描或执行这些历史补丁。插件内部的 `patches/` 由插件按需调用。
 
 ---
@@ -101,7 +101,7 @@ Full 的容器完整文件集与 Lite 的显式容器热更载荷分别维护。
 1. **容器文件更新**：仅当包内存在 `rootfs-overlay/` 载荷时，询问是否应用；音量 + 复制选定文件到已有 rootfs，音量 - 或 15 秒超时跳过。
 2. **基础控制脚本更新**：独立询问是否覆盖；音量 + 将包内七个基础脚本覆盖到 `/data/adb/dsha/scripts/` 并设为 755，音量 - 或 15 秒超时跳过。
 
-只更新 Mobile Lite 时，第 1 步按音量 +，第 2 步按音量 -。Lite 不含 rootfs，应用更新前需已有 Full 环境。
+只更新容器文件时，第 1 步按音量 +，第 2 步按音量 -。Lite 不含 rootfs，应用更新前需已有 Full 环境。
 
 ---
 
