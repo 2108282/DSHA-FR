@@ -138,6 +138,8 @@ def make_overlay(directory: Path) -> None:
     for rel in (
         "root/dsh-mobile-lite/package.json",
         "root/dsha-device-shell-guide/package.json",
+        "root/dsh-quickchat-gesture/package.json",
+        "root/dsh-quickchat-gesture/lib/client.js",
         "root/.dsh/plugin-lifecycle.py",
         "root/.dsh/plugin-manager.py",
         "root/.dsh/register-builtin-plugins.py",
@@ -202,6 +204,9 @@ def inspect_state(root: Path) -> dict:
     expected_deps = {name: "link:/root/" + entity_path(root, name).relative_to(root / "root").as_posix()
                      for name in BUILTINS}
     expected_links = {name: "/root/" + entity_path(root, name).relative_to(root / "root").as_posix() for name in BUILTINS}
+    gesture = root / "root/dsh-quickchat-gesture"
+    assert json.loads((gesture / "package.json").read_text())["version"] == "1.0.2"
+    assert (gesture / "lib/client.js").read_bytes() == (WORKTREE / "rootfs-overlay/root/dsh-quickchat-gesture/lib/client.js").read_bytes()
     assert state["smooth_entity"] == {"exists": True, "version": "0.12.2"}, state
     assert state["profile_dependencies"] == expected_deps, state
     assert state["profile_bundles"] == list(OFFICIAL + BUILTINS), state

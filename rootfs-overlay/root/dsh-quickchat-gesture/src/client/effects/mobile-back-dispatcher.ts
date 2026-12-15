@@ -213,7 +213,6 @@ export function triggerMobileBack(ctx?: ClientContext): true | 'none' {
 
   if (pluginPanel || hasGlobalPanel) {
     // 【关键修复点】：优先检测是否处于插件的二级/下级页面！
-    // 
     // 下级页面判定特征：
     // a) 官方插件详情页 (BundleDetail / ItemDetail / RowDetail)：[data-plugin-detail]、[data-plugin-item-detail]、[data-plugin-row-detail]
     // b) 更多实验性插件页：header[class*="moreHead"]

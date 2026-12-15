@@ -307,6 +307,8 @@ timeout() { shift; "$@"; }
             expected.add("rootfs-overlay/root/.dsh/dsha-lan-proxy.js")
             for name in ("lib/index.js", "package.json", "cordis.patch.yml"):
                 expected.add("rootfs-overlay/root/dsha-device-shell-guide/" + name)
+            for name in ("lib/index.js", "lib/client.js", "lib/types/index.d.ts", "package.json", "cordis.patch.yml", "README.md"):
+                expected.add("rootfs-overlay/root/dsh-quickchat-gesture/" + name)
             self.assertEqual(expected, files)
             self.assertEqual(7, len([name for name in files if name.startswith("scripts/")]))
             self.assertFalse(any(name.startswith("patches/") or name == "rootfs.tar.gz" for name in files))
@@ -354,6 +356,11 @@ timeout() { shift; "$@"; }
             guide = Path("root/dsha-device-shell-guide") / name
             self.assertEqual((REPO / "rootfs-overlay" / guide).read_bytes(),
                              (data / "rootfs" / guide).read_bytes(), name)
+        gesture = Path("root/dsh-quickchat-gesture")
+        self.assertEqual("1.0.2", json.loads((data / "rootfs" / gesture / "package.json").read_text())["version"])
+        for name in ("lib/index.js", "lib/client.js", "lib/types/index.d.ts", "package.json", "cordis.patch.yml", "README.md"):
+            self.assertEqual((REPO / "rootfs-overlay" / gesture / name).read_bytes(),
+                             (data / "rootfs" / gesture / name).read_bytes(), name)
         self.assertEqual("1.0.15", json.loads((mobile / "package.json").read_text())["version"])
         for name in ("lib/index.js", "lib/client.js", "cordis.patch.yml", "patches/command-menu-focus.mjs",
                      "patches/typescript.mjs", "vendor/typescript/typescript.cjs",

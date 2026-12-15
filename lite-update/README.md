@@ -1,6 +1,8 @@
 # Lite 热更新载荷
 
-当前容器更新包含设备指南、局域网代理和 Mobile Lite。
+当前容器更新包含 QuickChat Gesture、设备指南、局域网代理和 Mobile Lite。
+
+- `/root/dsh-quickchat-gesture/` 更新到 `1.0.2`，配合新版 APK，在收起抽屉时暂停连接重试，回到前台时立即请求重连。
 
 - `/root/dsha-device-shell-guide/` 更新到 `0.1.20`。只有备用引导需要创建消息时，才从启动脚本设置的 `NODE_PATH` 加载 DSH 自带的 `@deepseek-ai/dsh-llm`。无需单独安装依赖。
 
