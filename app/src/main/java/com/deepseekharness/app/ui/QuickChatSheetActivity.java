@@ -125,12 +125,68 @@ public class QuickChatSheetActivity extends AppCompatActivity {
     private static WebView sRemoteWebView = null;
     public static boolean sIsRemoteActive = false;
 
-    private static final String SCRIPT_NOTIFY_FOREGROUND =
-            "window.dispatchEvent(new Event('dsha:foreground'));";
-    private static final String SCRIPT_NOTIFY_BACKGROUND =
-            "window.dispatchEvent(new Event('dsha:background'));";
+    // 两种抽屉各持有一个实例，随静态 WebView 缓存保留；所有操作都在主线程进行。
+    static final class SheetWebLifecycle {
+        private static final String BACKGROUND =
+                "if (window.__dshaQuickChatBackground !== true) {"
+                + "window.__dshaQuickChatBackground = true;"
+                + "window.dispatchEvent(new Event('dsha:background'));}";
+        private static final String FOREGROUND =
+                "if (window.__dshaQuickChatBackground !== false) {"
+                + "window.__dshaQuickChatBackground = false;"
+                + "window.dispatchEvent(new Event('dsha:foreground'));}";
+
+        private WebView foreground;
+
+        static void installTransport(WebView view, HarnessController controller) {
+            if (!androidx.webkit.WebViewFeature.isFeatureSupported(
+                    androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) return;
+            String script = controller.readAsset("web-integration/quickchat-transport.js");
+            if (!script.isEmpty()) {
+                androidx.webkit.WebViewCompat.addDocumentStartJavaScript(
+                        view, script, java.util.Collections.singleton("*"));
+            }
+        }
+
+        // 导航会更换 window。按回调发生时的实际槽位补发，不能依赖发起导航时的状态。
+        void syncPage(WebView view) {
+            view.evaluateJavascript(view == foreground ? FOREGROUND : BACKGROUND, null);
+        }
+
+        void setForeground(WebView next) {
+            if (foreground == next) return;
+            WebView previous = foreground;
+            foreground = next;
+            if (previous != null) {
+                syncPage(previous);
+                previous.onPause();
+            }
+            if (next != null) {
+                next.onResume();
+                next.resumeTimers();
+                syncPage(next);
+            }
+        }
+
+        void switchSlot(WebView next) {
+            // onCreate 重绑缓存时，等待 onResume 再唤醒选中的页面。
+            if (foreground != null) setForeground(next);
+        }
+
+        static void detach(WebView view, ViewGroup container, Context owner) {
+            if (view == null) return;
+            if (container != null && view.getParent() == container) container.removeView(view);
+            if (view.getContext() instanceof MutableContextWrapper) {
+                MutableContextWrapper wrapper = (MutableContextWrapper) view.getContext();
+                if (wrapper.getBaseContext() == owner) wrapper.setBaseContext(owner.getApplicationContext());
+            }
+        }
+    }
+
+    private static final SheetWebLifecycle sWebLifecycle = new SheetWebLifecycle();
 
     private static boolean sLocalWebLoaded = false;
+    private static boolean sInitialLoadTimedOut;
     private static boolean sRemoteWebLoaded = false;
     private static long sLoadedGeneration = -1;
     private static int sLoadedPort = 0;
@@ -1149,7 +1205,31 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         rightGroup.setGravity(Gravity.CENTER_VERTICAL);
 
         // [⓪ 🔄 刷新鉴权并进入DSH按钮]
-        btnRefresh = createHeaderIconButton(ICON_REFRESH, textColor, "重新获取Token并刷新进入DSH");
+        btnRefresh = createHeaderIconButton(ICON_REFRESH, textColor, "刷新页面（长按重新获取Token）");
+        btnRefresh.setOnLongClickListener(v -> {
+            if (fileViewerContainer != null && fileViewerContainer.getVisibility() == View.VISIBLE) {
+                closeFileViewer();
+            }
+            if (errorHint != null) {
+                errorHint.setVisibility(View.GONE);
+            }
+            if (sIsRemoteActive) {
+                // 长按保留原有远端强制刷新：使用配置中带完整 Token 的权威 URL。
+                String activeUrl = ConfigStore.get(this).getActiveRemoteDshUrl();
+                if (activeUrl == null || activeUrl.isEmpty()) {
+                    ToastHelper.makeText(this, "未开启任何远端连接", Toast.LENGTH_SHORT).show();
+                    return true;
+                }
+                if (progressBar != null) progressBar.setVisibility(View.VISIBLE);
+                ToastHelper.makeText(this, "正在重新连接远端 DSH...", Toast.LENGTH_SHORT).show();
+                ensureRemoteWebViewLoaded(activeUrl, true);
+            } else {
+                // 长按保留原有本地强制刷新：重新获取最新鉴权 Token。
+                ToastHelper.makeText(this, "正在重新获取凭据并刷新本机 DSH...", Toast.LENGTH_SHORT).show();
+                forceReloadWithLatestToken();
+            }
+            return true;
+        });
         btnRefresh.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
             btnRefresh.animate().rotationBy(360f).setDuration(600)
@@ -1160,25 +1240,10 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             if (errorHint != null) {
                 errorHint.setVisibility(View.GONE);
             }
-            if (sIsRemoteActive) {
-                // 远端模式刷新：直接使用配置中带完整 Token 的权威 URL 重新载入，如同浏览器重新打开书签，彻底根除 401 登录卡片与死锁
-                String activeUrl = ConfigStore.get(this).getActiveRemoteDshUrl();
-                if (activeUrl == null || activeUrl.isEmpty()) {
-                    ToastHelper.makeText(this, "未开启任何远端连接", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                if (progressBar != null) progressBar.setVisibility(View.VISIBLE);
-                ToastHelper.makeText(this, "正在重新连接远端 DSH...", Toast.LENGTH_SHORT).show();
-                ensureRemoteWebViewLoaded(activeUrl);
-                if (sRemoteWebView != null) {
-                    sLoadedRemoteUrl = activeUrl;
-                    sRemoteWebLoaded = false;
-                    sRemoteWebView.loadUrl(activeUrl);
-                }
-            } else {
-                // 本地模式刷新：重新获取Token并刷新
-                ToastHelper.makeText(this, "正在重新获取凭据并刷新本机 DSH...", Toast.LENGTH_SHORT).show();
-                forceReloadWithLatestToken();
+            WebView activeWeb = sCachedWebView;
+            if (activeWeb != null) {
+                ToastHelper.makeText(this, "正在刷新当前页面...", Toast.LENGTH_SHORT).show();
+                activeWeb.reload();
             }
         });
         rightGroup.addView(btnRefresh);
@@ -1802,6 +1867,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         DshaWebView web = new DshaWebView(contextWrapper);
         WebSettings ws = web.getSettings();
         ws.setJavaScriptEnabled(true);
+        QuickChatSheetActivity.SheetWebLifecycle.installTransport(web, controller);
         ws.setDomStorageEnabled(true);
         ws.setDatabaseEnabled(true);
         ws.setSupportMultipleWindows(false);
@@ -1892,23 +1958,13 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         microphonePermission.cancel();
         if (sLocalWebView != null) {
             sLocalWebView.setVisibility(sIsRemoteActive ? View.GONE : View.VISIBLE);
-            if (!sIsRemoteActive) {
-                sLocalWebView.onResume();
-                sLocalWebView.resumeTimers();
-            } else {
-                sLocalWebView.onPause();
-            }
         }
         if (sRemoteWebView != null) {
             sRemoteWebView.setVisibility(sIsRemoteActive ? View.VISIBLE : View.GONE);
-            if (sIsRemoteActive) {
-                sRemoteWebView.onResume();
-                sRemoteWebView.resumeTimers();
-            } else {
-                sRemoteWebView.onPause();
-            }
         }
-        sCachedWebView = getActiveWebView();
+        // getActiveWebView() 也可能指向仍在后台保活的纯净版，经典版只管理自己的槽位。
+        sCachedWebView = sIsRemoteActive ? sRemoteWebView : sLocalWebView;
+        sWebLifecycle.switchSlot(sCachedWebView);
         if (sCachedWebView != null) {
             mountWebViewToContainer(sCachedWebView);
             sCachedWebView.bringToFront();
@@ -1929,7 +1985,8 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             }
         }
         if (btnRefresh != null) {
-            btnRefresh.setContentDescription(sIsRemoteActive ? "重新连接远端DSH" : "重新获取Token并刷新进入DSH");
+            btnRefresh.setContentDescription(sIsRemoteActive
+                    ? "刷新页面（长按重新连接远端 DSH）" : "刷新页面（长按重新获取本机 Token）");
         }
         updateHeaderTitleText();
     }
@@ -2004,9 +2061,9 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             // 本地已有有效网页时直接复用，否则重新获取鉴权 URL。
             String localUrl = sLocalWebView != null ? sLocalWebView.getUrl() : null;
             boolean hasValidUrl = localUrl != null && !localUrl.isEmpty() && !"about:blank".equals(localUrl);
-            if (!hasValidUrl) {
+            if (!hasValidUrl && (sInitialLoadTimedOut || sLocalWebLoaded)) {
                 forceReloadWithLatestToken();
-            } else {
+            } else if (hasValidUrl) {
                 sLocalWebLoaded = true;
                 if (progressBar != null) progressBar.setVisibility(View.GONE);
             }
@@ -2015,6 +2072,10 @@ public class QuickChatSheetActivity extends AppCompatActivity {
     }
 
     private void ensureRemoteWebViewLoaded(String remoteUrl) {
+        ensureRemoteWebViewLoaded(remoteUrl, false);
+    }
+
+    private void ensureRemoteWebViewLoaded(String remoteUrl, boolean force) {
         if (sRemoteWebView == null) {
             sRemoteWebView = createConfiguredWebView();
         } else if (sRemoteWebView.getContext() instanceof MutableContextWrapper) {
@@ -2026,7 +2087,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         sRemoteWebView.addJavascriptInterface(new NativeBridgeInterface(), "DshaNativeBridge");
         String curUrl = sRemoteWebView.getUrl();
         boolean isBlank = curUrl == null || curUrl.isEmpty() || "about:blank".equals(curUrl);
-        if (remoteUrl != null && (!remoteUrl.equals(sLoadedRemoteUrl) || !sRemoteWebLoaded || isBlank)) {
+        if (remoteUrl != null && (force || !remoteUrl.equals(sLoadedRemoteUrl) || (sRemoteWebLoaded && isBlank))) {
             sLoadedRemoteUrl = remoteUrl;
             sRemoteWebLoaded = false;
             if (progressBar != null) progressBar.setVisibility(View.VISIBLE);
@@ -2081,13 +2142,16 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                             sLoadedGeneration = controller.getWebGeneration();
                         }
                         runOnUiThread(() -> {
-                            if (sLocalWebView != null && !isFinishing() && !isDestroyed()) {
+                            if (sLocalWebView != null && sCurrentInstance == this && !isFinishing() && !isDestroyed()) {
                                 sLocalWebView.loadUrl(readyUrl);
+                            } else {
+                                sInitialLoadTimedOut = true;
                             }
                         });
-                        break;
+                        return;
                     }
                 }
+                runOnUiThread(() -> sInitialLoadTimedOut = true);
             }, "sheet-wait-auth").start();
         }
     }
@@ -2100,6 +2164,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
 
         // 核心规范：无论远端是否配置生效，打开 Quick 抽屉时始终默认进入本机端！
         // 远端连接完全由用户在抽屉内主动点击顶栏切换按钮时按需切入
+        sWebLifecycle.setForeground(null);
         sIsRemoteActive = false;
 
         // 1. 本机槽位
@@ -2125,11 +2190,9 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             // 用户在配置中完全关闭了远端，才彻底释放
             sRemoteWebView.stopLoading();
             sRemoteWebView.loadUrl("about:blank");
-            sRemoteWebView.onPause();
             sLoadedRemoteUrl = "";
             sRemoteWebLoaded = false;
         } else if (sRemoteWebView != null) {
-            sRemoteWebView.onPause();
             // 远端槽位复用时也同样重新绑定当前存活 Activity 的 Context 与 Clients
             if (sRemoteWebView.getContext() instanceof MutableContextWrapper) {
                 ((MutableContextWrapper) sRemoteWebView.getContext()).setBaseContext(this);
@@ -2887,16 +2950,6 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         refreshImmersiveTheme(this);
     }
 
-    /** 恢复本地服务、WebView 渲染与定时器，不动网页连接。 */
-    private void resumeCachedWebView() {
-        if (controller != null && controller.isFrozen()) {
-            controller.resumeIfFrozen("快捷抽屉拉出");
-        }
-        if (sCachedWebView == null) return;
-        sCachedWebView.onResume();
-        sCachedWebView.resumeTimers();
-    }
-
     /** 从底部顺滑滑入展开（屏幕外静默就绪，绝不闪屏变形） */
     private void animateIn() {
         isDismissing = false;
@@ -2944,7 +2997,8 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                     .setListener(new AnimatorListenerAdapter() {
                         @Override
                         public void onAnimationEnd(Animator animation) {
-                            moveTaskToBack(true);
+                            if (!isDismissing || sCurrentInstance != QuickChatSheetActivity.this) return;
+                            if (!moveTaskToBack(true)) animateIn();
                             overridePendingTransition(0, 0);
                             isDismissing = false;
                         }
@@ -3051,6 +3105,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
+                if (view == sLocalWebView) sInitialLoadTimedOut = false;
                 microphonePermission.navigating(view);
                 injectTransparentBackground(view);
             }
@@ -3058,6 +3113,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             @Override
             public void onPageCommitVisible(WebView view, String url) {
                 super.onPageCommitVisible(view, url);
+                sWebLifecycle.syncPage(view);
                 injectTransparentBackground(view);
                 if (view == sRemoteWebView) {
                     sRemoteWebLoaded = true;
@@ -3093,6 +3149,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                sWebLifecycle.syncPage(view);
                 if (view == sRemoteWebView) {
                     sRemoteWebLoaded = true;
                 } else {
@@ -3324,10 +3381,13 @@ public class QuickChatSheetActivity extends AppCompatActivity {
 
     @Override
     protected void onResume() {
-        sCurrentInstance = this;
         super.onResume();
+        if (isFinishing()) return;
+        sCurrentInstance = this;
         isDismissing = false;
-        resumeCachedWebView();
+        if (controller != null && controller.isFrozen()) {
+            controller.resumeIfFrozen("快捷抽屉拉出");
+        }
         if (sheetCard != null) {
             // 若卡片当前处于屏幕外（平移距离大于 0 或不可见），可靠执行进场动画恢复显示
             if (sheetCard.getTranslationY() > 0 || sheetCard.getVisibility() != View.VISIBLE) {
@@ -3369,7 +3429,6 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                 if (sRemoteWebView != null) {
                     sRemoteWebView.stopLoading();
                     sRemoteWebView.loadUrl("about:blank");
-                    sRemoteWebView.onPause();
                     sLoadedRemoteUrl = "";
                     sRemoteWebLoaded = false;
                 }
@@ -3378,10 +3437,9 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             if (sIsRemoteActive) {
                 String curRemoteUrl = sRemoteWebView != null ? sRemoteWebView.getUrl() : null;
                 boolean isRemoteBlank = curRemoteUrl == null || curRemoteUrl.isEmpty() || "about:blank".equals(curRemoteUrl);
-                if (!activeRemoteUrl.equals(sLoadedRemoteUrl) || !sRemoteWebLoaded || isRemoteBlank) {
+                if (!activeRemoteUrl.equals(sLoadedRemoteUrl) || (sRemoteWebLoaded && isRemoteBlank)) {
                     ensureRemoteWebViewLoaded(activeRemoteUrl);
                     updateWebViewSlotVisibility();
-                    return;
                 }
             } else {
                 long currentGen = controller != null ? controller.getWebGeneration() : -1;
@@ -3389,16 +3447,13 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                 String curUrl = sLocalWebView != null ? sLocalWebView.getUrl() : null;
                 boolean isLocalDsh = curUrl != null && (curUrl.contains("://127.0.0.1:") || curUrl.contains("://localhost:"));
 
-                // 核心重加载防卡死：仅当服务真正重启、完全脱离本地服务或此前未成功载入时才触发重载；
-                // 只要 WebView 已在正常显示本地网页，绝对不重新刷新，彻底消除白屏与卡顿！
-                if (!sLocalWebLoaded || serviceRestarted || !isLocalDsh) {
+                // 首次加载或用户刷新尚未完成时，恢复 Activity 不应再发起一次加载。
+                boolean initialPageMissing = sInitialLoadTimedOut && (curUrl == null || curUrl.isEmpty());
+                if (serviceRestarted || initialPageMissing || (sLocalWebLoaded && !isLocalDsh)) {
                     forceReloadWithLatestToken();
-                    return;
                 }
             }
-
-            // 一次实际的 Activity 恢复只通知一次。前端仅在确认断开时重连。
-            if (sCachedWebView != null) sCachedWebView.evaluateJavascript(SCRIPT_NOTIFY_FOREGROUND, null);
+            sWebLifecycle.setForeground(sCachedWebView);
         }
     }
 
@@ -4689,22 +4744,8 @@ public class QuickChatSheetActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
+        if (sCurrentInstance == this) sWebLifecycle.setForeground(null);
         super.onPause();
-        
-        // 通知可见性订阅者，并按 Android 生命周期暂停 WebView；不主动伪造网络断线。
-        if (sCachedWebView != null) {
-            sCachedWebView.evaluateJavascript(SCRIPT_NOTIFY_BACKGROUND, null);
-            sCachedWebView.onPause();
-        }
-    }
-
-    @Override
-    protected void onStop() {
-        super.onStop();
-        
-        if (sCachedWebView != null) {
-            sCachedWebView.onPause();
-        }
     }
 
     // =========================================================================
@@ -5164,6 +5205,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         if (sCurrentInstance == this) {
+            sWebLifecycle.setForeground(null);
             sCurrentInstance = null;
         }
         
@@ -5173,15 +5215,8 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         if (keyboardLayoutListener != null && getWindow() != null && getWindow().getDecorView() != null) {
             getWindow().getDecorView().getViewTreeObserver().removeOnGlobalLayoutListener(keyboardLayoutListener);
         }
-        if (sLocalWebView != null && sLocalWebView.getContext() instanceof MutableContextWrapper) {
-            ((MutableContextWrapper) sLocalWebView.getContext()).setBaseContext(getApplicationContext());
-        }
-        if (sRemoteWebView != null && sRemoteWebView.getContext() instanceof MutableContextWrapper) {
-            ((MutableContextWrapper) sRemoteWebView.getContext()).setBaseContext(getApplicationContext());
-        }
+        SheetWebLifecycle.detach(sLocalWebView, webContainer, this);
+        SheetWebLifecycle.detach(sRemoteWebView, webContainer, this);
         super.onDestroy();
-        if (sCachedWebView != null && sCachedWebView.getParent() == webContainer) {
-            webContainer.removeView(sCachedWebView);
-        }
     }
 }
