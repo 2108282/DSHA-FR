@@ -42,7 +42,7 @@ public final class BackupManager {
     }
 
     public static String backupToExternal(Context ctx, HarnessController c) {
-        return backup(ctx, c, BackupScope.FULL, false, false);
+        return backupToExternal(ctx, c, BackupScope.FULL, false, false);
     }
 
     public static String backupToExternal(Context ctx, HarnessController c, int scope) {
@@ -54,6 +54,21 @@ public final class BackupManager {
     }
 
     public static String backupToExternal(Context ctx, HarnessController c, int scope, boolean includeApiKey, boolean includeSshKey) {
+        BackupResult result = backupWithResult(ctx, c, scope, includeApiKey, includeSshKey);
+        return result == null ? null : result.path;
+    }
+
+    public static final class BackupResult {
+        public final String path;
+        public final boolean remoteLoginUnfiltered;
+
+        private BackupResult(String path, String output) {
+            this.path = path;
+            this.remoteLoginUnfiltered = output.contains("DSHA_REMOTE_LOGIN_UNFILTERED");
+        }
+    }
+
+    public static BackupResult backupWithResult(Context ctx, HarnessController c, int scope, boolean includeApiKey, boolean includeSshKey) {
         if (scope != BackupScope.FULL && scope != BackupScope.SESSIONS
                 && scope != BackupScope.SETTINGS && scope != BackupScope.PLUGINS
                 && scope != BackupScope.TOOLS) {
@@ -64,7 +79,7 @@ public final class BackupManager {
 
     // ==================== 备份 ====================
 
-    private static String backup(Context ctx, HarnessController c, int scope, boolean includeApiKey, boolean includeSshKey) {
+    private static BackupResult backup(Context ctx, HarnessController c, int scope, boolean includeApiKey, boolean includeSshKey) {
         synchronized (BACKUP_LOCK) {
             lastError = "";
             boolean cleanupNeeded = false;
@@ -76,10 +91,7 @@ public final class BackupManager {
                 boolean isKsu = "ksu_chroot".equals(c.proot().runtime().id());
                 // 1. rootfs 内打包 + 验证条目数并直接就地输出
                 String dshVersion = c.proot().execAndRead("dsh --version 2>/dev/null || true", 3000);
-                String prepare = BackupScope.includesPluginSrc(scope) ? c.readAsset("backup-prepare.py") : "";
-                if (prepare == null || (BackupScope.includesPluginSrc(scope) && prepare.isEmpty())) {
-                    throw new java.io.IOException("缺少插件备份脚本");
-                }
+                String prepare = BackupScope.includesPluginSrc(scope) ? backupScript(c, "backup-prepare.py") : "";
                 String script = buildTarScript(scope, includeApiKey, c.config().getApiKey(), includeSshKey, dshVersion, prepare);
                 cleanupNeeded = true;
                 String out = c.proot().execChecked(script);
@@ -99,7 +111,7 @@ public final class BackupManager {
                         lastError = "备份导出验证失败：/sdcard/Download/DSHA 里未生成有效备份";
                         return null;
                     }
-                    return target.getAbsolutePath();
+                    return new BackupResult(target.getAbsolutePath(), out);
                 }
 
                 File tmp = new File(c.proot().getRootfsDir(), "root/.dsha-backup.tar.gz");
@@ -117,7 +129,7 @@ public final class BackupManager {
                     lastError = "导出后验证失败：Download/DSHA 里没有找到有效备份文件";
                     return null;
                 }
-                return path;
+                return new BackupResult(path, out);
             } catch (Exception e) {
                 lastError = classifyError(e);
                 return null;
@@ -156,6 +168,17 @@ public final class BackupManager {
             // 清理失败不影响备份结果本身，仅记录，不覆盖 lastError
             android.util.Log.w("DSHA", "备份临时文件清理失败: " + SensitiveData.redact(String.valueOf(e)));
         }
+    }
+
+    // 备份从 stdin 执行，恢复也只注入一个脚本。共用同一份过滤规则，不从恢复目录加载代码。
+    private static String backupScript(HarnessController c, String asset) throws java.io.IOException {
+        String script = c.readAsset(asset);
+        String helper = c.readAsset("backup_credentials.py");
+        String marker = "from backup_credentials import stage_credentials";
+        if (script == null || !script.contains(marker) || helper == null || helper.trim().isEmpty()) {
+            throw new java.io.IOException("缺少备份或远程登录过滤脚本");
+        }
+        return script.replace(marker, helper);
     }
 
     private static String coreVersion(String output) {
@@ -371,6 +394,10 @@ public final class BackupManager {
               .append(prepare).append("\nDSHA_PREPARE_PLUGINS\n");
         }
         sb.append("tar -czf .dsha-backup.tar.gz --exclude='.ssh/askpass.sh' --exclude='.ssh/dsha-ssh.py' ");
+        if (scope == BackupScope.FULL) {
+            // 只让暂存区的 ./.dsh/.credentials.yaml 入包，排除原件和原子写入的临时副本。
+            sb.append("--anchored --exclude=.dsh/.credentials.yaml --exclude='.dsh/.credentials.yaml.*' --no-anchored ");
+        }
         if (plugins) {
             // 从原目录排除历史副本，当前插件由独立暂存目录下的 ./.dsh 提供。
             sb.append("--anchored --exclude=.dsh/plugin-archives --exclude=.dsh/plugin-src ")
@@ -427,6 +454,12 @@ public final class BackupManager {
         if (msg.contains("EMPTY")) return "打包产物为空（磁盘可能已满）";
         if (msg.contains("NOTHING_TO_PACK")) return "这个范围里没有可备份的内容（比如还没有对话）";
         return tail(msg);
+    }
+
+    private static void checkRestoreCommit(String out) throws java.io.IOException {
+        if (out != null && out.contains("RESTORE_DSH_NOT_COMMITTED")) {
+            throw new java.io.IOException("全量恢复未完成，请查看恢复报告。\n" + tail(out));
+        }
     }
 
     private static String tail(String s) {
@@ -539,8 +572,7 @@ public final class BackupManager {
                 out.flush();
             }
 
-            String script = c.readAsset("restore-merge.py");
-            if (script == null || script.isEmpty()) throw new java.io.IOException("restore-merge.py 缺失");
+            String script = backupScript(c, "restore-merge.py");
             String b64 = android.util.Base64.encodeToString(script.getBytes(java.nio.charset.StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
             String prepareCmd = "set -e; mkdir -p /root; "
                     + "printf '%s' '" + b64 + "' | base64 -d > /root/.dsha-restore-merge.py; "
@@ -558,6 +590,7 @@ public final class BackupManager {
                     + "rm -f /sdcard/Download/DSHA/.dsha-restore-stage.tar.gz; "
                     + "python3 /root/.dsha-restore-merge.py --stage /root/.dsha-restore-stage --root /root --workdir " + ShellQuote.arg(wd) + scopeArg + " 2>&1";
             String out = c.proot().execChecked(runCmd);
+            checkRestoreCommit(out);
 
             // 恢复后的原生环境自愈与软链修补
             String healScript = c.readAsset("dsha-plugin-heal.sh");
@@ -623,8 +656,7 @@ public final class BackupManager {
         if (!c.proot().ensureBundledPython()) {
             throw new java.io.IOException("无法安装内置 Python3（restore-merge.py 需要）");
         }
-        String script = c.readAsset("restore-merge.py");
-        if (script == null || script.isEmpty()) throw new java.io.IOException("restore-merge.py 缺失");
+        String script = backupScript(c, "restore-merge.py");
         File sf = new File(rootDir, "root/.dsha-restore-merge.py");
         Compat.write(sf, script.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         String workdir = c.config().getWorkdir();
@@ -638,6 +670,7 @@ public final class BackupManager {
                 240_000);
 
         // 4. 验证恢复结果
+        checkRestoreCommit(out);
         File dsh = new File(rootDir, "root/.dsh");
         boolean committed = out != null && out.contains("RESTORE_DSH_COMMITTED");
         boolean ok = out != null && (out.contains("RESTORE_OK") || out.contains("RESTORE_PARTIAL"));

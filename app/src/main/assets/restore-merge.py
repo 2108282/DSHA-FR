@@ -26,6 +26,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from backup_credentials import stage_credentials
 
 TS = time.strftime("%Y%m%d-%H%M%S")
 GLOBAL_NM = (
@@ -319,6 +320,8 @@ def _copy_candidate_to_parent(src, root, alpha=False):
         tmp = os.path.join(root, "%s-%d" % (name, suffix))
     try:
         shutil.copytree(src, tmp, symlinks=True)
+        # 旧包可能带远程登录。只合入目标设备的授权，失败时保留整份原目录。
+        stage_credentials(tmp, os.path.join(root, '.dsh'), restoring=True)
         quarantine = _quarantine_alpha_profile_tree(tmp, root) if alpha else None
         validate_dsh_candidate(tmp)
         return tmp, quarantine
@@ -535,6 +538,8 @@ def restore_pub_snapshot(stage, root, only=None):
     except OSError:
         return False
     for name in names:
+        if name == ".credentials.yaml" or name.startswith(".credentials.yaml."):
+            continue  # 公开快照不能覆盖已过滤的私有凭据库。
         if only and name not in only:
             continue
         src = os.path.join(src_dir, name)
@@ -1777,6 +1782,8 @@ def main():
     if restore_committed:
         print("RESTORE_DSH_COMMITTED")
     if not ok_dsh:
+        if scope == "full":
+            print("RESTORE_DSH_NOT_COMMITTED")
         # Keep the historical result token for callers; the separate
         # RESTORE_DSH_COMMITTED marker above tells the host whether it is safe
         # to rotate local credentials or run post-restore migration.

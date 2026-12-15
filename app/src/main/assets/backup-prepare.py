@@ -24,6 +24,7 @@ import shutil
 import sys
 import tarfile
 import time
+from backup_credentials import stage_credentials
 
 # 路径可配：不然测「磁盘满 / 权限被拒时会不会留下半个备份」只能拿真实环境试，
 # 而这个脚本会在 /root 下写清单和内联插件源码，试一次就污染一次
@@ -195,6 +196,11 @@ def snapshot_plugins(stage):
     snapshot = manifest['pluginSnapshot'] = {}
     dest = os.path.join(stage, '.dsh')
     os.makedirs(dest, mode=0o700)
+    if manifest['scope'] == 'full':
+        status = stage_credentials(dest, DSH_HOME, restoring=False)
+        manifest['remoteLoginFilter'] = status or 'absent'
+        if status == 'unfiltered':
+            print('DSHA_REMOTE_LOGIN_UNFILTERED')
     sources = read_object(os.path.join(DSH_HOME, 'plugin-sources.json'))
     selected = {}
     copied = {}

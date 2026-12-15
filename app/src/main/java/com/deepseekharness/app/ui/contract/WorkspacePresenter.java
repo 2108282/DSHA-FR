@@ -338,10 +338,11 @@ public class WorkspacePresenter implements WorkspaceActions {
         AlertDialog progress = showLoadingDialog("备份中", "正在打包所选数据并校验…");
 
         new Thread(() -> {
-            String path = BackupManager.backupToExternal(context, controller, scope, includeApiKey, includeSshKey);
+            BackupManager.BackupResult result = BackupManager.backupWithResult(
+                    context, controller, scope, includeApiKey, includeSshKey);
             mainHandler.post(() -> {
                 progress.dismiss();
-                if (path == null) {
+                if (result == null) {
                     showActionConfirmDialog(
                             R.drawable.ic_settings_database,
                             "备份失败",
@@ -352,14 +353,17 @@ public class WorkspacePresenter implements WorkspaceActions {
                             null
                     );
                 } else {
-                    String msg = "已备份 " + BackupScope.label(scope)
-                            + (includeApiKey ? "（已包含 API Key）" : "（未包含 API Key）")
+                    String warning = result.remoteLoginUnfiltered
+                            ? "未能过滤远程登录记录，凭据库已原样备份。备份包可能包含局域网登录凭证，请妥善保管，勿分享。\n\n"
+                            : "";
+                    String msg = warning + "已备份 " + BackupScope.label(scope)
+                            + (includeApiKey ? "（已包含 API Key）" : "（未单独备份 API Key）")
                             + (includeSshKey ? "（已包含 SSH 密钥配置）" : "")
-                            + "\n\n保存位置：\n" + path
+                            + "\n\n保存位置：\n" + result.path
                             + "\n\n归档已通过条目数与大小完整性校验。";
                     showActionConfirmDialog(
                             R.drawable.ic_check_circle,
-                            "备份成功（已校验）",
+                            result.remoteLoginUnfiltered ? "备份完成（有提醒）" : "备份成功（已校验）",
                             msg,
                             null,
                             "完成",

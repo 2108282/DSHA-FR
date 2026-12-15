@@ -20,6 +20,7 @@ import time
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                       "..", "app", "src", "main", "assets", "restore-merge.py")
+sys.path.insert(0, os.path.dirname(SCRIPT))
 SPEC = importlib.util.spec_from_file_location("restore_merge", SCRIPT)
 rm = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(rm)
