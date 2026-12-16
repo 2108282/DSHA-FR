@@ -1,7 +1,7 @@
 id=dscts
 name=DSHA CTS Redirect
-version=0.3.0-rc.1-u1
-versionCode=163
+version=0.3.0-rc.1-u2
+versionCode=164
 description=把圈定即搜处理者重定向到 DSHA 快捷抽屉
 minApiVersion=101
 targetApiVersion=101
