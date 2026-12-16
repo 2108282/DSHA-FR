@@ -2,7 +2,7 @@
 
 本文档面向 DSHA (KernelSU / Magisk 原生 Linux chroot 极速运行时) 开发者与 CI 自动化流水线，明确规定代码提交规范、本地打包流程、以及 GitHub Actions（`.yml` 工作流）的发版机制。
 
-当前模块版本为 `0.3.0-rc.1-u1`，`versionCode=167`。基准 `rootfs.tar.gz` 约 673.06 MiB。Lite 保留七个基础控制脚本，热更 Mobile Lite `1.0.15` 和 3081 原生局域网登录适配，不含 rootfs。配套 APK 为 `0.3.0-rc.1-u1`（`versionCode=163`）。
+当前模块版本为 `0.3.0-rc.1-u2`，`versionCode=168`。基准 `rootfs.tar.gz` 约 673.06 MiB。Lite 保留七个基础控制脚本，热更 Mobile Lite `1.0.15` 和 3081 原生局域网登录适配，不含 rootfs。配套 APK 为 `0.3.0-rc.1-u2`（`versionCode=164`）。
 
 ---
 
@@ -150,14 +150,14 @@ bash scripts/package-all.sh
 
 1. **发布常规正式版本（产出 APK + Full + Lite 三大件）**：
    ```bash
-   git tag 0.3.0-rc.1-u1
-   git push origin 0.3.0-rc.1-u1
+   git tag 0.3.0-rc.1-u2
+   git push origin 0.3.0-rc.1-u2
    ```
    👉 触发 `package-all.yml`，自动构建三大交付物并同步发布至 Release。
 
 2. **发布轻量补丁版本（产出 APK + Lite 两件套）**：
    ```bash
-   git tag 0.3.0-rc.1-u1-lite
-   git push origin 0.3.0-rc.1-u1-lite
+   git tag 0.3.0-rc.1-u2-lite
+   git push origin 0.3.0-rc.1-u2-lite
    ```
    👉 触发 `package-lite.yml`，仅构建 APK + Lite 模块，绝不编译 Full 包。
