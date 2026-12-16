@@ -1,0 +1,14 @@
+# Matching overrides assert the old package name; they cannot rename a provider.
+# Disable only the official runtime glue and insert our Host-only deployment glue.
+# WebServer, Connection, credentials, Remote pages and all Client rows stay native.
+- id: web-runtime
+  disabled: true
+- insert:
+    - id: dsha-lan-runtime
+      name: /root/.dsh/dsha-lan-runtime.js
+      inject: [webStartup]
+      config:
+        publicUrl: !!js ctx.webStartup.publicUrl
+        surfaceContext: true
+        openBrowser: !!js ctx.webStartup.openBrowser
+        printUrl: true

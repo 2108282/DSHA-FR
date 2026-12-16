@@ -41,6 +41,18 @@ if [ "$MODE" = "--lite" ] || [ "$MODE" = "lite" ]; then
         fi
     done
 
+    # 跨容器/宿主的协同文件由声明式清单选择，不在安装器硬编码业务文件名。
+    coordinated="$ROOT_DIR/lite-update/coordinated-update.list"
+    if [ -f "$coordinated" ]; then
+        while IFS= read -r entry || [ -n "$entry" ]; do
+            case "$entry" in ''|\#*) continue ;; esac
+            case "$entry" in scripts/*|rootfs-overlay/*) ;; *) echo "无效协同更新路径: $entry" >&2; exit 1 ;; esac
+            case "/$entry/" in */../*|*/./*|*//*) echo "不安全协同更新路径: $entry" >&2; exit 1 ;; esac
+            [ -f "$STAGE_LITE/$entry" ] || [ -L "$STAGE_LITE/$entry" ] || { echo "缺少协同更新载荷: $entry" >&2; exit 1; }
+        done < "$coordinated"
+        cp -f "$coordinated" "$STAGE_LITE/coordinated-update.list"
+    fi
+
     cd "$STAGE_LITE"
     chmod +x customize.sh service.sh action.sh uninstall.sh
     if [ -d scripts ]; then

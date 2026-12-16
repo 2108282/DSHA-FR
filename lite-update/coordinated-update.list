@@ -1,0 +1,8 @@
+rootfs-overlay/root/.dsh/dsha-lan-proxy.js
+rootfs-overlay/root/.dsh/dsha-lan-config.js
+rootfs-overlay/root/.dsh/dsha-lan-runtime.js
+rootfs-overlay/root/.dsh/dsha-lan.patch.yml
+scripts/start.sh
+scripts/stop.sh
+scripts/status.sh
+scripts/lan-proxy.sh

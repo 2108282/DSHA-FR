@@ -1,17 +1,18 @@
 # Lite 热更新载荷
 
-当前容器更新包含 QuickChat Gesture、设备指南、局域网代理和 Mobile Lite。
+当前容器更新包含 QuickChat Gesture、设备指南、原生局域网登录适配和 Mobile Lite。
 
 - `/root/dsh-quickchat-gesture/` 更新到 `1.0.2`，配合新版 APK，在收起抽屉时暂停连接重试，回到前台时立即请求重连。
 
 - `/root/dsha-device-shell-guide/` 更新到 `0.1.20`。只有备用引导需要创建消息时，才从启动脚本设置的 `NODE_PATH` 加载 DSH 自带的 `@deepseek-ai/dsh-llm`。无需单独安装依赖。
 
-- `/root/.dsh/dsha-lan-proxy.js` 修复同一浏览器在 3081 反复登记的问题。安装后将「局域网访问」关闭再打开一次，刷新远端页面。代理在内存中按浏览器保存登录，重启代理后可能需要重新输入局域网 Token。更换 Token 时旧连接和旧登录均失效。
+- `/root/.dsh/dsha-lan-proxy.js` 保持 wildcard 3081 监听，只转发当前 LAN 接口的请求；不再代持登录、生成 LAN Token 或重放 401/403。配套 `dsha-lan-config.js`、`dsha-lan-runtime.js`、`dsha-lan.patch.yml` 提供动态 LAN 地址与原生来源校验，签名 Cookie 和配对继续由 DSH 管理。
 - `/root/dsh-mobile-lite/` 从 1.0.14 更新为 1.0.15。插件自带 TypeScript 6.0.3，开启输入法保护时才加载。解析库缺失或损坏时仍可侧滑。此更新保留旧备份和插件启用状态，不添加全局 TypeScript。
 
 以后需要发布新的容器热更新时，显式放入本目录：
 
 - `rootfs-overlay/`：按容器内的相对路径放置需要更新的文件。
 - `scripts/`：保留占位，不作为基础脚本打包来源。基础脚本（start、stop、status、term、lan-proxy、idle-freezer、block-guard）统一来自 `magisk-module/scripts/`，始终全部进入 Lite。
+- `coordinated-update.list`：声明必须容器/基础脚本两侧一起更新的文件。构建验证每项实际存在；安装器按声明选择，不硬编码业务文件名。
 
-只应用本次修复时，第 1 步按音量 + 更新容器文件，第 2 步按音量 - 跳过七个基础脚本。每步超时均默认跳过。更新后重新启动 DSH 服务并刷新 QuickChat。构建忽略 `.gitkeep`，不会自动复制 Full 共享 overlay 或历史现场补丁。
+本次原生 LAN 迁移必须两步均按音量 +。只确认一侧时，协同 LAN 文件保留原版，其他已确认更新照常应用；每步超时默认跳过。装载升级后的 DSH 后，远端打开干净的 `http://手机IP:3081/` 并走原生配对，之后网络/IP 变化不重启主服务。新 IP 可能需要重新配对，旧 QR/Cookie 不承诺跨地址迁移。构建忽略 `.gitkeep`，不会自动复制 Full 共享 overlay 或历史现场补丁。

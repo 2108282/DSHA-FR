@@ -4,41 +4,31 @@
  * 监听 0.0.0.0:3081 -> 转发至 127.0.0.1:3080
  *
  * 核心设计原则（KernelSU / Magisk 通用，零侵入官方核心）：
- * 1. 【双向解耦与安全门禁】：外网仅识别 DSHA 局域网 Token (.lan_token / .bridge_token)，支持 URL/Header/Cookie 三重呈现；
- * 2. 每个浏览器独立使用 DSH 官方登录入口，后端 Cookie 只保存在代理内存中。
- * 3. 转发前清除局域网登录参数，重写 Host 与 Origin。
- * 4. DSH 返回 401 后结束该登录，不自动重新授权或重放请求。
+ * 1. 【原生鉴权】：登录、匿名配对、QR、signedCookie 与 API/WS 权限均由 DSH 管理。
+ * 2. 原样传递浏览器 Host、Origin、path/query、Cookie 和 DSH Set-Cookie，不替换用户身份。
+ * 3. 只清理逐跳与不可信转发头；当前外部地址的来源信任由 DSH 宿主部署适配层校验。
+ * 4. DSH 返回 401/403 时原样透传；超时、断连或错误均不自动授权或重放请求。
  * 5. 【全双工流与 WebSocket 穿透】：完整支持 Terminal、Remote Mux (/api/remote.mux) 及 EventSource 长连接；
- * 6. 更换 Token 时通过 SIGUSR1 断开旧连接并清空所有代理登录。
+ * 6. 保留休眠唤醒与本地 TCP backlog 看门狗；桥 Token 仅用于内部休眠状态通知。
  */
 
 const http = require('http');
 const fs = require('fs');
-const crypto = require('crypto');
+const net = require('net');
+const os = require('os');
 
 const LAN_PORT = parseInt(process.env.LAN_PORT || '3081', 10);
+// 生产使用 wildcard 持续监听；LAN_DYNAMIC=1 按当前 LAN 接口约束每次 HTTP/WS 入站。
+const LAN_HOST = process.env.LAN_HOST || '0.0.0.0';
+const LAN_DYNAMIC = process.env.LAN_DYNAMIC === '1';
+const selectLanAddress = LAN_DYNAMIC ? require('./dsha-lan-config.js').selectLanAddress : null;
 const BACKEND_PORT = parseInt(process.env.DSH_PORT || '3080', 10);
 const BACKEND_HOST = '127.0.0.1';
-const AUTHORITY = `${BACKEND_HOST}:${BACKEND_PORT}`;
-
-const LAN_TOKEN_FILES = [
-  '/root/.dsh/.lan_token',
-  '/data/adb/dsha/rootfs/root/.dsh/.lan_token'
-];
 
 const BRIDGE_TOKEN_FILES = [
   '/root/.dsh/.bridge_token',
   '/data/adb/dsha/rootfs/root/.dsh/.bridge_token'
 ];
-
-const LAUNCH_TOKEN_FILES = [
-  '/root/.dsh/.launch_token',
-  '/data/adb/dsha/rootfs/root/.dsh/.launch_token'
-];
-
-// 活动连接池（用于 Token 变更时主动断开旧会话）
-const activeSockets = new Set();
-let lastKnownToken = null;
 
 // 自动检测与瞬间解冻唤醒后端
 const PID_FILES = [
@@ -126,7 +116,7 @@ function ensureBackendAwake(trigger) {
       // 异步通过 3095 桥通知常驻通知刷新
       const token = getBridgeToken();
       if (token) {
-        http.get(`http://127.0.0.1:3095/app/freeze/state?token=${token}&frozen=0`, (res) => {
+        http.get(`http://127.0.0.1:3095/app/freeze/state?token=${encodeURIComponent(token)}&frozen=0`, (res) => {
           res.resume();
         }).on('error', () => {});
       }
@@ -136,51 +126,7 @@ function ensureBackendAwake(trigger) {
   return false;
 }
 
-// 3081 只向浏览器发放随机句柄。每个句柄对应一次独立的官方登录。
-const SESSION_COOKIE = 'dsha_lan_session';
-const MAX_SESSIONS = 256;
-const sessions = new Map();
-const clearCookies = [SESSION_COOKIE, 'dsha_lan_token', 'dsha_t'].map(name =>
-  `${name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
-
-function trackSocket(socket) {
-  // HTTP keep-alive 上的多个请求共用一条连接，只登记一次关闭回调。
-  if (activeSockets.has(socket)) return;
-  activeSockets.add(socket);
-  socket.once('close', () => activeSockets.delete(socket));
-}
-
-// 恒定时间安全比对
-function safeCompare(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  if (!a || !b) return false;
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-// 动态读取有效 LAN Token（优先读取 lan_token，回退 bridge_token）
-function getCurrentToken() {
-  for (const f of LAN_TOKEN_FILES) {
-    try {
-      // 写入中的空文件不能临时切换到另一种授权。
-      return fs.readFileSync(f, 'utf8').trim();
-    } catch (err) {
-      if (err.code !== 'ENOENT') return '';
-    }
-  }
-  for (const f of BRIDGE_TOKEN_FILES) {
-    try {
-      if (fs.existsSync(f)) {
-        const t = fs.readFileSync(f, 'utf8').trim();
-        if (t) return t;
-      }
-    } catch (e) {}
-  }
-  return '';
-}
-
+// 不回退 LAN/launch Token，不向浏览器或 DSH 业务请求注入桥凭据。
 function getBridgeToken() {
   for (const f of BRIDGE_TOKEN_FILES) {
     try {
@@ -190,272 +136,76 @@ function getBridgeToken() {
       }
     } catch (e) {}
   }
-  return getCurrentToken();
-}
-
-// 解析 Cookie 字符串
-function parseCookies(header) {
-  const cookies = Object.create(null);
-  if (!header) return cookies;
-  const pairs = header.split(';');
-  for (let i = 0; i < pairs.length; i++) {
-    const p = pairs[i].trim();
-    const eq = p.indexOf('=');
-    if (eq > 0) {
-      cookies[p.substring(0, eq).trim()] = p.substring(eq + 1).trim();
-    }
-  }
-  return cookies;
-}
-
-// 提取客户端请求中的 Token
-function extractPresentedToken(req) {
-  try {
-    const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
-    const queryToken = urlObj.searchParams.get('token') || urlObj.searchParams.get('dsha_t');
-    if (queryToken) return { token: queryToken.trim(), source: 'query' };
-  } catch (e) {}
-
-  const headerToken = req.headers['x-dsha-token'] || req.headers['x-token'];
-  if (headerToken && typeof headerToken === 'string') {
-    return { token: headerToken.trim(), source: 'header' };
-  }
-
-  const cookies = parseCookies(req.headers.cookie);
-  const cookieToken = cookies['dsha_lan_token'] || cookies['dsha_t'];
-  if (cookieToken) {
-    return { token: cookieToken.trim(), source: 'cookie' };
-  }
-
-  return { token: '', source: 'none' };
-}
-
-// 仅使用启动管理器提供的登录入口，不读取 DSH 凭据库或运行日志。
-function getLaunchToken() {
-  for (const f of LAUNCH_TOKEN_FILES) {
-    try {
-      if (fs.existsSync(f)) {
-        const t = fs.readFileSync(f, 'utf8').trim();
-        if (t && t.length >= 20) return t;
-      }
-    } catch (e) {}
-  }
   return '';
 }
 
-// 用官方登录入口获取 Cookie，不跟随重定向，不向浏览器转发上游登录响应。
-function openLogin(req, signal) {
-  const token = getLaunchToken();
-  if (!token) throw new Error('DSH 尚未就绪');
-  const started = Date.now();
-  return new Promise((resolve, reject) => {
-    const login = http.get({
-      hostname: BACKEND_HOST, port: BACKEND_PORT,
-      path: '/?token=' + encodeURIComponent(token),
-      headers: { 'user-agent': req.headers['user-agent'] || '' },
-      signal: AbortSignal.any([signal, AbortSignal.timeout(15000)])
-    }, response => {
-      response.resume();
-      const cookie = response.headers['set-cookie']?.find(value => /^dsh-auth-[\w-]+=[^;]+;/.test(value));
-      const seconds = Number(cookie?.match(/;\s*Max-Age=(\d+)/i)?.[1]);
-      if (response.statusCode !== 303 || !Number.isSafeInteger(seconds) || seconds <= 0) {
-        reject(new Error('DSH 登录未完成'));
-        return;
-      }
-      resolve({ cookie: cookie.split(';')[0], expiresAt: started + seconds * 1000 });
-    });
-    login.on('error', reject);
-  });
+const HOP_HEADERS = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+  'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
+
+function connectionTokens(headers) {
+  return String(headers.connection || '').toLowerCase().split(',').map(value => value.trim()).filter(Boolean);
 }
 
-function endSession(session) {
-  sessions.delete(session.id);
-  session.controller.abort();
-  for (const socket of session.upgrades) socket.destroy();
-}
-
-function selectSession(req) {
-  const token = checkTokenChange();
-  if (!token || req.socket.destroyed) return;
-  const presented = extractPresentedToken(req);
-  const id = parseCookies(req.headers.cookie)[SESSION_COOKIE];
-  const previous = sessions.get(id);
-  const explicit = presented.source === 'header' || presented.source === 'query';
-  if (explicit && !safeCompare(token, presented.token)) return;
-  if (previous && previous.expiresAt > Date.now()) return previous;
-  if (previous) endSession(previous);
-  // 旧版明文 Cookie 仅允许在打开首页时迁移一次，后台轮询不能触发新登录。
-  const migrate = !id && presented.source === 'cookie' && req.method === 'GET' &&
-    req.url.split('?')[0] === '/' && safeCompare(token, presented.token);
-  if (!explicit && !migrate) return;
-
-  for (const candidate of sessions.values()) {
-    if (candidate.expiresAt <= Date.now()) endSession(candidate);
+function forwardHeaders(original, upgrade = false) {
+  const headers = { ...original };
+  for (const name of [...connectionTokens(original), ...HOP_HEADERS]) delete headers[name];
+  if (upgrade && original.upgrade) {
+    headers.connection = 'Upgrade';
+    headers.upgrade = original.upgrade;
   }
-  if (sessions.size >= MAX_SESSIONS) throw new Error('登录数量已达上限');
-  const session = { id: crypto.randomBytes(32).toString('base64url'), controller: new AbortController(),
-    expiresAt: Infinity, upgrades: new Set(), login: null };
-  sessions.set(session.id, session);
-  return session;
-}
-
-async function prepare(req) {
-  const session = selectSession(req);
-  if (!session) return;
-  const socket = req.socket;
-  trackSocket(socket);
-  const justWoken = ensureBackendAwake(req.headers.upgrade ? 'WebSocket握手' : 'HTTP请求');
-  const { signal } = session.controller;
-  try {
-    if (justWoken) await new Promise(resolve => setTimeout(resolve, 50));
-    signal.throwIfAborted();
-    if (!session.login) {
-      session.login = await openLogin(req, signal);
-      checkTokenChange();
-      signal.throwIfAborted();
-      if (socket.destroyed) throw new Error('登录期间连接已关闭');
-      session.expiresAt = session.login.expiresAt;
-    }
-    if (session.expiresAt <= Date.now()) throw new Error('登录已失效');
-    const headers = { ...req.headers, host: AUTHORITY, origin: `http://${AUTHORITY}` };
-    const cookies = (headers.cookie || '').split(';').map(pair => pair.trim()).filter(pair =>
-      pair && !/^(?:dsh-auth-|dsh-remote-|(?:dsha_lan_token|dsha_t|dsha_lan_session)\s*=)/.test(pair));
-    headers.cookie = [...cookies, session.login.cookie].join('; ');
-    delete headers['x-token'];
-    delete headers['x-dsha-token'];
-    const bridgeToken = getBridgeToken();
-    if (bridgeToken) headers['x-dsha-token'] = bridgeToken;
-    return { session, headers, path: sanitizeUrlForBackend(req.url) };
-  } catch (err) {
-    endSession(session);
-    throw err;
-  }
-}
-
-function responseHeaders(req, response, session) {
-  const headers = { ...response.headers };
-  const cookies = (headers['set-cookie'] || []).filter(value =>
-    !/^(?:dsh-auth-|dsh-remote-|dsha_lan_token=|dsha_t=|dsha_lan_session=)/.test(value));
-  if (response.statusCode === 401) {
-    endSession(session);
-    cookies.push(...clearCookies);
-  } else if (parseCookies(req.headers.cookie)[SESSION_COOKIE] !== session.id) {
-    const ttl = Math.floor((session.expiresAt - Date.now()) / 1000);
-    cookies.push(...clearCookies.slice(1), `${SESSION_COOKIE}=${session.id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttl}`);
-    headers['cache-control'] = 'no-store';
-  }
-  if (cookies.length) headers['set-cookie'] = cookies;
-  else delete headers['set-cookie'];
   return headers;
 }
 
-// 清洗 URL：彻底剥离发往后端的 token 与 dsha_t 参数，避免 3080 触发错误的 launchToken 比对
-function sanitizeUrlForBackend(rawUrl) {
+function requestHeaders(req, upgrade = false) {
+  const headers = forwardHeaders(req.headers, upgrade);
+  // 不允许客户端通过任意 X-Forwarded-Host/Forwarded 获得 DSH 信任。
+  for (const name of Object.keys(headers)) {
+    if (name === 'forwarded' || name.startsWith('x-forwarded-')) delete headers[name];
+  }
+  return headers;
+}
+
+// 仅检查 authority 语法，绝不替代 DSH 的 Host/Origin 信任判断。
+function validRequest(req) {
+  const host = req.headers.host;
+  if (typeof host !== 'string' || host.length > 260 || !req.url.startsWith('/')) return false;
+  const authorities = req.rawHeaders.filter((value, index) => index % 2 === 0 && value.toLowerCase() === 'host');
+  if (authorities.length !== 1) return false;
+  const match = /^(\[[^\]]+\]|[a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?$/.exec(host);
+  if (!match || (match[2] && (+match[2] < 1 || +match[2] > 65535))) return false;
+  const name = match[1];
+  if (name.startsWith('[')) {
+    if (net.isIP(name.slice(1, -1)) !== 6) return false;
+  } else if (name.length > 253 || !name.replace(/\.$/, '').split('.').every(label =>
+    label.length <= 63 && /^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?$/.test(label))) return false;
+  // 不允许逐跳清理身份/来源安全头：Host 可能被 Node 补成 loopback，
+  // Origin 或 Fetch Metadata 被剥离也会改变原生来源判断。
+  return !connectionTokens(req.headers).some(name => ['host', 'origin', 'cookie', 'sec-fetch-site'].includes(name));
+}
+
+// wildcard 不等于允许 loopback/蜂窝/VPN 入站；换网后无需重启，直接使用当前 LAN IPv4。
+function currentLanRequest(req) {
+  if (!LAN_DYNAMIC) return true; // 兼容旧直接调用；生产管理器必须启用动态边界。
   try {
-    const dummy = new URL(rawUrl || '/', 'http://127.0.0.1');
-    let changed = false;
-    if (dummy.searchParams.has('token')) {
-      dummy.searchParams.delete('token');
-      changed = true;
-    }
-    if (dummy.searchParams.has('dsha_t')) {
-      dummy.searchParams.delete('dsha_t');
-      changed = true;
-    }
-    if (!changed) return rawUrl;
-    const q = dummy.searchParams.toString();
-    return dummy.pathname + (q ? '?' + q : '') + dummy.hash;
-  } catch (e) {
-    return rawUrl;
-  }
+    const address = selectLanAddress(os.networkInterfaces());
+    const local = String(req.socket.localAddress || '').replace(/^::ffff:/i, '');
+    return !!address && req.headers.host === `${address}:${LAN_PORT}` && local === address;
+  } catch { return false; }
 }
 
-// 检查并处理 Token 变更（强杀所有活动长连接）
-function checkTokenChange() {
-  const current = getCurrentToken();
-  if (lastKnownToken === null) {
-    lastKnownToken = current;
-    return current;
-  }
-  if (lastKnownToken !== current) {
-    console.log(`[DSHA LAN Proxy] 检测到 Token 已变更！清除 ${sessions.size} 个登录并断开 ${activeSockets.size} 个存量连接...`);
-    lastKnownToken = current;
-    for (const session of sessions.values()) endSession(session);
-    for (const socket of activeSockets) {
-      try {
-        socket.destroy();
-      } catch (e) {}
-    }
-    activeSockets.clear();
-  }
-  return current;
-}
-
-// 注册 Linux SIGUSR1 信号监听
-process.on('SIGUSR1', () => {
-  console.log('[DSHA LAN Proxy] 收到 SIGUSR1 信号，立即热更 Token 并切断旧长连接');
-  checkTokenChange();
-});
-
-// 友好未授权 HTML（401 解锁卡片）
-function get401Html(reason) {
-  return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>401 - DSHA 局域网访问授权</title>
-<style>
-  * { box-sizing: border-box; }
-  body { margin: 0; padding: 20px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; }
-  .card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 32px; max-width: 440px; width: 100%; box-shadow: 0 10px 25px rgba(0,0,0,0.5); text-align: center; }
-  .icon { font-size: 48px; margin-bottom: 16px; }
-  h2 { margin: 0 0 12px; font-size: 22px; font-weight: 600; color: #38bdf8; }
-  p { margin: 0 0 20px; color: #94a3b8; font-size: 14px; line-height: 1.6; }
-  .desc { background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.2); border-radius: 8px; padding: 10px; margin-bottom: 20px; font-size: 13px; color: #7dd3fc; }
-  .input-group { display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; }
-  input { background: #0f172a; border: 1px solid #475569; border-radius: 8px; padding: 12px 16px; color: #fff; font-size: 15px; outline: none; transition: border-color 0.2s; }
-  input:focus { border-color: #38bdf8; }
-  button { background: #0284c7; color: white; border: none; border-radius: 8px; padding: 12px; font-size: 15px; font-weight: 600; cursor: pointer; transition: background 0.2s; }
-  button:hover { background: #0369a1; }
-  .tip { font-size: 12px; color: #64748b; margin-top: 16px; }
-</style>
-</head>
-<body>
-<div class="card">
-  <div class="icon">🔒</div>
-  <h2>DSHA 局域网访问授权</h2>
-  <div class="desc">${reason || '访问此页面需要提供最新的局域网访问 Token'}</div>
-  <p>请在手机 DSHA 应用首页点击「局域网访问」查看或复制最新 Token，输入解锁访问：</p>
-  <div class="input-group">
-    <input type="password" id="tok" placeholder="输入最新局域网 Token" autofocus />
-    <button onclick="login()">验证并解锁进入</button>
-  </div>
-  <div class="tip">提示：也可直接在浏览器地址栏末尾加上 <code>?token=你的Token</code> 访问。</div>
-</div>
-<script>
-function login() {
-  const v = document.getElementById('tok').value.trim();
-  if (!v) return alert('请输入有效 Token');
-  const u = new URL(window.location.href);
-  u.searchParams.set('token', v);
-  window.location.replace(u.toString());
-}
-document.getElementById('tok').addEventListener('keydown', (e) => { if (e.key === 'Enter') login(); });
-</script>
-</body>
-</html>`;
-}
-
-function sendUnauthorized(req, res, message) {
-  if (res.destroyed) return;
-  const isHtmlRequest = (req.headers.accept || '').includes('text/html') || req.url === '/' || req.url.startsWith('/?');
-  res.writeHead(401, {
-    'Content-Type': isHtmlRequest ? 'text/html; charset=utf-8' : 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store, no-cache, must-revalidate',
-    'Set-Cookie': clearCookies,
+// 只限制获得上游响应头的时间；长流/WS 建立后不设空闲超时，也从不重放。
+function waitForHeaders(request) {
+  let timer;
+  let settled = false;
+  // 上传本身允许背压流式传输；完整送出请求后才开始等待响应头。
+  request.once('finish', () => {
+    if (!settled) timer = setTimeout(() => request.destroy(new Error('DSH response timeout')), 15000);
   });
-  res.end(isHtmlRequest ? get401Html(message) : JSON.stringify({ error: 'Unauthorized', message }));
+  const clear = () => { settled = true; clearTimeout(timer); };
+  request.once('response', clear);
+  request.once('upgrade', clear);
+  request.once('error', clear);
+  request.once('close', clear);
 }
 
 function forwardError(res) {
@@ -465,107 +215,139 @@ function forwardError(res) {
   res.end(`DSHA LAN Proxy: 无法连接本地 DSH 服务 (127.0.0.1:${BACKEND_PORT})，请检查核心服务。`);
 }
 
-// 一个浏览器 Cookie 绑定一个 DSH Peer；同一设备的资源请求和重连复用此登录。
-const server = http.createServer(async (req, res) => {
-  let prepared;
-  try { prepared = await prepare(req); }
-  catch {
-    forwardError(res);
+// DSH 接收真实浏览器凭据；代理不创建 Peer、不持有登录状态、不改写登录响应。
+const server = http.createServer((req, res) => {
+  if (!validRequest(req)) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', connection: 'close' });
+    res.end('DSHA LAN Proxy: Invalid request authority');
+    req.resume();
     return;
   }
-  if (res.destroyed || req.socket.destroyed) return;
-  if (!prepared) {
-    sendUnauthorized(req, res, '局域网访问凭据已失效或尚未提供，请重新登录。');
+  if (!currentLanRequest(req)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', connection: 'close' });
+    res.end('DSHA LAN Proxy: LAN interface unavailable or mismatched');
+    req.resume();
     return;
   }
-
-  const { session, headers, path } = prepared;
-  // 首页登录后先写入句柄再加载页面，确保并发请求携带同一身份，地址栏不保留 Token。
-  if (req.method === 'GET' && req.url.startsWith('/?') && path !== req.url) {
-    res.writeHead(303, responseHeaders(req, { statusCode: 303, headers: {
-      location: path, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer'
-    } }, session));
-    res.end();
-    return;
-  }
-  headers['x-forwarded-for'] = req.socket.remoteAddress || '127.0.0.1';
-  headers['x-forwarded-proto'] = 'http';
-  headers['x-forwarded-host'] = req.headers['host'] || '';
+  ensureBackendAwake('HTTP请求');
+  let response;
   try {
-    const proxyReq = http.request({ hostname: BACKEND_HOST, port: BACKEND_PORT, path, method: req.method, headers }, proxyRes => {
-      if (res.destroyed || session.controller.signal.aborted) {
-        proxyRes.destroy();
-        res.destroy();
-        return;
-      }
-      if (proxyRes.statusCode === 401 && path.split('?')[0] === '/') {
-        proxyRes.resume();
-        endSession(session);
-        sendUnauthorized(req, res, 'DSH 登录已失效，请重新登录。');
-        return;
-      }
-      res.writeHead(proxyRes.statusCode, responseHeaders(req, proxyRes, session));
+    const proxyReq = http.request({ hostname: BACKEND_HOST, port: BACKEND_PORT,
+      path: req.url, method: req.method, headers: requestHeaders(req) }, proxyRes => {
+      response = proxyRes;
+      if (res.destroyed) { proxyRes.destroy(); return; }
+      res.writeHead(proxyRes.statusCode, proxyRes.statusMessage, forwardHeaders(proxyRes.headers));
       proxyRes.on('error', () => res.destroy());
+      proxyRes.on('aborted', () => res.destroy());
       proxyRes.pipe(res);
     });
     proxyReq.on('error', () => forwardError(res));
-    res.once('close', () => { if (!res.writableFinished) proxyReq.destroy(); });
+    waitForHeaders(proxyReq);
+    const abort = () => { proxyReq.destroy(); response?.destroy(); };
+    req.once('aborted', abort);
+    req.once('error', abort);
+    res.once('close', () => { if (!res.writableFinished) abort(); });
     req.pipe(proxyReq);
   } catch { forwardError(res); }
 });
 
-// WebSocket 与 HTTP 使用同一个浏览器会话，重连不会再登记新的 DSH Peer。
-server.on('upgrade', async (req, clientSocket, head) => {
+function writeSocketHeaders(socket, response, upgrade = false) {
+  const headers = forwardHeaders(response.headers, upgrade);
+  if (!upgrade) headers.connection = 'close';
+  const lines = [`HTTP/1.1 ${response.statusCode} ${response.statusMessage || http.STATUS_CODES[response.statusCode] || ''}`];
+  for (const [key, value] of Object.entries(headers)) {
+    for (const item of [].concat(value)) lines.push(`${key}: ${item}`);
+  }
+  socket.write(lines.join('\r\n') + '\r\n\r\n', 'latin1');
+}
+
+// WebSocket 与 HTTP 原样使用同一 browser signedCookie；失败响应保留原生状态/头/正文。
+server.on('upgrade', (req, clientSocket, head) => {
+  let sent = false;
+  let backendSocket;
+  let response;
+  const earlyChunks = [];
+  let earlyBytes = head.length;
   clientSocket.on('error', () => clientSocket.destroy());
   const reject = status => {
+    if (sent) { clientSocket.destroy(); return; }
     if (!clientSocket.destroyed && !clientSocket.writableEnded) {
+      sent = true;
       clientSocket.end(`HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
     }
   };
+  if (!validRequest(req)) return reject(400);
+  if (!currentLanRequest(req)) return reject(403);
+  if (earlyBytes > 65536) return reject(413);
+  ensureBackendAwake('WebSocket握手');
   try {
-    const prepared = await prepare(req);
-    if (!prepared) return reject(401);
-    if (clientSocket.destroyed) return;
-    const { session, headers, path } = prepared;
-    const upgrade = http.request({ hostname: BACKEND_HOST, port: BACKEND_PORT, path, headers, agent: false });
-    clientSocket.once('close', () => upgrade.destroy());
-    upgrade.on('error', () => reject(502));
-    upgrade.on('response', response => {
-      response.resume();
-      if (response.statusCode === 401) endSession(session);
-      reject(response.statusCode);
+    const upgrade = http.request({ hostname: BACKEND_HOST, port: BACKEND_PORT,
+      path: req.url, method: req.method, headers: requestHeaders(req, true), agent: false });
+    clientSocket.once('close', () => {
+      upgrade.destroy();
+      backendSocket?.destroy();
+      response?.destroy();
+      earlyChunks.length = 0;
     });
-    upgrade.on('upgrade', (response, backendSocket, upstreamHead) => {
-      if (clientSocket.destroyed || session.controller.signal.aborted || response.statusCode !== 101) {
-        backendSocket.destroy();
+    // 握手等待期也必须读取 FIN。pause 会让客户端取消无法及时关闭上游。
+    // 仅有界暂存提前到达的帧；101 后按 head/帧顺序接入正常背压管道。
+    const bufferEarly = chunk => {
+      if (sent) return;
+      earlyBytes += chunk.length;
+      if (earlyBytes > 65536) {
+        reject(413);
+        upgrade.destroy();
+      } else earlyChunks.push(chunk);
+    };
+    clientSocket.on('data', bufferEarly);
+    clientSocket.once('end', () => {
+      if (!sent) clientSocket.destroy();
+      else backendSocket?.end();
+    });
+    upgrade.on('error', () => reject(502));
+    waitForHeaders(upgrade);
+    upgrade.on('response', upstream => {
+      response = upstream;
+      if (clientSocket.destroyed) { upstream.destroy(); return; }
+      sent = true;
+      clientSocket.removeListener('data', bufferEarly);
+      earlyChunks.length = 0;
+      writeSocketHeaders(clientSocket, upstream);
+      upstream.on('error', () => clientSocket.destroy());
+      upstream.on('aborted', () => clientSocket.destroy());
+      upstream.pipe(clientSocket);
+    });
+    upgrade.on('upgrade', (upstream, socket, upstreamHead) => {
+      backendSocket = socket;
+      if (clientSocket.destroyed || upstream.statusCode !== 101) {
+        socket.destroy();
         return reject(502);
       }
-      session.upgrades.add(clientSocket);
-      clientSocket.once('close', () => {
-        session.upgrades.delete(clientSocket);
-        backendSocket.destroy();
-      });
-      backendSocket.on('error', () => clientSocket.destroy());
-      backendSocket.once('close', () => clientSocket.end());
-      const lines = ['HTTP/1.1 101 Switching Protocols'];
-      for (const [key, value] of Object.entries(responseHeaders(req, response, session))) {
-        for (const item of [].concat(value)) lines.push(`${key}: ${item}`);
-      }
-      clientSocket.write(lines.join('\r\n') + '\r\n\r\n', 'latin1');
+      clientSocket.pause();
+      clientSocket.removeListener('data', bufferEarly);
+      sent = true;
+      socket.on('error', () => clientSocket.destroy());
+      socket.once('close', () => clientSocket.end());
+      writeSocketHeaders(clientSocket, upstream, true);
       if (upstreamHead.length) clientSocket.write(upstreamHead);
-      if (head.length) backendSocket.write(head);
-      backendSocket.pipe(clientSocket);
+      if (head.length) socket.write(head);
+      for (const chunk of earlyChunks) socket.write(chunk);
+      earlyChunks.length = 0;
+      socket.pipe(clientSocket);
       clientSocket.on('data', () => ensureBackendAwake('WebSocket交互数据帧'));
-      clientSocket.pipe(backendSocket);
+      clientSocket.pipe(socket);
     });
     upgrade.end();
   } catch { reject(502); }
 });
 
-server.listen(LAN_PORT, '0.0.0.0', () => {
-  lastKnownToken = getCurrentToken();
-  console.log(`[DSHA LAN Proxy] 已启动，监听 0.0.0.0:${LAN_PORT}，转发至 127.0.0.1:${BACKEND_PORT}（按浏览器登录）`);
-  console.log(`[DSHA LAN Proxy] 当前鉴权 Token: ${lastKnownToken ? '已加载' : '未设置，拒绝访问'}`);
+// 兼容旧管理器信号，并避免 Node SIGUSR1 默认开启 inspector；凭据生命周期完全由 DSH 管理。
+process.on('SIGUSR1', () => {
+  console.log('[DSHA LAN Proxy] 原生鉴权由 DSH 管理，无代理 Token 或登录状态需要热更');
+});
+
+server.listen(LAN_PORT, LAN_HOST, () => {
+  console.log(`[DSHA LAN Proxy] 已启动，监听 ${LAN_HOST}:${LAN_PORT}，转发至 127.0.0.1:${BACKEND_PORT}（DSH 原生鉴权）`);
 
   // ------------------------------------------------------------
   // 3080 本地内核网络敲门侦测看门狗 (Zero-Overhead TCP Backlog Snooper)
@@ -574,7 +356,6 @@ server.listen(LAN_PORT, '0.0.0.0', () => {
   // 侦测到敲门信号瞬间原地唤醒，浏览器访问 3080 无感透明秒开！
   // 扫描周期按规范设为 1.5s 一次，兼顾秒开响应与零底噪。
   // ------------------------------------------------------------
-  let isBacklogChecking = false;
   const hexPort3080 = ':' + BACKEND_PORT.toString(16).toUpperCase().padStart(4, '0');
 
   function checkBacklogLoop() {

@@ -1,8 +1,8 @@
 #!/system/bin/sh
 # ============================================================
 # DSHA Native - 局域网反向代理守护管理器 (LAN Reverse Proxy Manager)
-# 监听 0.0.0.0:3081 转发至 127.0.0.1:3080
-# 支持操作: start | stop | restart | status | token [new_token]
+# 保持 0.0.0.0:3081 监听，逐请求确认当前 LAN 接口/Host；认证由 DSH 原生负责。
+# 支持操作: start | stop | restart | status；旧 token 操作仅返回退役提示。
 # ============================================================
 
 ACTION="${1:-status}"
@@ -26,23 +26,25 @@ LAN_LOG="$RUN_DIR/lan-proxy.log"
 
 if [ "$IN_CONTAINER" = "0" ]; then
     PROXY_JS="$ROOTFS/root/.dsh/dsha-lan-proxy.js"
-    TOKEN_FILE="$ROOTFS/root/.dsh/.bridge_token"
-    LAN_TOKEN_FILE="$ROOTFS/root/.dsh/.lan_token"
+    CONFIG_JS="$ROOTFS/root/.dsh/dsha-lan-config.js"
+    RUNTIME_JS="$ROOTFS/root/.dsh/dsha-lan-runtime.js"
+    NATIVE_PID_FILE="$ROOTFS/root/.dsh/.lan_native_pid"
 else
     PROXY_JS="/root/.dsh/dsha-lan-proxy.js"
-    TOKEN_FILE="/root/.dsh/.bridge_token"
-    LAN_TOKEN_FILE="/root/.dsh/.lan_token"
+    CONFIG_JS="/root/.dsh/dsha-lan-config.js"
+    RUNTIME_JS="/root/.dsh/dsha-lan-runtime.js"
+    NATIVE_PID_FILE="/root/.dsh/.lan_native_pid"
 fi
+BOUND_HOST_FILE="$RUN_DIR/lan-proxy.host"
 
 mkdir -p "$RUN_DIR" 2>/dev/null || true
 
-get_current_token() {
-    if [ -s "$LAN_TOKEN_FILE" ]; then
-        cat "$LAN_TOKEN_FILE" 2>/dev/null | tr -d " \n\r"
-    elif [ -s "$TOKEN_FILE" ]; then
-        cat "$TOKEN_FILE" 2>/dev/null | tr -d " \n\r"
+get_lan_host() {
+    [ -f "$CONFIG_JS" ] || return 1
+    if [ "$IN_CONTAINER" = "0" ]; then
+        chroot "$ROOTFS" /usr/local/bin/node /root/.dsh/dsha-lan-config.js address
     else
-        echo ""
+        /usr/local/bin/node "$CONFIG_JS" address
     fi
 }
 
@@ -64,9 +66,10 @@ do_status() {
     if is_running; then
         PID=$(cat "$PID_FILE" 2>/dev/null)
         [ -z "$PID" ] && PID=$(pgrep -f "dsha-lan-proxy.js" 2>/dev/null | head -1)
-        TOK=$(get_current_token)
         echo "STATUS:RUNNING PID:${PID:-未知} PORT:3081"
-        [ -n "$TOK" ] && echo "TOKEN:$TOK"
+        HOST=$(get_lan_host 2>/dev/null)
+        [ -n "$HOST" ] && echo "URL:http://$HOST:3081/"
+        [ -z "$HOST" ] && echo "MESSAGE:监听已开启，等待局域网地址。"
         exit 0
     else
         echo "STATUS:STOPPED"
@@ -89,45 +92,55 @@ do_stop() {
         rm -f "$PID_FILE" 2>/dev/null || true
     fi
     pkill -9 -f "dsha-lan-proxy.js" >/dev/null 2>&1 || true
+    rm -f "$BOUND_HOST_FILE" 2>/dev/null || true
     echo "STATUS:STOPPED"
-    exit 0
+    return 0
 }
 
 do_token() {
-    NEW_TOK="${2:-}"
-    if [ -n "$NEW_TOK" ]; then
-        # 专职写入局域网独立 Token 文件，绝不篡改系统设备桥 bridge_token，确保通知与审批 100% 稳定
-        echo -n "$NEW_TOK" > "$LAN_TOKEN_FILE" 2>/dev/null || true
-        chmod 666 "$LAN_TOKEN_FILE" 2>/dev/null || true
-        # 发送 SIGUSR1 信号通知正在运行的代理服务即刻断开存量旧连接（纯事件驱动，绝不后台轮询耗电）
-        pkill -USR1 -f "dsha-lan-proxy.js" >/dev/null 2>&1 || true
-        echo "TOKEN:$NEW_TOK"
-        exit 0
-    else
-        TOK=$(get_current_token)
-        if [ -z "$TOK" ]; then
-            # 自动生成 32 位安全 Token
-            TOK=$(tr -dc "a-zA-Z0-9" < /dev/urandom 2>/dev/null | head -c 32 || echo "dsha_lan_$(date +%s)")
-            echo -n "$TOK" > "$LAN_TOKEN_FILE" 2>/dev/null || true
-            chmod 666 "$LAN_TOKEN_FILE" 2>/dev/null || true
-            echo -n "$TOK" > "$TOKEN_FILE" 2>/dev/null || true
-            chmod 666 "$TOKEN_FILE" 2>/dev/null || true
-        fi
-        echo "TOKEN:$TOK"
-        exit 0
-    fi
+    # 兼容旧 APK 的调用，但不再写入任何 LAN/设备桥凭据，不发送轮换信号。
+    echo "STATUS:TOKEN_RETIRED"
+    echo "MESSAGE:请打开局域网根地址并使用 DSH 原生配对登录。"
+    exit 0
 }
 
 do_start() {
     touch "$ENABLED_FILE" 2>/dev/null || true
 
+    if [ ! -f "$CONFIG_JS" ] || [ ! -f "$RUNTIME_JS" ]; then
+        echo "STATUS:UPDATE_REQUIRED"
+        echo "MESSAGE:请同时更新容器文件和基础控制脚本。"
+        exit 1
+    fi
+    LAN_HOST=$(get_lan_host 2>/dev/null)
+    NATIVE_PID=$(cat "$NATIVE_PID_FILE" 2>/dev/null)
+    DSH_PID=$(cat "$RUN_DIR/dsh.pid" 2>/dev/null)
+    if [ -z "$DSH_PID" ]; then
+        DSH_PID=$(cat "$ROOTFS/root/.dsh/dsh.pid" 2>/dev/null)
+    fi
+    if [ -z "$DSH_PID" ] || ! kill -0 "$DSH_PID" 2>/dev/null; then
+        echo "STATUS:CORE_NOT_RUNNING"
+        exit 1
+    fi
+    if [ -z "$NATIVE_PID" ] || [ "$NATIVE_PID" != "$DSH_PID" ]; then
+        echo "STATUS:RESTART_REQUIRED"
+        echo "MESSAGE:模块更新后请重启一次 DSH 以装载原生局域网适配。"
+        exit 1
+    fi
+
     if is_running; then
         PID=$(cat "$PID_FILE" 2>/dev/null)
         [ -z "$PID" ] && PID=$(pgrep -f "dsha-lan-proxy.js" 2>/dev/null | head -1)
-        TOK=$(get_current_token)
-        echo "STATUS:ALREADY_RUNNING PID:${PID:-未知} PORT:3081"
-        [ -n "$TOK" ] && echo "TOKEN:$TOK"
-        exit 0
+        BOUND_HOST=$(cat "$BOUND_HOST_FILE" 2>/dev/null)
+        if [ "$BOUND_HOST" = "0.0.0.0" ]; then
+            echo "STATUS:ALREADY_RUNNING PID:${PID:-未知} PORT:3081"
+            [ -n "$LAN_HOST" ] && echo "URL:http://$LAN_HOST:3081/"
+            [ -z "$LAN_HOST" ] && echo "MESSAGE:监听已开启，等待局域网地址。"
+            exit 0
+        fi
+        # 只替换旧版/具体地址绑定的代理；切换网络绝不重启 DSH 主进程。
+        do_stop
+        touch "$ENABLED_FILE" 2>/dev/null || true
     fi
 
     # 获取 DSH 实际运行的主端口
@@ -169,6 +182,8 @@ do_start() {
             SSL_CERT_FILE=/usr/lib/ssl/cert.pem \
             LANG=C.UTF-8 \
             LC_ALL=C.UTF-8 \
+            LAN_DYNAMIC=1 \
+            LAN_HOST=0.0.0.0 \
             LAN_PORT=3081 \
             DSH_PORT="$DSH_PORT" \
             DSHA_APP_UID="$APP_UID" \
@@ -176,11 +191,12 @@ do_start() {
         NEW_PID=$!
     else
         # 容器内直接拉起
-        LAN_PORT=3081 DSH_PORT="$DSH_PORT" DSHA_APP_UID="$APP_UID" nice -n 10 /usr/local/bin/node /root/.dsh/dsha-lan-proxy.js > "$LAN_LOG" 2>&1 &
+        LAN_DYNAMIC=1 LAN_HOST=0.0.0.0 LAN_PORT=3081 DSH_PORT="$DSH_PORT" DSHA_APP_UID="$APP_UID" nice -n 10 /usr/local/bin/node /root/.dsh/dsha-lan-proxy.js > "$LAN_LOG" 2>&1 &
         NEW_PID=$!
     fi
 
     echo "$NEW_PID" > "$PID_FILE" 2>/dev/null || true
+    printf '%s' '0.0.0.0' > "$BOUND_HOST_FILE" 2>/dev/null || true
     echo -800 > "/proc/$NEW_PID/oom_score_adj" 2>/dev/null || true
 
     # 调度纳入系统后台组
@@ -205,15 +221,15 @@ do_start() {
         sleep 0.5
     done
 
-    if [ "$STARTED" = "1" ] || kill -0 "$NEW_PID" 2>/dev/null; then
-        TOK=$(get_current_token)
+    if [ "$STARTED" = "1" ] && kill -0 "$NEW_PID" 2>/dev/null; then
         echo "STATUS:STARTED PID:$NEW_PID PORT:3081"
-        [ -n "$TOK" ] && echo "TOKEN:$TOK"
+        [ -n "$LAN_HOST" ] && echo "URL:http://$LAN_HOST:3081/"
+        [ -z "$LAN_HOST" ] && echo "MESSAGE:监听已开启，等待局域网地址。"
         exit 0
     else
         echo "STATUS:FAILED" >&2
         cat "$LAN_LOG" >&2
-        rm -f "$PID_FILE" 2>/dev/null || true
+        rm -f "$PID_FILE" "$BOUND_HOST_FILE" 2>/dev/null || true
         exit 1
     fi
 }
@@ -236,7 +252,7 @@ case "$ACTION" in
         do_token "$@"
         ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|token [new_token]}" >&2
+        echo "Usage: $0 {start|stop|restart|status}" >&2
         exit 1
         ;;
 esac

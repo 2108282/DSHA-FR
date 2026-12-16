@@ -2,7 +2,7 @@
 
 本文档面向 DSHA (KernelSU / Magisk 原生 Linux chroot 极速运行时) 开发者与 CI 自动化流水线，明确规定代码提交规范、本地打包流程、以及 GitHub Actions（`.yml` 工作流）的发版机制。
 
-当前模块版本为 `0.3.0-rc.1-u1`，`versionCode=167`。基准 `rootfs.tar.gz` 约 673.06 MiB。Lite 保留七个基础控制脚本，热更 Mobile Lite `1.0.15` 和 3081 局域网代理，不含 rootfs。配套 APK 为 `0.3.0-rc.1-u1`（`versionCode=163`）。
+当前模块版本为 `0.3.0-rc.1-u1`，`versionCode=167`。基准 `rootfs.tar.gz` 约 673.06 MiB。Lite 保留七个基础控制脚本，热更 Mobile Lite `1.0.15` 和 3081 原生局域网登录适配，不含 rootfs。配套 APK 为 `0.3.0-rc.1-u1`（`versionCode=163`）。
 
 ---
 
@@ -93,7 +93,9 @@ Full 的完整文件集与 Lite 的选定更新分别维护，**代码修改与�
 
 Lite 包含 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和来自 `magisk-module/scripts/` 的全部七个基础控制脚本。额外容器热更载荷仅来自 `lite-update/rootfs-overlay/`，占位 `.gitkeep` 不进入包内；不复制 Full 的共享 `rootfs-overlay/`。
 
-第 1 步按音量 + 将已有环境的 Mobile Lite 更新到 `1.0.15` 并更新 3081 局域网代理。第 2 步独立询问是否覆盖 `/data/adb/dsha/scripts/`。每步按音量 - 或超时均跳过该步。Lite 不携带底包，不执行历史现场补丁。
+第 1 步确认容器更新，第 2 步独立询问是否覆盖 `/data/adb/dsha/scripts/`。每步按音量 - 或超时均跳过该步。`lite-update/coordinated-update.list` 声明跨层协同文件：本次原生 LAN 迁移需要两步都确认；否则只保留这些协同文件，其他已确认的插件/独立脚本更新照常应用。构建拒绝缺失或不安全的声明路径，安装器不硬编码业务文件名。Lite 不携带底包，不执行历史现场补丁。
+
+3081 保持 wildcard 监听；宿主运行时补丁使用独立 provider 和公开的 WebServer 钩子提供当前 LAN 公告/来源检查，不改官方核心。原生 Token/Remote Cookie 验证、页面、QR 和签名凭据仍由 DSH 管理。装载新版后换网不重启 DSH；跨 IP Cookie/旧 QR 可能需重新原生配对。本机 3080/3095 不参与这次 LAN 身份替换。
 
 ## 五、 本地一键打包指令（开发者自测）
 

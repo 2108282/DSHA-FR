@@ -4,6 +4,8 @@ RUN_DIR="/data/adb/dsha/run"
 PID_FILE="$RUN_DIR/dsh.pid"
 PORT_FILE="$RUN_DIR/port"
 LOG_FILE="$RUN_DIR/dsh-web.log"
+LOCAL_AUTH_FILE="$ROOTFS/root/.dsh/.auth_url"
+LAN_CONFIG_JS="$ROOTFS/root/.dsh/dsha-lan-config.js"
 
 PORT="3080"
 TASKSET_CPUS=""
@@ -41,12 +43,13 @@ esac
 
 mkdir -p "$RUN_DIR"
 chmod 777 "$RUN_DIR" 2>/dev/null || true
-echo "$PORT" > "$PORT_FILE" 2>/dev/null || true
 
 # 1. 检查是否已经在运行
 if [ -f "$PID_FILE" ]; then
     OLD_PID=$(cat "$PID_FILE" 2>/dev/null)
     if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+        ACTUAL_PORT=$(cat "$PORT_FILE" 2>/dev/null | tr -d ' \n\r')
+        case "$ACTUAL_PORT" in ''|*[!0-9]*) ;; *) PORT="$ACTUAL_PORT" ;; esac
         echo "STATUS:ALREADY_RUNNING PID:$OLD_PID PORT:$PORT"
         TOKEN_FILE="$ROOTFS/root/.dsh/.bridge_token"
         [ -s "$TOKEN_FILE" ] && echo "BRIDGE_TOKEN:$(cat "$TOKEN_FILE" 2>/dev/null)"
@@ -54,11 +57,17 @@ if [ -f "$PID_FILE" ]; then
             [ -f "/data/adb/dsha/scripts/lan-proxy.sh" ] && sh "/data/adb/dsha/scripts/lan-proxy.sh" start >/dev/null 2>&1 || true
             [ -f "$RUN_DIR/lan-proxy.pid" ] && kill -0 "$(cat "$RUN_DIR/lan-proxy.pid" 2>/dev/null)" 2>/dev/null && echo "LAN_STATUS:RUNNING PORT:3081"
         fi
-        grep -o "http://127\.0\.0\.1:[0-9]*/?token=[^ ]*" "$LOG_FILE" 2>/dev/null | tail -n 1
+        if [ -s "$LOCAL_AUTH_FILE" ]; then
+            cat "$LOCAL_AUTH_FILE"
+            echo
+        else
+            grep -o "http://127\.0\.0\.1:[0-9]*/?token=[^ ]*" "$LOG_FILE" 2>/dev/null | tail -n 1
+        fi
         exit 0
     fi
     rm -f "$PID_FILE"
 fi
+echo "$PORT" > "$PORT_FILE" 2>/dev/null || true
 
 # 2. 解除 Android 12+ 幽灵进程限制
 /system/bin/device_config put activity_manager max_phantom_processes 2147483647 2>/dev/null
@@ -926,6 +935,13 @@ if [ -f "$PKG_JSON" ] && ! grep -q "@deepseek-ai/dsh-web-app" "$PKG_JSON" 2>/dev
     sed -i 's|"bundles": \[\s*|"bundles": \[\n        "@deepseek-ai/dsh-base",\n        "@deepseek-ai/dsh-web-app",\n|' "$PKG_JSON" 2>/dev/null || true
 fi
 
+# 动态 LAN 适配只接管外部地址公告/来源检查，身份仍由原生凭据提供。
+# 3081 保持 wildcard 监听；切换 Wi-Fi 不重启 DSH，也不改变本机 3080 监听。
+if [ -f "$LAN_CONFIG_JS" ] && [ -f "$ROOTFS/root/.dsh/dsha-lan-runtime.js" ] && [ -f "$ROOTFS/root/.dsh/dsha-lan.patch.yml" ]; then
+    PATCH_ARG="$PATCH_ARG --patch /root/.dsh/dsha-lan.patch.yml"
+fi
+rm -f "$LOCAL_AUTH_FILE" "$ROOTFS/root/.dsh/.launch_token" "$ROOTFS/root/.dsh/.lan_public_host" "$ROOTFS/root/.dsh/.lan_public_pid" "$ROOTFS/root/.dsh/.lan_native_pid" 2>/dev/null || true
+
 # 6. 原生拉起 Node.js DSH Web 服务 (独立 Session 隔离 + SIGHUP 免疫，彻底根除孤儿进程组误杀)
 trap '' HUP 2>/dev/null || true
 chroot "$ROOTFS" /usr/bin/setsid /usr/bin/env -i \
@@ -979,8 +995,13 @@ fi
 # 7. 等待服务启动并提取鉴权 Token 链接（0.2s 极速轮询 300 次，就绪即刻返回，消除 1s 量子化延迟）
 AUTH_URL=""
 for i in $(seq 1 300); do
-    AUTH_URL=$(grep -o "http://127\.0\.0\.1:${PORT}/?token=[^ ]*" "$LOG_FILE" 2>/dev/null | tail -n 1)
-    [ -z "$AUTH_URL" ] && AUTH_URL=$(grep -o 'http://127\.0\.0\.1:[0-9]*/?token=[^ ]*' "$LOG_FILE" 2>/dev/null | tail -n 1)
+    # DSH 可能打印 3081 的公告地址；给 APK 的地址始终重新构造为本机 3080/自定义端口。
+    ENTRY_URL=$(grep '^dsh web: http' "$LOG_FILE" 2>/dev/null | grep -o 'https\{0,1\}://[^ ]*/?token=[A-Za-z0-9_-]*' | tail -n 1)
+    if [ -n "$ENTRY_URL" ] && [ -f "$LAN_CONFIG_JS" ]; then
+        AUTH_URL=$(chroot "$ROOTFS" /usr/local/bin/node /root/.dsh/dsha-lan-config.js local-url "$PORT" "$ENTRY_URL" 2>/dev/null)
+    else
+        AUTH_URL=$(grep -o "http://127\.0\.0\.1:${PORT}/?token=[^ ]*" "$LOG_FILE" 2>/dev/null | tail -n 1)
+    fi
     if [ -n "$AUTH_URL" ]; then
         break
     fi
@@ -1019,6 +1040,8 @@ for p_mod in "/data/adb/modules/dsha_native/module.prop" \
 done
 
 if [ -n "$AUTH_URL" ]; then
+    printf '%s' "$AUTH_URL" > "$LOCAL_AUTH_FILE" 2>/dev/null || true
+    chmod 600 "$LOCAL_AUTH_FILE" 2>/dev/null || true
     LAUNCH_TOKEN=$(echo "$AUTH_URL" | sed -n 's/.*token=\([^ &]*\).*/\1/p')
     if [ -n "$LAUNCH_TOKEN" ]; then
         echo -n "$LAUNCH_TOKEN" > "$ROOTFS/root/.dsh/.launch_token" 2>/dev/null || true

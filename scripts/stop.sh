@@ -45,6 +45,7 @@ if [ -f "$PID_FILE" ]; then
     rm -f "$ROOTFS/root/.dsh/dsh.pid" 2>/dev/null || true
 fi
 rm -f "$RUN_DIR/port" 2>/dev/null || true
+rm -f "$ROOTFS/root/.dsh/.auth_url" "$ROOTFS/root/.dsh/.launch_token" "$ROOTFS/root/.dsh/.lan_public_host" "$ROOTFS/root/.dsh/.lan_public_pid" "$ROOTFS/root/.dsh/.lan_native_pid" 2>/dev/null || true
 rm -f "/data/data/com.dsha.fr/files/.auth_url" "/data/data/com.dsha.fr/files/.launch_token" 2>/dev/null || true
 
 # 无论是否传入 --umount，停止核心时必须自动释放宿主与容器的物理块设备隔离，

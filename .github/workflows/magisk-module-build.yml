@@ -26,6 +26,19 @@ jobs:
           set -euo pipefail
           chmod +x scripts/*.sh tools/*.sh magisk-module/*.sh magisk-module/scripts/*.sh 2>/dev/null || true
 
+      - name: 准备原生登录回归环境
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: 验证原生局域网登录与配套更新
+        run: |
+          set -euo pipefail
+          node --check rootfs-overlay/root/.dsh/dsha-lan-runtime.js
+          node --test tools/test-lan-*.cjs
+          python3 -B scripts/test-ordinary-plugin-migration.py
+          for script in scripts/*.sh magisk-module/*.sh magisk-module/scripts/*.sh; do bash -n "$script"; done
+
       - name: 统一编译与打包极速热更新包 (Lite Module)
         run: |
           set -euo pipefail
@@ -36,6 +49,7 @@ jobs:
         with:
           name: dsha_ksu_native_lite
           path: dist/dsha_ksu_native_lite.zip
+          if-no-files-found: error
 
       - name: 统一运行动态层叠引擎合成底包并打包全内置刷机包 (Full Module)
         env:
@@ -50,3 +64,4 @@ jobs:
         with:
           name: dsha_ksu_native_full
           path: dist/dsha_ksu_native_full.zip
+          if-no-files-found: error

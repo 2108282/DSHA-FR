@@ -23,6 +23,8 @@ class PublicRootfsExportTest(unittest.TestCase):
             'root/.dsh/mobile-access/tls/ca-key.pem',
             'root/.dsh/mobile-access/devices.json',
             'root/.dsh/.credentials.yaml', 'root/.dsh/.bridge_token',
+            'root/.dsh/.auth_url', 'root/.dsh/.launch_token',
+            'root/.dsh/.lan_native_pid', 'root/.dsh/.lan_public_host', 'root/.dsh/.lan_public_pid',
             'root/.dsh/app.uid', 'root/.dsh/prompt-custom.json',
             'root/.dsh/profiles/web/pnpm-lock.yaml',
             'root/.dsh/profiles/headless/.plugin-manager/logs/pnpm.log',
@@ -81,6 +83,8 @@ class PublicRootfsExportTest(unittest.TestCase):
             'root/dsha-task-notifier/lib/index.js',
             'root/dsh-mobile-lite/lib/client.js',
             'root/dsh-quickchat-gesture/lib/client.js',
+            'root/.dsh/dsha-lan-proxy.js', 'root/.dsh/dsha-lan-config.js',
+            'root/.dsh/dsha-lan-runtime.js', 'root/.dsh/dsha-lan.patch.yml',
             'opt/jadx/lib/jadx.jar',
             'usr/lib/jvm/java-21-openjdk-arm64/lib/modules',
         ]

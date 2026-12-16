@@ -41,7 +41,7 @@ dsh-magisk/
 
 Full 容器文件放入共享 overlay 对应路径，Full 与 Lite 均打包 `magisk-module/scripts/` 的七个基础脚本。Lite 不复制共享 overlay；未来需要容器热更时，手工将选定文件放入 `lite-update/rootfs-overlay/`。基础脚本不是 `lite-update/scripts/` 中的可选载荷。历史 patches 不再作为构建输入，也不会由当前 Lite 执行。
 
-Lite 保留 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和七个基础脚本。当前容器更新包含 Mobile Lite `1.0.15` 和 3081 局域网代理。安装器分别确认容器更新和基础脚本覆盖，拒绝或超时跳过。Lite 不带 rootfs。
+Lite 保留 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和七个基础脚本。当前容器更新包含 Mobile Lite `1.0.15` 和 3081 原生局域网登录适配。安装器分别确认容器更新和基础脚本覆盖；声明式协同清单中的 LAN 文件需两步都确认，避免单侧更新混装新旧协议。Lite 不带 rootfs。
 
 ## 三、设备部署路径
 

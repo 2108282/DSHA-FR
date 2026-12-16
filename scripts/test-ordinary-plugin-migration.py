@@ -304,7 +304,9 @@ timeout() { shift; "$@"; }
             payload = project / "lite-update/rootfs-overlay/root/dsh-mobile-lite"
             expected.update(str(p.relative_to(project / "lite-update")) for p in
                             payload.rglob("*") if p.is_file() and p.name != ".gitkeep")
-            expected.add("rootfs-overlay/root/.dsh/dsha-lan-proxy.js")
+            expected.add("coordinated-update.list")
+            for name in ("dsha-lan-proxy.js", "dsha-lan-config.js", "dsha-lan-runtime.js", "dsha-lan.patch.yml"):
+                expected.add("rootfs-overlay/root/.dsh/" + name)
             for name in ("lib/index.js", "package.json", "cordis.patch.yml"):
                 expected.add("rootfs-overlay/root/dsha-device-shell-guide/" + name)
             for name in ("lib/index.js", "lib/client.js", "lib/types/index.d.ts", "package.json", "cordis.patch.yml", "README.md"):
@@ -350,8 +352,9 @@ timeout() { shift; "$@"; }
         self.assertIn("已跳过基础脚本覆盖", output)
         self.assertFalse((data / "scripts").exists())
         self.assertEqual("existing backup", sentinel.read_text())
-        self.assertEqual((ASSETS / 'dsha-lan-proxy.js').read_bytes(),
-                         (data / 'rootfs/root/.dsh/dsha-lan-proxy.js').read_bytes())
+        # Native LAN migration must not install half of its protocol when scripts were skipped.
+        for name in ("dsha-lan-proxy.js", "dsha-lan-config.js", "dsha-lan-runtime.js", "dsha-lan.patch.yml"):
+            self.assertFalse((data / 'rootfs/root/.dsh' / name).exists())
         for name in ("lib/index.js", "package.json", "cordis.patch.yml"):
             guide = Path("root/dsha-device-shell-guide") / name
             self.assertEqual((REPO / "rootfs-overlay" / guide).read_bytes(),
@@ -379,6 +382,56 @@ timeout() { shift; "$@"; }
             assert.equal(parse('const x = 1', 'example.js').statements.length, 1)
             assert.equal(require.cache[parser].exports.version, '6.0.3')
         """], cwd=mobile, check=True)
+
+    def test_lite_selective_copy_preserves_empty_directories_and_permissions(self):
+        project = self.lite_project()
+        assets = project / "lite-update/rootfs-overlay/root/dsh-test-assets"
+        (assets / "empty").mkdir(parents=True)
+        (assets / "empty").chmod(0o750)
+        (assets / "data.txt").write_text("fixture")
+        (assets / "data.txt").chmod(0o640)
+        package = self.build_lite(project)
+        for apply_scripts in (False, True):
+            with self.subTest(apply_scripts=apply_scripts):
+                data = self.root / ("data-both" if apply_scripts else "data-container-only")
+                (data / "rootfs/usr").mkdir(parents=True)
+                self.install_lite(package, data, apply_scripts=apply_scripts, apply_container=True)
+                target = data / "rootfs/root/dsh-test-assets"
+                self.assertTrue((target / "empty").is_dir())
+                self.assertEqual(0o750, (target / "empty").stat().st_mode & 0o777)
+                self.assertEqual([], list((target / "empty").iterdir()))
+                self.assertEqual(0o640, (target / "data.txt").stat().st_mode & 0o777)
+                self.assertEqual("fixture", (target / "data.txt").read_text())
+
+    def test_lite_coordinated_native_lan_applies_only_when_both_steps_confirmed(self):
+        project = self.lite_project()
+        package = self.build_lite(project)
+        data = self.root / "data"
+        (data / "rootfs/usr").mkdir(parents=True)
+        self.install_lite(package, data, apply_scripts=True, apply_container=True)
+        for entry in (project / "lite-update/coordinated-update.list").read_text().splitlines():
+            if entry.startswith("rootfs-overlay/"):
+                source = project / "lite-update" / entry
+                target = data / "rootfs" / entry.removeprefix("rootfs-overlay/")
+            else:
+                source = project / "magisk-module" / entry
+                target = data / entry
+            self.assertEqual(source.read_bytes(), target.read_bytes(), entry)
+
+    def test_lite_script_only_keeps_coordinated_scripts_while_updating_independent_scripts(self):
+        project = self.lite_project()
+        package = self.build_lite(project)
+        data = self.root / "data"
+        (data / "rootfs/usr").mkdir(parents=True)
+        (data / "scripts").mkdir()
+        for name in ("start.sh", "stop.sh", "status.sh", "lan-proxy.sh"):
+            (data / "scripts" / name).write_text("old paired protocol")
+        output = self.install_lite(package, data, apply_scripts=True, apply_container=False)
+        self.assertIn("跨层协同更新需要两步都确认", output)
+        for name in ("start.sh", "stop.sh", "status.sh", "lan-proxy.sh"):
+            self.assertEqual("old paired protocol", (data / "scripts" / name).read_text())
+        for name in ("term.sh", "idle-freezer.sh", "block-guard.sh"):
+            self.assertEqual((project / "magisk-module/scripts" / name).read_bytes(), (data / "scripts" / name).read_bytes())
 
     def test_lite_confirm_updates_all_base_scripts_without_container_patch(self):
         project = self.lite_project(with_update=False)

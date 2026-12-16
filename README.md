@@ -74,9 +74,17 @@ dsh-magisk 分支仓库根目录
 
 当前模块版本为 `0.3.0-rc.1-u1`（`versionCode=167`）。完整部署使用 `dsha_ksu_native_full.zip`（内含全部宿主基础控制脚本与完整 Ubuntu 底包；基准 `rootfs.tar.gz` 约 673.06 MiB）。
 
-已有 Full 环境的用户可刷入 `dsha_ksu_native_lite.zip` 更新 Mobile Lite 至 `1.0.15` 并修复 3081 局域网代理重复登记浏览器的问题。第 1 步按音量 + 应用容器文件更新。第 2 步单独确认是否覆盖 `/data/adb/dsha/scripts/` 的七个基础脚本，只更新容器文件可按音量 - 跳过。两步超时均默认跳过。代理更新后关闭再打开「局域网访问」即可加载新脚本。移动插件更新后重新启动 DSH 服务并刷新 QuickChat。Lite 不携带 rootfs、共享 overlay 或历史现场补丁。
+已有 Full 环境的用户可刷入 `dsha_ksu_native_lite.zip` 更新 Mobile Lite 至 `1.0.15`，并将 3081 登录交回 DSH 原生配对与凭据验证。第 1 步确认容器更新，第 2 步确认基础脚本覆盖；本次原生 LAN 迁移需要两步均按音量 +。单侧确认时，声明式协同清单中的 LAN 文件与控制脚本保留原版，其他已确认更新照常应用，避免新旧协议混装。两步超时均默认跳过。Lite 不携带 rootfs、共享 overlay 或历史现场补丁。
 
 Full 共享 overlay 预装 Mobile Lite `1.0.15`，开启输入法保护时才加载随插件分发的 TypeScript 解析库。缺少解析库时仍可使用聊天区左右侧滑。Full 和 Lite 均包含 QuickChat Gesture `1.0.2` 和设备指南 `0.1.20`，修复启动时无法导入 `@deepseek-ai/dsh-llm` 的问题。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐。配套 APK 为 `0.3.0-rc.1-u1`（`versionCode=163`）。
+
+### 局域网原生登录
+
+- APK 开启「局域网访问」，远端打开 `http://手机当前局域网IP:3081/`，在原生页面申请配对；手机主人在 DSH 设置 → 远程连接中批准。DSHA 不再生成、展示或轮换独立 LAN Token。
+- 3081 保持 `0.0.0.0` 监听，但每个请求必须来自当前选定 LAN 接口并携带准确的 LAN Host；不接受移动网卡、VPN、旧 IP 或伪造 loopback Host。Host、Origin、Cookie、Set-Cookie 透传，身份始终由 DSH 原生凭据提供。
+- 宿主适配层实时提供原生公告地址和 LAN 来源校验，不新增网页设置开关，不修改官方核心文件。首次装载本次升级需要启动新版 DSH；之后切换 Wi-Fi/IP 不重启 DSH，使用新地址访问即可。
+- 浏览器 Cookie 和 QR 配对凭据绑定访问地址。IP 变化后可能需要重新原生登录/配对；代理重启不自行清除原生 Cookie，也不创建新身份。
+- 本机 `127.0.0.1:3080`、3095 设备桥和休眠唤醒保持独立。3081 是明文 HTTP，仅用于可信局域网，不应映射到公网。
 
 你可以根据当前设备环境，从以下两种方式中二选一：
 
