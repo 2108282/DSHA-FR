@@ -976,28 +976,24 @@ public class HarnessController {
 
     public static String getLanAddress() {
         try {
-            String fallback = null;
+            java.util.List<com.deepseekharness.app.util.LanAddressPolicy.Candidate> candidates =
+                    new java.util.ArrayList<>();
             java.util.Enumeration<java.net.NetworkInterface> nis =
                     java.net.NetworkInterface.getNetworkInterfaces();
             while (nis != null && nis.hasMoreElements()) {
                 java.net.NetworkInterface ni = nis.nextElement();
                 if (!ni.isUp() || ni.isLoopback()) continue;
                 String ifName = ni.getName() == null ? "" : ni.getName();
-                boolean wifiLike = ifName.startsWith("wlan") || ifName.startsWith("eth")
-                        || ifName.startsWith("radio") || ifName.startsWith("wifi");
                 java.util.Enumeration<java.net.InetAddress> as = ni.getInetAddresses();
                 while (as.hasMoreElements()) {
                     java.net.InetAddress a = as.nextElement();
                     if (!(a instanceof java.net.Inet4Address) || a.isLoopbackAddress()) continue;
                     String ip = a.getHostAddress();
-                    if (ip != null && (ip.startsWith("192.168.") || ip.startsWith("10.")
-                            || ip.startsWith("172."))) {
-                        if (fallback == null) fallback = ip;
-                        if (wifiLike) return ip; // 目标网卡命中，直接返回
-                    }
+                    candidates.add(new com.deepseekharness.app.util.LanAddressPolicy.Candidate(
+                            ifName, ip, a.isLoopbackAddress()));
                 }
             }
-            return fallback;
+            return com.deepseekharness.app.util.LanAddressPolicy.select(candidates);
         } catch (Exception ignored) {
         }
         return null;

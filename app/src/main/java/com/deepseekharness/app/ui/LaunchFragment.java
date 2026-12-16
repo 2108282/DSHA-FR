@@ -148,8 +148,7 @@ public class LaunchFragment extends Fragment implements LaunchPresenter.ViewCall
         }
         String ip = HarnessController.getLanAddress();
         if (ip != null && !ip.isEmpty()) {
-            String addr = "http://" + ip + ":" + LanProxyService.LAN_PORT + "/?token="
-                    + LanProxyService.getLanToken(requireContext());
+            String addr = "http://" + ip + ":" + LanProxyService.LAN_PORT + "/";
             copyAddr("局域网地址", addr);
         } else {
             com.deepseekharness.app.util.ToastHelper.show(requireContext(), "未检测到有效局域网 IP（请确认已连接 WiFi）");

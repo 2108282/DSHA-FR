@@ -27,6 +27,7 @@ import com.deepseekharness.app.LanProxyService;
 import com.deepseekharness.app.R;
 import com.deepseekharness.app.core.HarnessController;
 import com.deepseekharness.app.util.Constants;
+import com.deepseekharness.app.util.RemoteConnectionPolicy;
 
 /**
  * 访问地址与鉴权凭据二级页面 (1:1 对齐 credentials-concept.html)
@@ -106,13 +107,6 @@ public class CredentialsActivity extends AppCompatActivity {
         findViewById(R.id.cred_copy_lan_addr).setOnClickListener(v -> {
             String addr = lanAddrText.getText().toString();
             copyToClipboard("局域网地址", addr);
-        });
-
-        // 重新生成局域网 Token
-        findViewById(R.id.cred_regenerate_token).setOnClickListener(v -> {
-            LanProxyService.regenerateLanToken(this);
-            ToastHelper.makeText(this, "已重新生成 Token 并更新地址", Toast.LENGTH_SHORT).show();
-            refreshData();
         });
 
         loadRemoteList();
@@ -262,7 +256,7 @@ public class CredentialsActivity extends AppCompatActivity {
             input.setLayoutParams(inLp);
             input.setBackgroundResource(R.drawable.bg_input);
             input.setTypeface(android.graphics.Typeface.MONOSPACE);
-            input.setHint("http://192.168.1.xxx:3081/?token=...");
+            input.setHint("http://192.168.1.xxx:3081/");
             input.setHintTextColor(getColor(R.color.text_muted));
             input.setTextColor(getColor(R.color.text));
             input.setTextSize(13);
@@ -507,29 +501,26 @@ public class CredentialsActivity extends AppCompatActivity {
         ToastHelper.makeText(this, "正在探测远端连接...", Toast.LENGTH_SHORT).show();
 
         new Thread(() -> {
-            boolean success = false;
             int code = -1;
             String errMsg = null;
+            java.net.HttpURLConnection conn = null;
             try {
                 java.net.URL url = new java.net.URL(targetUrl);
-                java.net.HttpURLConnection conn = (java.net.HttpURLConnection) url.openConnection();
+                conn = (java.net.HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(3500);
                 conn.setReadTimeout(3500);
-                conn.setInstanceFollowRedirects(true);
+                // Probe this address only; a redirect to another origin is not a successful DSH login.
+                conn.setInstanceFollowRedirects(false);
                 conn.connect();
                 code = conn.getResponseCode();
-                if (code >= 200 && code < 500) {
-                    success = true;
-                } else {
-                    errMsg = "服务器响应错误: " + code;
-                }
-                conn.disconnect();
             } catch (Exception e) {
-                errMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                // URL/exception messages can contain credentials from other legitimate DSH URLs.
+                errMsg = "网络不可达或地址无效，请检查网络及访问地址";
+            } finally {
+                if (conn != null) conn.disconnect();
             }
 
-            final boolean finalSuccess = success;
             final int finalCode = code;
             final String finalErr = errMsg;
             runOnUiThread(() -> {
@@ -538,8 +529,8 @@ public class CredentialsActivity extends AppCompatActivity {
                     testBtn.setEnabled(true);
                     testBtn.setText("连接测试");
                 }
-                if (finalSuccess) {
-                    ToastHelper.makeText(this, "✓ 远端连接成功 (HTTP " + finalCode + ")", Toast.LENGTH_SHORT).show();
+                if (finalCode >= 100) {
+                    ToastHelper.makeText(this, RemoteConnectionPolicy.message(finalCode), Toast.LENGTH_LONG).show();
                 } else {
                     ToastHelper.makeText(this, "✗ 连接失败: " + finalErr, Toast.LENGTH_LONG).show();
                 }
@@ -569,13 +560,13 @@ public class CredentialsActivity extends AppCompatActivity {
         String ip = HarnessController.getLanAddress();
 
         if (lan && ip != null && !ip.isEmpty()) {
-            String lanUrl = "http://" + ip + ":" + LanProxyService.LAN_PORT + "/?token="
-                    + LanProxyService.getLanToken(this);
+            String lanUrl = "http://" + ip + ":" + LanProxyService.LAN_PORT + "/";
             lanAddrText.setText(lanUrl);
-            lanBadgeText.setText("已开启");
-            lanBadgeText.setTextColor(getColor(R.color.ok));
+            boolean failed = !LanProxyService.getStartFailure().isEmpty();
+            lanBadgeText.setText(failed ? "启动失败" : "已授权");
+            lanBadgeText.setTextColor(getColor(failed ? R.color.warn : R.color.ok));
         } else if (lan) {
-            lanAddrText.setText("局域网模式已开启，等待获取 WiFi IP…");
+            lanAddrText.setText("（已授权局域网访问，等待获取 WiFi IP）");
             lanBadgeText.setText("等待网络");
             lanBadgeText.setTextColor(getColor(R.color.warn));
         } else {

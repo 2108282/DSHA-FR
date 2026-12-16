@@ -65,6 +65,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import com.deepseekharness.app.util.ToastHelper;
+import com.deepseekharness.app.util.DshNavigationPolicy;
+import com.deepseekharness.app.util.RemoteConnectionPolicy;
 
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.activity.OnBackPressedCallback;
@@ -1214,7 +1216,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                 errorHint.setVisibility(View.GONE);
             }
             if (sIsRemoteActive) {
-                // 长按保留原有远端强制刷新：使用配置中带完整 Token 的权威 URL。
+                // 重读完整配置地址（含 mount/合法的其他 DSH 凭据），保留已配对 Cookie。
                 String activeUrl = ConfigStore.get(this).getActiveRemoteDshUrl();
                 if (activeUrl == null || activeUrl.isEmpty()) {
                     ToastHelper.makeText(this, "未开启任何远端连接", Toast.LENGTH_SHORT).show();
@@ -1278,7 +1280,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                     "    btn.click();" +
                     "  } else {" +
                     "    window.location.hash = '';" +
-                    "    window.location.href = '/';" +
+                    "    window.location.href = " + chatHomeJs() + ";" +
                     "  }" +
                     "})();";
             activeWeb.evaluateJavascript(js, null);
@@ -3073,33 +3075,10 @@ public class QuickChatSheetActivity extends AppCompatActivity {
 
     private WebViewClient createSheetWebViewClient() {
         return new WebViewClient() {
-            private boolean isInternalDshUrl(String url) {
-                if (url == null || url.isEmpty()) return false;
-                if (url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:")) {
-                    return true;
-                }
-                if (url.startsWith("/") || url.startsWith("#")) {
-                    return true;
-                }
-                ConfigStore cfg = ConfigStore.get(getApplicationContext());
-                String activeRemoteUrl = cfg.getActiveRemoteDshUrl();
-                String legacyRemoteUrl = cfg.getRemoteDshUrl();
-                List<String> checkUrls = new ArrayList<>();
-                if (activeRemoteUrl != null && !activeRemoteUrl.isEmpty()) checkUrls.add(activeRemoteUrl);
-                if (legacyRemoteUrl != null && !legacyRemoteUrl.isEmpty() && !legacyRemoteUrl.equals(activeRemoteUrl)) checkUrls.add(legacyRemoteUrl);
-
-                try {
-                    Uri curUri = Uri.parse(url);
-                    String curHost = curUri.getHost();
-                    if (curHost == null) return false;
-                    for (String ru : checkUrls) {
-                        Uri rUri = Uri.parse(ru);
-                        if (curHost.equalsIgnoreCase(rUri.getHost())) {
-                            return true;
-                        }
-                    }
-                } catch (Throwable ignored) {}
-                return false;
+            private boolean isInternalDshUrl(WebView view, String url) {
+                String configured = view == sRemoteWebView ? sLoadedRemoteUrl
+                        : "http://127.0.0.1:" + sLoadedPort + "/";
+                return DshNavigationPolicy.isInternal(configured, url);
             }
 
             @Override
@@ -3126,7 +3105,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 if (tryInterceptLocalFile(url)) return true;
-                if (isInternalDshUrl(url)) {
+                if (isInternalDshUrl(view, url)) {
                     return false;
                 }
                 openExternal(url);
@@ -3139,7 +3118,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                 String url = request.getUrl().toString();
                 if (tryInterceptLocalFile(url)) return true;
                 if (!request.isForMainFrame()) return false;
-                if (isInternalDshUrl(url)) {
+                if (isInternalDshUrl(view, url)) {
                     return false;
                 }
                 openExternal(url);
@@ -3152,6 +3131,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                 sWebLifecycle.syncPage(view);
                 if (view == sRemoteWebView) {
                     sRemoteWebLoaded = true;
+                    android.webkit.CookieManager.getInstance().flush();
                 } else {
                     sLocalWebLoaded = true;
                 }
@@ -3178,26 +3158,24 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             @Override
             public void onReceivedHttpError(WebView view, WebResourceRequest request, android.webkit.WebResourceResponse errorResponse) {
                 super.onReceivedHttpError(view, request, errorResponse);
-                if (request != null && request.isForMainFrame() && !authRetried) {
+                if (request != null && request.isForMainFrame()) {
                     int code = errorResponse != null ? errorResponse.getStatusCode() : 0;
-                    if (code == 401 || code == 403) {
+                    if (view == sRemoteWebView && (code == 401 || code == 403)) {
+                        if (progressBar != null) progressBar.setVisibility(View.GONE);
+                        // 401 may be DSH's native pairing HTML. Do not cover/reload it or erase cookies.
+                        if (errorHint != null) {
+                            errorHint.setVisibility(code == 403 ? View.VISIBLE : View.GONE);
+                            if (code == 403) errorHint.setText(RemoteConnectionPolicy.message(code));
+                        }
+                        ToastHelper.makeText(QuickChatSheetActivity.this,
+                                RemoteConnectionPolicy.message(code), Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    if (!authRetried && (code == 401 || code == 403)) {
                         authRetried = true;
-                        if (view == sRemoteWebView) {
-                            String activeUrl = ConfigStore.get(QuickChatSheetActivity.this).getActiveRemoteDshUrl();
-                            if (activeUrl != null && !activeUrl.isEmpty()) {
-                                sLoadedRemoteUrl = activeUrl;
-                                sRemoteWebLoaded = false;
-                                view.post(() -> view.loadUrl(activeUrl));
-                            } else {
-                                runOnUiThread(() -> {
-                                    ToastHelper.makeText(QuickChatSheetActivity.this, "远端 DSH 鉴权失败 (HTTP " + code + ")，请检查 Token", Toast.LENGTH_SHORT).show();
-                                });
-                            }
-                        } else {
-                            String retryUrl = controller != null ? controller.getWebAuthUrl() : "";
-                            if (retryUrl != null && !retryUrl.isEmpty()) {
-                                view.post(() -> view.loadUrl(retryUrl));
-                            }
+                        String retryUrl = controller != null ? controller.getWebAuthUrl() : "";
+                        if (retryUrl != null && !retryUrl.isEmpty()) {
+                            view.post(() -> view.loadUrl(retryUrl));
                         }
                     }
                 }
@@ -3264,10 +3242,15 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                 "    btn.click();" +
                 "  } else {" +
                 "    window.location.hash = '';" +
-                "    window.location.href = '/';" +
+                "    window.location.href = " + chatHomeJs() + ";" +
                 "  }" +
                 "})();";
         sCachedWebView.evaluateJavascript(js, null);
+    }
+
+    private String chatHomeJs() {
+        return org.json.JSONObject.quote(sIsRemoteActive
+                ? DshNavigationPolicy.homePath(sLoadedRemoteUrl) : "/");
     }
 
     /**

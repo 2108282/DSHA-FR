@@ -187,6 +187,10 @@ public class LaunchPresenter implements LaunchActions {
                     } else {
                         lanAddress = "🔗 局域网服务已开启（等待连接 WiFi）";
                     }
+                } else if (!LanProxyService.getStartFailure().isEmpty()) {
+                    lanAddress = "🔗 " + LanProxyService.getStartFailure();
+                } else if (!running) {
+                    lanAddress = "🔗 已授权局域网访问 · 请先启动 DSH";
                 } else {
                     lanAddress = "🔗 局域网核心代理启动中…";
                 }

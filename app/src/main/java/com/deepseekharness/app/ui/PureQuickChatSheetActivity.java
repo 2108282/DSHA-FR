@@ -70,6 +70,8 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.deepseekharness.app.util.ToastHelper;
+import com.deepseekharness.app.util.DshNavigationPolicy;
+import com.deepseekharness.app.util.RemoteConnectionPolicy;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -529,7 +531,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
             }
             if (errorHint != null) errorHint.setVisibility(View.GONE);
             if (sIsRemoteActive) {
-                // 长按保留原有远端强制刷新：使用配置中带完整 Token 的权威 URL。
+                // 重读完整配置地址（含 mount/合法的其他 DSH 凭据），保留已配对 Cookie。
                 String activeUrl = ConfigStore.get(this).getActiveRemoteDshUrl();
                 if (activeUrl == null || activeUrl.isEmpty()) {
                     ToastHelper.makeText(this, "未开启任何远端连接", Toast.LENGTH_SHORT).show();
@@ -991,25 +993,28 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
 
     private WebViewClient createSheetWebViewClient() {
         return new WebViewClient() {
+            private boolean isInternalDshUrl(WebView view, String url) {
+                String configured = view == sRemoteWebView ? sLoadedRemoteUrl
+                        : "http://127.0.0.1:" + sLoadedPort + "/";
+                return DshNavigationPolicy.isInternal(configured, url);
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                if (isInternalDshUrl(view, url)) return false;
+                openExternal(url);
+                return true;
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 if (request == null || request.getUrl() == null) return false;
+                if (!request.isForMainFrame()) return false;
                 String url = request.getUrl().toString();
-                if (url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:")) {
-                    return false;
-                }
-                ConfigStore cfg = new ConfigStore(getApplicationContext());
-                String activeRemote = cfg.getActiveRemoteDshUrl();
-                if (activeRemote != null && !activeRemote.isEmpty() && url.startsWith(activeRemote)) {
-                    return false;
-                }
-                if (request.hasGesture()) {
-                    try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-                    } catch (Throwable ignored) {}
-                    return true;
-                }
-                return false;
+                if (isInternalDshUrl(view, url)) return false;
+                if (request.hasGesture()) openExternal(url);
+                // Never let an automatic cross-origin redirect enter a WebView with a native bridge.
+                return true;
             }
 
             @Override
@@ -1035,6 +1040,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
                     sLocalWebLoaded = true;
                 } else if (view == sRemoteWebView) {
                     sRemoteWebLoaded = true;
+                    android.webkit.CookieManager.getInstance().flush();
                 }
 
                 // 核心布局保证：锁定输入框贴底定位（消除键盘遮挡），限定横向隐藏（允许右边缘滑动手势拉出文件栏），并隐藏未展开的右侧面板，但绝对不注入任何透明/变色 CSS
@@ -1072,7 +1078,35 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
                     }
                 }
             }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                    android.webkit.WebResourceResponse errorResponse) {
+                super.onReceivedHttpError(view, request, errorResponse);
+                if (view != sRemoteWebView || request == null || !request.isForMainFrame()) return;
+                int code = errorResponse != null ? errorResponse.getStatusCode() : 0;
+                if (code != 401 && code != 403) return;
+                if (progressBar != null) progressBar.setVisibility(View.GONE);
+                // Preserve native pairing HTML and signed session cookies; do not retry the URL.
+                if (errorHint != null) {
+                    errorHint.setVisibility(code == 403 ? View.VISIBLE : View.GONE);
+                    if (code == 403) errorHint.setText(RemoteConnectionPolicy.message(code));
+                }
+                ToastHelper.makeText(PureQuickChatSheetActivity.this,
+                        RemoteConnectionPolicy.message(code), Toast.LENGTH_LONG).show();
+            }
         };
+    }
+
+    private void openExternal(String url) {
+        if (url == null) return;
+        Uri uri = Uri.parse(url);
+        if (!"http".equals(uri.getScheme()) && !"https".equals(uri.getScheme())) return;
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE));
+        } catch (RuntimeException ignored) {
+            ToastHelper.makeText(this, "未找到可用的系统浏览器", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private class SheetChromeClient extends WebChromeClient {
@@ -1536,7 +1570,8 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
                 "    btn.click();" +
                 "  } else {" +
                 "    window.location.hash = '';" +
-                "    window.location.href = '/';" +
+                "    window.location.href = " + org.json.JSONObject.quote(sIsRemoteActive
+                        ? DshNavigationPolicy.homePath(sLoadedRemoteUrl) : "/") + ";" +
                 "  }" +
                 "})();";
         activeWeb.evaluateJavascript(js, null);

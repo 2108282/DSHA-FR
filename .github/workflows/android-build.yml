@@ -42,6 +42,11 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Set up Node.js for native remote regressions
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
@@ -78,6 +83,13 @@ jobs:
           python3 tools/test-ssh-surface.py
           python3 tools/test-restore-merge-ssh.py
           python3 tools/test-dialog-layout.py
+
+      - name: 验证原生远程登录与 QuickChat 连接
+        run: |
+          set -euo pipefail
+          python3 -B tools/test-native-remote.py
+          node --test tools/test-quickchat-transport.mjs
+          for script in scripts/start.sh scripts/stop.sh scripts/status.sh scripts/lan-proxy.sh; do bash -n "$script"; done
 
       - name: 执行 Release 编译打包 (:app:assembleStandardRelease)
         run: |

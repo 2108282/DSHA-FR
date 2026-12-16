@@ -113,8 +113,6 @@ public final class Constants {
     public static final String KEY_REMOTE_DSH_URL = "remote_dsh_url";
     /** 多远端 DSH 连接配置列表（JSON 数组）。 */
     public static final String KEY_REMOTE_DSH_LIST = "remote_dsh_list";
-    /** 局域网桥凭据（256-bit，等长比对，v2 键名）。 */
-    public static final String KEY_LAN_TOKEN_V2 = "lan_token_v2";
     /** 容器运行时类型键名。 */
     public static final String KEY_CONTAINER_RUNTIME = "container_runtime";
     /** 常驻后台服务通知（检测核心运转）。 */

@@ -119,7 +119,7 @@ implementation "com.google.guava:listenablefuture:9999.0-empty-to-avoid-conflict
 |---|---|---|---|
 | 3.1 | 默认助理入口 | 极低 | `AndroidManifest` 加 `ASSIST` + `VOICE_COMMAND` intent-filter，透明 Activity 转发到对话页。长按 home 或「Hey Google, ask DSHA」直接进 |
 | 3.2 | 工具权限三档 | 低 | 自动允许 / 每次询问 / 禁止（默认询问）。现在只有危险命令二元确认；`DangerShellGuard` 与 `/app/ask` 读同一个配置 |
-| 3.3 | 局域网二维码 | 低 | 现在要手输 token；生成 `http://<ip>:3081/?token=…` 的二维码贴在工作区页 |
+| 3.3 | 局域网二维码 | 低 | 生成 `http://<ip>:3081/` 的二维码贴在工作区页，使用 DSH 原生登录/配对，不附加独立局域网 token |
 | 3.4 | 构建证明验证指引 | 极低 | 我们已经有 attestation，但 README 没写怎么验：`gh attestation verify --deny-self-hosted-runners` |
 
 ---
