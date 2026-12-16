@@ -104,12 +104,21 @@ class OrdinaryMigrationTest(unittest.TestCase):
         self.migrate()
         with patch.dict(os.environ, {"DSHA_TEST_ROOT": str(self.root), "DSH_HOME": "/root/.dsh"}):
             manager = load(ASSETS / "plugin-manager.py")
-        def remove_dependency(*args, **kwargs):
+        def remove_dependency(args, **kwargs):
+            self.assertEqual(["dsh", "plugin", "--profile", "web", "remove", NAME], args)
+            self.assertEqual(str(self.manifest.parent), kwargs["cwd"])
+            self.assertEqual(str(self.home), kwargs["env"]["DSH_HOME"])
             doc = manager.builtin.read_manifest()
             doc["dependencies"].pop(NAME)
+            doc["dsh"]["profile"]["bundles"].remove(NAME)
             manager.builtin.write_manifest(doc)
-        with patch.object(manager.subprocess, "run", side_effect=remove_dependency):
-            manager.cmd_delete(NAME)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        # The official writer now uses Popen, not subprocess.run. Mock its
+        # adapter and forbid any real process, even when DSH exists locally.
+        with patch.object(manager, "run_official_command", side_effect=remove_dependency) as command, \
+             patch.object(manager.subprocess, "Popen", side_effect=AssertionError("unit test launched a real writer")):
+            self.assertEqual(0, manager.cmd_delete(NAME))
+        command.assert_called_once()
         self.assertFalse(self.managed.exists())
         self.assertNotIn(NAME, self.migrate()["dependencies"])
         self.assertFalse(self.managed.exists())
