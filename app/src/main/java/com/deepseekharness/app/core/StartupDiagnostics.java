@@ -12,6 +12,7 @@ import org.json.JSONObject;
 public final class StartupDiagnostics {
     private final StartupTrace trace = new StartupTrace();
     private final Map<String, String> owners = new LinkedHashMap<>();
+    private final Map<String, String> stepStates = new LinkedHashMap<>();
     private final Context context;
     private String recentError = "";
     private int errorLines;
@@ -20,7 +21,8 @@ public final class StartupDiagnostics {
         begin(generation, false);
     }
     public synchronized void begin(long generation, boolean safe) {
-        owners.clear(); recentError = ""; errorLines = 0; trace.begin(generation, SystemClock.elapsedRealtime(), safe);
+        owners.clear(); stepStates.clear(); recentError = ""; errorLines = 0;
+        trace.begin(generation, SystemClock.elapsedRealtime(), safe);
     }
     public StartupTrace.Snapshot snapshot() { return trace.snapshot(SystemClock.elapsedRealtime()); }
     public void stage(long generation, String stage) {
@@ -45,6 +47,8 @@ public final class StartupDiagnostics {
                         if (!id.isEmpty()) owners.put(key, owners.containsKey(key) && !name.equals(owners.get(key)) ? "" : name);
                     }
                     if ("stage".equals(type)) stage(generation, message);
+                    else if ("step".equals(type)) step(generation, event.optString("id"), event.optString("label"),
+                            event.optString("status"), event.optString("message"));
                     else if ("issue".equals(type)) issue(generation, name, message);
                     else if (!message.isEmpty()) trace.add(generation, SystemClock.elapsedRealtime(), message);
                     continue;
@@ -88,6 +92,31 @@ public final class StartupDiagnostics {
     public void issue(long generation, String name, String detail) {
         trace.issue(generation, SystemClock.elapsedRealtime(), name, detail);
         DiagnosticLog.record(context, "STARTUP_ERROR", name + ": " + SensitiveData.redact(detail));
+    }
+    /** 启动阶段步骤事件：进行中/成功/失败；同一 id 只在状态变化时落一条。 */
+    public synchronized void step(long generation, String id, String label, String status, String message) {
+        if (!trace.isCurrent(generation)) return;
+        if (id == null || id.trim().isEmpty()) id = label == null ? "" : label.trim();
+        if (label == null || label.trim().isEmpty()) label = id;
+        if (status == null) status = "";
+        if (id.isEmpty() && label.isEmpty()) return;
+        String previous = stepStates.get(id);
+        if (status.equals(previous)) return;
+        stepStates.put(id, status);
+        String detail = message == null ? "" : message.replace('\r', ' ').replace('\n', ' ').trim();
+        if (detail.length() > 1200) detail = detail.substring(0, 1200) + "…";
+        String line;
+        if ("running".equals(status)) {
+            line = "[进行中] 启动「" + label + "」…";
+        } else if ("ok".equals(status)) {
+            line = "[成功] " + label + (detail.isEmpty() ? "" : "：" + detail);
+        } else if ("fail".equals(status)) {
+            line = "[失败] " + label + (detail.isEmpty() ? "" : "：" + detail);
+        } else {
+            line = label + (detail.isEmpty() ? "" : "：" + detail);
+        }
+        trace.add(generation, SystemClock.elapsedRealtime(), line);
+        DiagnosticLog.record(context, "STARTUP_STEP", SensitiveData.redact(line));
     }
     public void browserReady(long generation) { trace.browserReady(generation, SystemClock.elapsedRealtime()); }
 

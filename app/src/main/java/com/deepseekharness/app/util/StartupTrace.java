@@ -36,8 +36,8 @@ public final class StartupTrace {
     }
     public synchronized void stage(long expected,long now,String next) {
         if (expected!=generation || next==null || next.equals(stage)) return;
-        add(expected,now,"完成「"+stage+"」，耗时 "+format(now-stageBegan));
-        stage=clean(next);stageBegan=now;add(expected,now,"正在"+stage+"…");
+        add(expected,now,"[成功] 完成「"+stage+"」，耗时 "+format(now-stageBegan));
+        stage=clean(next);stageBegan=now;add(expected,now,"[进行中] 正在"+stage+"…");
     }
     public synchronized void add(long expected,long now,String text) {
         if(expected!=generation || text==null)return;
