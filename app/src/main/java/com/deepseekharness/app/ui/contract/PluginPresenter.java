@@ -447,11 +447,14 @@ public class PluginPresenter implements PluginActions {
         if (base.startsWith("@")) base = base.substring(1);
         base = base.replaceAll("[^A-Za-z0-9._-]", "-");
         String safeVersion = version == null ? "" : version.replaceAll("[^A-Za-z0-9._+-]", "-");
-        return base + (safeVersion.isEmpty() ? "" : "-" + safeVersion) + ".tgz";
+        return base + (safeVersion.isEmpty() ? "" : "-" + safeVersion) + ".tar.gz";
     }
 
     public static String localArchiveBase(String name) {
-        return name == null ? "plugin" : name.replaceAll("[^A-Za-z0-9._-]", "_");
+        String base = name == null ? "plugin" : name;
+        if (base.startsWith("@")) base = base.substring(1);
+        base = base.replace("/", "-");
+        return base.replaceAll("[^A-Za-z0-9._-]", "-");
     }
 
     private void updateExportDialogState(boolean[] checked, List<PluginRepository.Item> items,

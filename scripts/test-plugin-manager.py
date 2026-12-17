@@ -233,7 +233,7 @@ class PluginManagerTest(PluginTestBase):
         self.assertEqual([ok_name], [entry["name"] for entry in result["packages"]])
         self.assertEqual([blocked_name], [entry["name"] for entry in result["skipped"]])
         filename = result["packages"][0]["fileName"]
-        self.assertEqual("sample-demo-2.0.0.tgz", filename)
+        self.assertEqual("sample-demo-2.0.0.tar.gz", filename)
         with tarfile.open(out / filename) as tar:
             self.assertIn("package/package.json", tar.getnames())
         with self.assertRaisesRegex(ValueError, "本机依赖"):
@@ -260,13 +260,14 @@ class PluginManagerTest(PluginTestBase):
         self.manager.cmd_export(json.dumps([name]), str(archive))
         with tarfile.open(archive) as tar:
             names = set(tar.getnames())
-            self.assertIn(name + "/node_modules/@dep/foo/package.json", names)
-            self.assertIn(name + "/node_modules/@dep/foo/index.js", names)
-            self.assertIn(name + "/node_modules/@dep/foo/node_modules/bar/package.json", names)
+            self.assertIn("package.json", names)
+            self.assertIn("node_modules/@dep/foo/package.json", names)
+            self.assertIn("node_modules/@dep/foo/index.js", names)
+            self.assertIn("node_modules/bar/package.json", names)
             self.assertFalse(any(item.startswith("plugins/") for item in names))
         self.assertEqual(0, self.manager.cmd_import(str(archive)))
         self.assertTrue((self.home / "plugin-src" / name / "node_modules/@dep/foo/index.js").is_file())
-        self.assertTrue((self.home / "plugin-src" / name / "node_modules/@dep/foo/node_modules/bar/index.js").is_file())
+        self.assertTrue((self.home / "plugin-src" / name / "node_modules/bar/index.js").is_file())
 
     def test_list_marks_plugins_with_local_dependencies_not_official_exportable(self):
         good = "dsh-good"
@@ -1095,7 +1096,7 @@ class OfficialInstallTransactionTest(PluginTestBase):
         export = self.root / 'actual.tar.gz'
         self.manager.cmd_export('["dsh-demo"]', str(export))
         with tarfile.open(export) as archive:
-            self.assertEqual('2.0.0', json.load(archive.extractfile('dsh-demo/package.json'))['version'])
+            self.assertEqual('2.0.0', json.load(archive.extractfile('package.json'))['version'])
 
     def test_registered_missing_entry_does_not_fall_back_to_old_directory(self):
         self.legacy()
