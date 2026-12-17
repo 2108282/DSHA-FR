@@ -114,7 +114,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
             android:lineSpacingMultiplier="1.3"
-            android:text="• 导出多个压缩包：每个插件生成一个标准 .tgz，可用 dsh 官方安装器逐个安装，也可在本 App 导入。\n• 导出一个压缩包：合并为单个 .tar.gz，仅支持本终端（本 App）导入，dsh 官方安装器无法安装。\n• 含 link / file 本机依赖的插件无法生成官方兼容包，只能使用本终端单包。"
+            android:text="• 逐个导出：每个插件单独生成一个标准 .tgz，可用 dsh 官方安装器安装，也可在本 App 导入。\n• 合并导出：合并为一个扁平结构的 .tar.gz，仅支持本终端（本 App）导入，dsh 官方安装器无法安装。\n• 含 link / file 本机依赖的插件不能逐个导出，只能选择合并导出。"
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -151,7 +151,7 @@
                 android:outlineProvider="background"
                 android:outlineSpotShadowColor="#3847699F"
                 android:stateListAnimator="@animator/btn_press_scale"
-                android:text="确认导出"
+                android:text="逐个导出"
                 android:textAllCaps="false"
                 android:textColor="@color/accent_on"
                 android:textSize="15sp"
@@ -166,7 +166,7 @@
             android:background="@drawable/m3_btn_tonal_expressive"
             android:elevation="0dp"
             android:stateListAnimator="@animator/btn_press_scale"
-            android:text="导出一个压缩包（仅本终端安装）"
+            android:text="合并导出"
             android:textAllCaps="false"
             android:textColor="@color/primary"
             android:textSize="15sp"

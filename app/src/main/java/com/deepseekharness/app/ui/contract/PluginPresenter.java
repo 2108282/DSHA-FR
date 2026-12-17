@@ -475,11 +475,12 @@ public class PluginPresenter implements PluginActions {
             boolean enabled = selectedCount > 0 && blocked.isEmpty();
             confirmBtn.setEnabled(enabled);
             confirmBtn.setAlpha(enabled ? 1.0f : 0.45f);
-            confirmBtn.setText(selectedCount > 1 ? "导出多个压缩包" : "导出插件包（.tgz）");
+            confirmBtn.setText("逐个导出");
         }
         if (localBtn != null) {
             localBtn.setEnabled(selectedCount > 0);
             localBtn.setAlpha(selectedCount > 0 ? 1.0f : 0.45f);
+            localBtn.setText("合并导出");
         }
         if (warningView != null) {
             if (blocked.isEmpty()) {
@@ -487,7 +488,7 @@ public class PluginPresenter implements PluginActions {
                 warningView.setText("");
             } else {
                 warningView.setVisibility(View.VISIBLE);
-                warningView.setText("含本机依赖，无法生成官方兼容包，仅支持「导出一个压缩包（仅本终端）」："
+                warningView.setText("含本机依赖，无法逐个导出，请使用「合并导出」（仅本终端）："
                         + String.join("、", blocked));
             }
         }
