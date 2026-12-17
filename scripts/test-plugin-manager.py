@@ -782,7 +782,7 @@ class OfficialInstallTransactionTest(PluginTestBase):
         export = self.root / 'actual.tar.gz'
         self.manager.cmd_export('["dsh-demo"]', str(export))
         with tarfile.open(export) as archive:
-            self.assertEqual('2.0.0', json.load(archive.extractfile('dsh-demo/package.json'))['version'])
+            self.assertEqual('2.0.0', json.load(archive.extractfile('package.json'))['version'])
 
     def test_registered_missing_entry_does_not_fall_back_to_old_directory(self):
         self.legacy()

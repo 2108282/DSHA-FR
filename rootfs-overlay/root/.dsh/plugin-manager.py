@@ -660,18 +660,18 @@ def expand_archive_tree(archive, path, arc, root_real, state, exclude_dirs=None)
         if child in exclude_dirs:
             continue
         child_path = os.path.join(path, child)
-        child_arc = arc + "/" + child
+        child_arc = (arc + "/" + child) if arc else child
 
         # 遇到软链接：若指向插件外部或循环指向自身，坚决不解引用展开，直接安全跳过！
         if os.path.islink(child_path):
             resolved = os.path.realpath(child_path)
             if resolved == root_real or not resolved.startswith(root_real):
                 continue
-            info = archive.gettarinfo(child_path, arcname=child_arc)
+            info = normalized_tarinfo(archive, child_path, child_arc)
             archive.addfile(info)
             continue
 
-        info = archive.gettarinfo(child_path, arcname=child_arc)
+        info = normalized_tarinfo(archive, child_path, child_arc)
         if not (info.isdir() or info.isfile()):
             continue
         state["count"] += 1
@@ -687,8 +687,20 @@ def expand_archive_tree(archive, path, arc, root_real, state, exclude_dirs=None)
             expand_archive_tree(archive, child_path, child_arc, root_real, state, exclude_dirs)
 
 
-def bundle_archive_dependencies(archive, package, package_dir, package_arc, state, stack):
-    """本终端归档附带已安装依赖，导入端无需再解析 link/file 本地路径。"""
+def normalized_tarinfo(archive, path, arcname):
+    """统一归档权限与属主，避免导出 0600 文件在其他环境不可读。"""
+    info = archive.gettarinfo(path, arcname=arcname)
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    if info.isdir():
+        info.mode = 0o755
+    elif info.isfile():
+        info.mode = 0o755 if info.mode & 0o111 else 0o644
+    return info
+
+
+def bundle_archive_dependencies(archive, package, package_dir, package_arc, root_arc, state, stack):
+    """本终端归档附带已安装依赖，优先扁平提升到插件根 node_modules。"""
     if not isinstance(package, dict):
         return
     specs = {}
@@ -702,13 +714,18 @@ def bundle_archive_dependencies(archive, package, package_dir, package_arc, stat
         target = resolve_dependency_dir(package_dir, name, specs[name])
         if not target:
             continue
-        dep_arc = package_arc + "/node_modules/" + name
+        root_candidate = (root_arc + "/node_modules/" + name) if root_arc else ("node_modules/" + name)
+        existing = state["placed"].get(root_candidate)
+        if existing == target:
+            continue
+        dep_arc = root_candidate if existing is None else (
+            (package_arc + "/node_modules/" + name) if package_arc else ("node_modules/" + name))
         if dep_arc in state["placed"]:
             continue
-        state["placed"].add(dep_arc)
+        state["placed"][dep_arc] = target
         if target in stack:
             continue
-        info = archive.gettarinfo(target, arcname=dep_arc)
+        info = normalized_tarinfo(archive, target, dep_arc)
         state["count"] += 1
         if state["count"] > MAX_FILES:
             raise ValueError("导出内容过大，请减少所选插件")
@@ -717,7 +734,7 @@ def bundle_archive_dependencies(archive, package, package_dir, package_arc, stat
         dependency_package = read_json(os.path.join(target, "package.json"), {})
         stack.add(target)
         try:
-            bundle_archive_dependencies(archive, dependency_package, target, dep_arc, state, stack)
+            bundle_archive_dependencies(archive, dependency_package, target, dep_arc, root_arc, state, stack)
         finally:
             stack.discard(target)
 
@@ -742,12 +759,14 @@ def cmd_export(names, out):
         raise ValueError("请选择 1–30 个插件")
     out = local(out)
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    state = {"total": 0, "count": 0, "placed": set()}
+    state = {"total": 0, "count": 0, "placed": {}}
     used_dirs = set()
 
     try:
         with tarfile.open(out, "w:gz", dereference=False) as archive:
-            for name in dict.fromkeys(names):
+            unique_names = list(dict.fromkeys(names))
+            single = len(unique_names) == 1
+            for name in unique_names:
                 if builtin.is_official_bundle(name):
                     raise ValueError("官方核心不提供独立导出")
                 directory = resolve_plugin_dir(name)
@@ -755,11 +774,12 @@ def cmd_export(names, out):
                     raise ValueError("找不到插件实体：" + str(name))
                 real_root = os.path.realpath(directory)
                 pkg = read_json(os.path.join(real_root, "package.json"), {})
-                arc_root = local_export_dirname(name, used_dirs)
-                archive.addfile(archive.gettarinfo(real_root, arcname=arc_root))
-                state["count"] += 1
+                arc_root = "" if single else local_export_dirname(name, used_dirs)
+                if arc_root:
+                    archive.addfile(normalized_tarinfo(archive, real_root, arc_root))
+                    state["count"] += 1
                 expand_archive_tree(archive, real_root, arc_root, real_root, state)
-                bundle_archive_dependencies(archive, pkg, real_root, arc_root, state, set())
+                bundle_archive_dependencies(archive, pkg, real_root, arc_root, arc_root, state, set())
         if os.path.getsize(out) > MAX_DOWNLOAD:
             raise ValueError("导出包超过 256 MiB，请减少插件数量")
     except Exception:
@@ -790,15 +810,15 @@ def official_export_filename(name, version):
     base = name[1:] if name.startswith("@") else name
     base = re.sub(r"[^A-Za-z0-9._-]", "-", base)
     safe_version = re.sub(r"[^A-Za-z0-9._+-]", "-", str(version or ""))
-    return base + "-" + (safe_version or "0.0.0") + ".tgz"
+    return base + "-" + (safe_version or "0.0.0") + ".tar.gz"
 
 
 def write_official_package(directory, out):
     """按 npm pack 布局写入 package/ 顶层目录，供官方 pnpm 安装器识别。"""
     real_root = os.path.realpath(directory)
-    state = {"total": 0, "count": 0, "placed": set()}
+    state = {"total": 0, "count": 0, "placed": {}}
     with tarfile.open(out, "w:gz", dereference=False) as archive:
-        archive.addfile(archive.gettarinfo(real_root, arcname="package"))
+        archive.addfile(normalized_tarinfo(archive, real_root, "package"))
         state["count"] += 1
         expand_archive_tree(archive, real_root, "package", real_root, state)
     if os.path.getsize(out) > MAX_DOWNLOAD:
