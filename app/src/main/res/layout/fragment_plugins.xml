@@ -312,7 +312,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
                     android:lineSpacingMultiplier="1.8"
-                    android:text="• 链接安装：支持 GitHub 仓库、分支与子目录、Release 附件和 HTTPS 压缩包直链。\n• npm安装：直接输入插件名安装。\n• 本地导入：支持 ZIP、TAR、TAR.GZ、TGZ。\n• 导出分享：导出插件包可在其他dsh安装。"
+                    android:text="• 链接安装：支持 GitHub 仓库、分支与子目录、Release 附件和 HTTPS 压缩包直链。\n• npm安装：直接输入插件名安装。\n• 本地导入：支持 ZIP、TAR、TAR.GZ、TGZ。\n• 导出分享：多个压缩包为标准 npm 包，可在官方 dsh 安装器逐个安装；单个压缩包仅支持本终端（本 App）导入。"
                     android:textColor="@color/text_muted"
                     android:textSize="13sp" />
             </com.deepseekharness.app.ui.ModernCardView>

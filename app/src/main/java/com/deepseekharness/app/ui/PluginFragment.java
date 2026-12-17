@@ -91,6 +91,7 @@ public class PluginFragment extends Fragment implements PluginPresenter.ViewCall
     private boolean lastPluginCheckFailed;
 
     private ArrayList<String> pendingExports = new ArrayList<>();
+    private String pendingExportMode = "";
     private Uri pendingImport;
     private AlertDialog previewDialog;
 
@@ -130,10 +131,35 @@ public class PluginFragment extends Fragment implements PluginPresenter.ViewCall
 
     private final ActivityResultLauncher<String> exportPicker = registerForActivityResult(
             new ActivityResultContracts.CreateDocument("application/gzip"), uri -> {
-                if (uri != null && !pendingExports.isEmpty()) {
-                    repository.exportArchives(new ArrayList<>(pendingExports), uri);
-                }
+                String mode = pendingExportMode;
+                ArrayList<String> exports = new ArrayList<>(pendingExports);
                 pendingExports.clear();
+                pendingExportMode = "";
+                if (uri == null || exports.isEmpty()) return;
+                if (repository == null) repository = new ViewModelProvider(requireActivity()).get(PluginRepository.class);
+                if (PluginPresenter.EXPORT_OFFICIAL_SINGLE.equals(mode)) {
+                    repository.exportOfficialArchive(exports.get(0), uri);
+                } else {
+                    repository.exportArchives(exports, uri);
+                }
+            });
+
+    private final ActivityResultLauncher<Intent> exportTreePicker = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (repository == null) repository = new ViewModelProvider(requireActivity()).get(PluginRepository.class);
+                Intent data = result.getData();
+                Uri treeUri = data == null ? null : data.getData();
+                ArrayList<String> exports = new ArrayList<>(pendingExports);
+                String mode = pendingExportMode;
+                pendingExports.clear();
+                pendingExportMode = "";
+                if (result.getResultCode() != android.app.Activity.RESULT_OK || treeUri == null) {
+                    repository.selectionMessage("未选择保存目录，官方兼容插件包未导出。");
+                    return;
+                }
+                if (PluginPresenter.EXPORT_OFFICIAL_MULTI.equals(mode) && !exports.isEmpty()) {
+                    repository.exportOfficialPackages(exports, treeUri);
+                }
             });
 
     @Nullable
@@ -203,6 +229,7 @@ public class PluginFragment extends Fragment implements PluginPresenter.ViewCall
             presenter.setEnabledFirst(saved.getBoolean("enabledFirst", false));
             ArrayList<String> names = saved.getStringArrayList("pendingExports");
             if (names != null) pendingExports = names;
+            pendingExportMode = saved.getString("pendingExportMode", "");
             String imported = saved.getString("pendingImport");
             if (imported != null) pendingImport = Uri.parse(imported);
         }
@@ -296,6 +323,7 @@ public class PluginFragment extends Fragment implements PluginPresenter.ViewCall
             state.putBoolean("enabledFirst", presenter.isEnabledFirst());
         }
         state.putStringArrayList("pendingExports", pendingExports);
+        state.putString("pendingExportMode", pendingExportMode);
         if (pendingImport != null) state.putString("pendingImport", pendingImport.toString());
     }
 
@@ -456,12 +484,18 @@ public class PluginFragment extends Fragment implements PluginPresenter.ViewCall
     }
 
     @Override
-    public void onLaunchExport(String fileName, ArrayList<String> selectedPlugins) {
+    public void onLaunchExport(String mode, String fileName, ArrayList<String> selectedPlugins) {
         this.pendingExports = selectedPlugins;
+        this.pendingExportMode = mode == null ? PluginPresenter.EXPORT_LOCAL : mode;
         try {
-            exportPicker.launch(fileName);
+            if (PluginPresenter.EXPORT_OFFICIAL_MULTI.equals(this.pendingExportMode)) {
+                exportTreePicker.launch(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE));
+            } else {
+                exportPicker.launch(fileName == null || fileName.isEmpty() ? "plugins.tar.gz" : fileName);
+            }
         } catch (Exception error) {
             pendingExports.clear();
+            pendingExportMode = "";
             ToastHelper.makeText(requireContext(), "无法打开保存位置选择器", Toast.LENGTH_SHORT).show();
         }
     }
@@ -856,7 +890,13 @@ public class PluginFragment extends Fragment implements PluginPresenter.ViewCall
                 holder.btnExport.setOnClickListener(v -> {
                     ArrayList<String> list = new ArrayList<>();
                     list.add(item.name);
-                    onLaunchExport(item.name + ".tar.gz", list);
+                    if (item.officialExportable) {
+                        onLaunchExport(PluginPresenter.EXPORT_OFFICIAL_SINGLE,
+                                PluginPresenter.officialFileName(item.name, item.version), list);
+                    } else {
+                        onLaunchExport(PluginPresenter.EXPORT_LOCAL,
+                                PluginPresenter.localArchiveBase(item.name) + ".tar.gz", list);
+                    }
                 });
             }
             if (holder.btnUninstall != null) {

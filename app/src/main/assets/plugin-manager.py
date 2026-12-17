@@ -596,49 +596,139 @@ def resolve_plugin_dir(name):
     return builtin.find_official_pkg_dir(name)
 
 
+EXPORT_EXCLUDE_DIRS = {"node_modules", ".git", ".cache", "__pycache__", ".DS_Store", ".npm", ".pnpm-store"}
+LOCAL_DEPENDENCY_PREFIXES = ("link:", "file:", "workspace:", "portal:")
+
+
+def local_dependency_issues(pkg):
+    """返回包清单里无法交给官方安装器的本机依赖说明。"""
+    if not isinstance(pkg, dict):
+        return []
+    specs = {}
+    for section in ("dependencies", "optionalDependencies"):
+        value = pkg.get(section) or {}
+        if isinstance(value, dict):
+            specs.update(value)
+    issues = []
+    for name, spec in specs.items():
+        if not isinstance(spec, str):
+            continue
+        text = spec.strip()
+        if text.startswith(LOCAL_DEPENDENCY_PREFIXES) or text.startswith(("/", "./", "../")) \
+                or re.match(r"^[A-Za-z]:[\\/]", text):
+            issues.append(str(name) + " (" + text + ")")
+    return issues
+
+
+def resolve_dependency_dir(base_dir, name, spec):
+    """按插件实际安装位置解析依赖实体，跟随 pnpm/link 软链。"""
+    if not builtin.valid_name(name) or not isinstance(spec, str):
+        return None
+    text = spec.strip()
+    if text.startswith(("file:", "link:")):
+        raw = text.split(":", 1)[1]
+        if not raw:
+            return None
+        candidate = local(raw if os.path.isabs(raw) else os.path.join(base_dir, raw))
+        candidate = os.path.realpath(candidate)
+        package = read_json(os.path.join(candidate, "package.json"), {})
+        return candidate if isinstance(package, dict) and package.get("name") == name else None
+    if text.startswith(("workspace:", "portal:")):
+        return None
+    current = os.path.realpath(base_dir)
+    for _ in range(12):
+        if os.path.basename(current) == "node_modules":
+            candidate = os.path.join(current, *name.split("/"))
+        else:
+            candidate = os.path.join(current, "node_modules", *name.split("/"))
+        if os.path.isdir(candidate):
+            target = os.path.realpath(candidate)
+            package = read_json(os.path.join(target, "package.json"), {})
+            return target if isinstance(package, dict) and package.get("name") == name else None
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return None
+
+
+def expand_archive_tree(archive, path, arc, root_real, state, exclude_dirs=None):
+    exclude_dirs = EXPORT_EXCLUDE_DIRS if exclude_dirs is None else exclude_dirs
+    if not os.path.exists(path):
+        return
+    for child in sorted(os.listdir(path)):
+        if child in exclude_dirs:
+            continue
+        child_path = os.path.join(path, child)
+        child_arc = arc + "/" + child
+
+        # 遇到软链接：若指向插件外部或循环指向自身，坚决不解引用展开，直接安全跳过！
+        if os.path.islink(child_path):
+            resolved = os.path.realpath(child_path)
+            if resolved == root_real or not resolved.startswith(root_real):
+                continue
+            info = archive.gettarinfo(child_path, arcname=child_arc)
+            archive.addfile(info)
+            continue
+
+        info = archive.gettarinfo(child_path, arcname=child_arc)
+        if not (info.isdir() or info.isfile()):
+            continue
+        state["count"] += 1
+        state["total"] += info.size
+        if state["total"] > MAX_EXPANDED or state["count"] > MAX_FILES:
+            raise ValueError("导出内容过大，请减少所选插件")
+
+        if info.isfile():
+            with open(child_path, "rb") as stream:
+                archive.addfile(info, stream)
+        elif info.isdir():
+            archive.addfile(info)
+            expand_archive_tree(archive, child_path, child_arc, root_real, state, exclude_dirs)
+
+
+def bundle_archive_dependencies(archive, package, package_dir, package_arc, state, stack):
+    """本终端归档附带已安装依赖，导入端无需再解析 link/file 本地路径。"""
+    if not isinstance(package, dict):
+        return
+    specs = {}
+    for section in ("dependencies", "optionalDependencies"):
+        value = package.get(section) or {}
+        if isinstance(value, dict):
+            specs.update({key: val for key, val in value.items() if isinstance(val, str)})
+    for name in sorted(specs):
+        if not builtin.valid_name(name):
+            continue
+        target = resolve_dependency_dir(package_dir, name, specs[name])
+        if not target:
+            continue
+        dep_arc = package_arc + "/node_modules/" + name
+        if dep_arc in state["placed"]:
+            continue
+        state["placed"].add(dep_arc)
+        if target in stack:
+            continue
+        info = archive.gettarinfo(target, arcname=dep_arc)
+        state["count"] += 1
+        if state["count"] > MAX_FILES:
+            raise ValueError("导出内容过大，请减少所选插件")
+        archive.addfile(info)
+        expand_archive_tree(archive, target, dep_arc, target, state)
+        dependency_package = read_json(os.path.join(target, "package.json"), {})
+        stack.add(target)
+        try:
+            bundle_archive_dependencies(archive, dependency_package, target, dep_arc, state, stack)
+        finally:
+            stack.discard(target)
+
+
 def cmd_export(names, out):
     names = json.loads(names)
     if not isinstance(names, list) or not names or len(names) > 30:
         raise ValueError("请选择 1–30 个插件")
     out = local(out)
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    total, count = 0, 0
-    EXCLUDE_DIRS = {"node_modules", ".git", ".cache", "__pycache__", ".DS_Store", ".npm", ".pnpm-store"}
-
-    def add_tree(archive, path, arc, root_real):
-        nonlocal total, count
-        if not os.path.exists(path):
-            return
-
-        for child in sorted(os.listdir(path)):
-            if child in EXCLUDE_DIRS:
-                continue
-            child_path = os.path.join(path, child)
-            child_arc = arc + "/" + child
-
-            # 遇到软链接：若指向插件外部或循环指向自身，坚决不解引用展开，直接安全跳过！
-            if os.path.islink(child_path):
-                resolved = os.path.realpath(child_path)
-                if resolved == root_real or not resolved.startswith(root_real):
-                    continue
-                info = archive.gettarinfo(child_path, arcname=child_arc)
-                archive.addfile(info)
-                continue
-
-            info = archive.gettarinfo(child_path, arcname=child_arc)
-            if not (info.isdir() or info.isfile()):
-                continue
-            count += 1
-            total += info.size
-            if total > MAX_EXPANDED or count > MAX_FILES:
-                raise ValueError("导出内容过大，请减少所选插件")
-
-            if info.isfile():
-                with open(child_path, "rb") as stream:
-                    archive.addfile(info, stream)
-            elif info.isdir():
-                archive.addfile(info)
-                add_tree(archive, child_path, child_arc, root_real)
+    state = {"total": 0, "count": 0, "placed": set()}
 
     try:
         with tarfile.open(out, "w:gz", dereference=False) as archive:
@@ -649,16 +739,102 @@ def cmd_export(names, out):
                 if not directory:
                     raise ValueError("找不到插件实体：" + str(name))
                 real_root = os.path.realpath(directory)
+                pkg = read_json(os.path.join(real_root, "package.json"), {})
                 arc_root = "plugins/" + name
                 archive.addfile(archive.gettarinfo(real_root, arcname=arc_root))
-                add_tree(archive, real_root, arc_root, real_root)
+                state["count"] += 1
+                expand_archive_tree(archive, real_root, arc_root, real_root, state)
+                bundle_archive_dependencies(archive, pkg, real_root, arc_root, state, set())
         if os.path.getsize(out) > MAX_DOWNLOAD:
             raise ValueError("导出包超过 256 MiB，请减少插件数量")
     except Exception:
         if os.path.isfile(out):
             os.remove(out)
         raise
-    result("ok", "插件包已生成", path=out)
+    result("ok", "本终端插件包已生成（仅支持本 App 导入）", path=out)
+    return 0
+
+
+def _official_export_source(name):
+    if not builtin.valid_name(name):
+        raise ValueError("无效的插件名称")
+    if builtin.is_official_bundle(name):
+        raise ValueError("官方核心不提供独立导出")
+    directory = resolve_plugin_dir(name)
+    if not directory:
+        raise ValueError("找不到插件实体：" + str(name))
+    pkg = plugin_package(directory)
+    issues = local_dependency_issues(pkg)
+    if issues:
+        raise ValueError(pkg.get("name", name) + " 包含本机依赖，无法生成官方兼容包："
+                         + "、".join(issues) + "；请改用「导出一个压缩包（仅本终端）」")
+    return directory, pkg
+
+
+def official_export_filename(name, version):
+    base = name[1:] if name.startswith("@") else name
+    base = re.sub(r"[^A-Za-z0-9._-]", "-", base)
+    safe_version = re.sub(r"[^A-Za-z0-9._+-]", "-", str(version or ""))
+    return base + "-" + (safe_version or "0.0.0") + ".tgz"
+
+
+def write_official_package(directory, out):
+    """按 npm pack 布局写入 package/ 顶层目录，供官方 pnpm 安装器识别。"""
+    real_root = os.path.realpath(directory)
+    state = {"total": 0, "count": 0, "placed": set()}
+    with tarfile.open(out, "w:gz", dereference=False) as archive:
+        archive.addfile(archive.gettarinfo(real_root, arcname="package"))
+        state["count"] += 1
+        expand_archive_tree(archive, real_root, "package", real_root, state)
+    if os.path.getsize(out) > MAX_DOWNLOAD:
+        raise ValueError("插件包超过 256 MiB")
+
+
+def cmd_export_official(name, out):
+    directory, _ = _official_export_source(name)
+    out = local(out)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    try:
+        write_official_package(directory, out)
+    except Exception:
+        if os.path.isfile(out):
+            os.remove(out)
+        raise
+    result("ok", "官方兼容插件包已生成", path=out)
+    return 0
+
+
+def cmd_export_official_dir(names, out_dir):
+    names = json.loads(names)
+    if not isinstance(names, list) or not names or len(names) > 30:
+        raise ValueError("请选择 1–30 个插件")
+    out_dir = local(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    packages, skipped = [], []
+    for name in dict.fromkeys(names):
+        try:
+            directory, pkg = _official_export_source(name)
+            filename = official_export_filename(name, pkg.get("version", ""))
+            path = os.path.join(out_dir, filename)
+            try:
+                write_official_package(directory, path)
+            except Exception:
+                if os.path.isfile(path):
+                    os.remove(path)
+                raise
+            packages.append({"name": name, "fileName": filename, "path": path})
+        except Exception as error:
+            skipped.append({"name": str(name), "reason": str(error)})
+    if not packages:
+        message = "没有可导出的官方兼容插件包：\n" + "\n".join(
+            item["name"] + "：" + item["reason"] for item in skipped)
+        result("error", message, packages=[], skipped=skipped)
+        return 1
+    message = "已生成 %d 个官方兼容插件包，可用 dsh 官方安装器逐个安装，也可在本 App 导入。" % len(packages)
+    if skipped:
+        message += "\n未导出（仅支持本终端单包）：\n" + "\n".join(
+            item["name"] + "：" + item["reason"] for item in skipped)
+    result("ok", message, packages=packages, skipped=skipped)
     return 0
 
 
@@ -1197,6 +1373,7 @@ def cmd_list():
         plugin_enabled = name in bundles
 
         desc = pkg.get("description", "")
+        export_issues = [] if official or not directory else local_dependency_issues(pkg)
         if official:
             OFFICIAL_DESC_MAP = {
                 "@deepseek-ai/dsh-base": "官方核心基础运行时",
@@ -1212,6 +1389,8 @@ def cmd_list():
                           installPath=container_path(os.path.realpath(directory)) if directory else "",
                           source=sources.get(name, "") or repository_url(pkg),
                           exportable=not official and directory is not None,
+                          officialExportable=not official and directory is not None and not export_issues,
+                          officialExportReason="、".join(export_issues),
                           deletable=not official and name not in builtin.builtin_names()))
         update = updates.get(name, {})
         previous = lifecycle().history_info(name) if not official else {}
@@ -1274,6 +1453,12 @@ def _dispatch():
         if args[0] == "export" and len(args) == 3:
             with builtin.operation_lock():
                 return cmd_export(args[1], args[2])
+        if args[0] == "export-npm" and len(args) == 3:
+            with builtin.operation_lock():
+                return cmd_export_official(args[1], args[2])
+        if args[0] == "export-npm-dir" and len(args) == 3:
+            with builtin.operation_lock():
+                return cmd_export_official_dir(args[1], args[2])
         if args[0] == "delete" and len(args) == 2:
             return cmd_delete(args[1])
         if args[0] == "download" and len(args) == 2:

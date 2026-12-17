@@ -42,10 +42,14 @@ import java.util.Locale;
  */
 public class PluginPresenter implements PluginActions {
 
+    public static final String EXPORT_OFFICIAL_SINGLE = "official-single";
+    public static final String EXPORT_OFFICIAL_MULTI = "official-multi";
+    public static final String EXPORT_LOCAL = "local";
+
     public interface ViewCallback {
         void onRender(PluginUiState state);
         void onLaunchImport(Intent intent);
-        void onLaunchExport(String fileName, ArrayList<String> selectedPlugins);
+        void onLaunchExport(String mode, String fileName, ArrayList<String> selectedPlugins);
         void onShowInstallPreview(PluginRepository.Preview preview);
         void onScrollToTop();
         void onSetLinkInputText(String text);
@@ -253,10 +257,12 @@ public class PluginPresenter implements PluginActions {
 
         TextView dialogExportSub = dialogView.findViewById(R.id.dialogExportSub);
         TextView dialogExportToggleAll = dialogView.findViewById(R.id.dialogExportToggleAll);
+        TextView dialogExportWarning = dialogView.findViewById(R.id.dialogExportWarning);
         View exportScrollView = dialogView.findViewById(R.id.dialogExportScrollView);
         LinearLayout listContainer = dialogView.findViewById(R.id.dialogExportListContainer);
         Button btnCancel = dialogView.findViewById(R.id.btnDialogCancel);
         Button btnConfirm = dialogView.findViewById(R.id.btnDialogConfirm);
+        Button btnExportLocal = dialogView.findViewById(R.id.btnDialogExportLocal);
 
         final int totalCount = exportableItems.size();
         final boolean[] checked = new boolean[totalCount];
@@ -336,18 +342,27 @@ public class PluginPresenter implements PluginActions {
                     badgeLp.setMarginStart(dp8);
                     row.addView(badge, badgeLp);
                 }
+                if (!item.officialExportable) {
+                    ModernBadgeView localBadge = new ModernBadgeView(activity);
+                    localBadge.setBadge(true, "仅本终端");
+                    LinearLayout.LayoutParams localLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, badgeHeight);
+                    localLp.setMarginStart(dp8);
+                    row.addView(localBadge, localLp);
+                }
 
                 row.setOnClickListener(v -> {
                     checked[index] = !checked[index];
                     cb.setChecked(checked[index]);
-                    updateExportDialogState(checked, totalCount, dialogExportSub, dialogExportToggleAll, btnConfirm);
+                    updateExportDialogState(checked, exportableItems, dialogExportSub, dialogExportToggleAll,
+                            dialogExportWarning, btnConfirm, btnExportLocal);
                 });
 
                 listContainer.addView(row);
             }
         }
 
-        updateExportDialogState(checked, totalCount, dialogExportSub, dialogExportToggleAll, btnConfirm);
+        updateExportDialogState(checked, exportableItems, dialogExportSub, dialogExportToggleAll,
+                dialogExportWarning, btnConfirm, btnExportLocal);
 
         if (dialogExportToggleAll != null) {
             if (palette.isMonetActive) {
@@ -365,7 +380,8 @@ public class PluginPresenter implements PluginActions {
                         checkBoxes.get(i).setChecked(target);
                     }
                 }
-                updateExportDialogState(checked, totalCount, dialogExportSub, dialogExportToggleAll, btnConfirm);
+                updateExportDialogState(checked, exportableItems, dialogExportSub, dialogExportToggleAll,
+                        dialogExportWarning, btnConfirm, btnExportLocal);
             });
         }
 
@@ -388,25 +404,66 @@ public class PluginPresenter implements PluginActions {
             }
             btnConfirm.setOnClickListener(v -> {
                 ArrayList<String> selected = new ArrayList<>();
+                String singleVersion = "";
+                for (int i = 0; i < totalCount; i++) {
+                    if (checked[i]) {
+                        selected.add(exportableItems.get(i).name);
+                        singleVersion = exportableItems.get(i).version;
+                    }
+                }
+                if (selected.isEmpty()) return;
+                for (int i = 0; i < totalCount; i++) {
+                    if (checked[i] && !exportableItems.get(i).officialExportable) return;
+                }
+                dialog.dismiss();
+                if (selected.size() == 1) {
+                    callback.onLaunchExport(EXPORT_OFFICIAL_SINGLE,
+                            officialFileName(selected.get(0), singleVersion), selected);
+                } else {
+                    callback.onLaunchExport(EXPORT_OFFICIAL_MULTI, "", selected);
+                }
+            });
+        }
+
+        if (btnExportLocal != null) {
+            btnExportLocal.setOnClickListener(v -> {
+                ArrayList<String> selected = new ArrayList<>();
                 for (int i = 0; i < totalCount; i++) {
                     if (checked[i]) selected.add(exportableItems.get(i).name);
                 }
-                if (!selected.isEmpty()) {
-                    dialog.dismiss();
-                    String name = selected.size() == 1 ? selected.get(0).replaceAll("[^A-Za-z0-9._-]", "_") : "DSHA-plugins";
-                    String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-                    callback.onLaunchExport(name + "-" + stamp + ".tar.gz", selected);
-                }
+                if (selected.isEmpty()) return;
+                dialog.dismiss();
+                String name = selected.size() == 1 ? localArchiveBase(selected.get(0)) : "DSHA-plugins";
+                String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+                callback.onLaunchExport(EXPORT_LOCAL, name + "-" + stamp + ".tar.gz", selected);
             });
         }
 
         dialog.show();
     }
 
-    private void updateExportDialogState(boolean[] checked, int total, TextView subView, TextView toggleAllView, Button confirmBtn) {
+    public static String officialFileName(String name, String version) {
+        String base = name == null ? "plugin" : name;
+        if (base.startsWith("@")) base = base.substring(1);
+        base = base.replaceAll("[^A-Za-z0-9._-]", "-");
+        String safeVersion = version == null ? "" : version.replaceAll("[^A-Za-z0-9._+-]", "-");
+        return base + (safeVersion.isEmpty() ? "" : "-" + safeVersion) + ".tgz";
+    }
+
+    public static String localArchiveBase(String name) {
+        return name == null ? "plugin" : name.replaceAll("[^A-Za-z0-9._-]", "_");
+    }
+
+    private void updateExportDialogState(boolean[] checked, List<PluginRepository.Item> items,
+                                         TextView subView, TextView toggleAllView, TextView warningView,
+                                         Button confirmBtn, Button localBtn) {
         int selectedCount = 0;
-        for (boolean c : checked) {
-            if (c) selectedCount++;
+        int total = checked.length;
+        List<String> blocked = new ArrayList<>();
+        for (int i = 0; i < total; i++) {
+            if (!checked[i]) continue;
+            selectedCount++;
+            if (i < items.size() && !items.get(i).officialExportable) blocked.add(items.get(i).name);
         }
         if (subView != null) {
             subView.setText("已选择 " + selectedCount + " / " + total + " 个插件：");
@@ -415,8 +472,24 @@ public class PluginPresenter implements PluginActions {
             toggleAllView.setText(selectedCount == total ? "取消全选" : "全选");
         }
         if (confirmBtn != null) {
-            confirmBtn.setEnabled(selectedCount > 0);
-            confirmBtn.setAlpha(selectedCount > 0 ? 1.0f : 0.45f);
+            boolean enabled = selectedCount > 0 && blocked.isEmpty();
+            confirmBtn.setEnabled(enabled);
+            confirmBtn.setAlpha(enabled ? 1.0f : 0.45f);
+            confirmBtn.setText(selectedCount > 1 ? "导出多个压缩包" : "导出插件包（.tgz）");
+        }
+        if (localBtn != null) {
+            localBtn.setEnabled(selectedCount > 0);
+            localBtn.setAlpha(selectedCount > 0 ? 1.0f : 0.45f);
+        }
+        if (warningView != null) {
+            if (blocked.isEmpty()) {
+                warningView.setVisibility(View.GONE);
+                warningView.setText("");
+            } else {
+                warningView.setVisibility(View.VISIBLE);
+                warningView.setText("含本机依赖，无法生成官方兼容包，仅支持「导出一个压缩包（仅本终端）」："
+                        + String.join("、", blocked));
+            }
         }
     }
 

@@ -3,7 +3,7 @@
 . /etc/profile.d/dsha-runtime-env.sh
 case "$1" in
     install) shift; exec python3 /root/.dsh/plugin-manager.py npm "$@" ;;
-    import|export|delete|list|check-updates|rollback|safe-mode) exec python3 /root/.dsh/plugin-manager.py "$@" ;;
+    import|export|export-npm|export-npm-dir|delete|list|check-updates|rollback|safe-mode) exec python3 /root/.dsh/plugin-manager.py "$@" ;;
     *) printf '%s\n' '用法：dsha-plugin install <npm包名[@版本]>' \
             '      dsha-plugin import <插件压缩包路径>' \
             '      dsha-plugin list | delete <插件名>' \

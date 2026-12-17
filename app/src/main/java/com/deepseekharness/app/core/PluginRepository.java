@@ -59,6 +59,8 @@ public final class PluginRepository extends AndroidViewModel {
         public final String latestVersion, updatePreviewId, updateMessage, rollbackVersion, compatibility;
         public final boolean updateAvailable;
         public final boolean enabled, builtin, official, available, exportable, deletable;
+        public final boolean officialExportable;
+        public final String officialExportReason;
         Item(JSONObject json) {
             name = json.optString("name");
             description = json.optString("description");
@@ -70,6 +72,8 @@ public final class PluginRepository extends AndroidViewModel {
             official = json.optBoolean("official");
             available = json.optBoolean("available");
             exportable = json.optBoolean("exportable");
+            officialExportable = json.optBoolean("officialExportable");
+            officialExportReason = json.optString("officialExportReason");
             deletable = json.optBoolean("deletable");
             latestVersion = json.optString("latestVersion");
             updatePreviewId = json.optString("updatePreviewId");
@@ -367,7 +371,7 @@ public final class PluginRepository extends AndroidViewModel {
                     copy(in, out);
                 }
                 saved = true;
-                return "已将 " + names.size() + " 个插件导出到所选位置，可在另一台 DSHA 中导入";
+                return "已将 " + names.size() + " 个插件导出为本终端压缩包，仅支持在本 App 中导入";
             } finally {
                 temporary.delete();
                 cleanup(proot, container);
@@ -375,6 +379,101 @@ public final class PluginRepository extends AndroidViewModel {
                     try { DocumentsContract.deleteDocument(getApplication().getContentResolver(), uri); }
                     catch (Exception ignored) { }
                 }
+            }
+        });
+    }
+
+    /** 单插件官方兼容导出：npm pack 布局 .tgz，供 dsh 官方安装器或本 App 导入。 */
+    public void exportOfficialArchive(String name, Uri uri) {
+        submit("正在生成官方兼容插件包…", proot -> {
+            File temporary = File.createTempFile("plugin-export-", ".tgz", getApplication().getCacheDir());
+            String container = "/root/.dsh/plugin-export-" + UUID.randomUUID() + ".tgz";
+            boolean saved = false;
+            try {
+                JSONObject output = result(proot.runPluginManager("export-npm "
+                        + ShellQuote.arg(name) + " " + ShellQuote.arg(container)));
+                if (!"ok".equals(output.optString("status"))) throw new IOException(output.optString("message"));
+                if (!proot.pullFileFromContainer(container, temporary)) throw new IOException("插件包取回失败");
+                try (InputStream in = new FileInputStream(temporary);
+                     OutputStream out = getApplication().getContentResolver().openOutputStream(uri, "wt")) {
+                    copy(in, out);
+                }
+                saved = true;
+                return "已导出官方兼容插件包，可用 dsh 官方安装器或本 App 导入";
+            } finally {
+                temporary.delete();
+                cleanup(proot, container);
+                if (!saved) {
+                    try { DocumentsContract.deleteDocument(getApplication().getContentResolver(), uri); }
+                    catch (Exception ignored) { }
+                }
+            }
+        });
+    }
+
+    /** 多插件官方兼容导出：在用户选择的目录下为每个插件生成一个 .tgz。 */
+    public void exportOfficialPackages(List<String> names, Uri treeUri) {
+        submit("正在生成官方兼容插件包…", proot -> {
+            String containerDir = "/root/.dsh/plugin-export-" + UUID.randomUUID();
+            List<Uri> created = new ArrayList<>();
+            List<String> skipped = new ArrayList<>();
+            int saved = 0;
+            try {
+                JSONObject output = result(proot.runPluginManager("export-npm-dir "
+                        + ShellQuote.arg(new JSONArray(names).toString()) + " " + ShellQuote.arg(containerDir)));
+                JSONArray skippedArray = output.optJSONArray("skipped");
+                if (skippedArray != null) {
+                    for (int i = 0; i < skippedArray.length(); i++) {
+                        JSONObject item = skippedArray.getJSONObject(i);
+                        skipped.add(item.optString("name") + "：" + item.optString("reason"));
+                    }
+                }
+                JSONArray packages = output.optJSONArray("packages");
+                if (!"ok".equals(output.optString("status")) || packages == null || packages.length() == 0) {
+                    throw new IOException(output.optString("message"));
+                }
+                for (int i = 0; i < packages.length(); i++) {
+                    JSONObject entry = packages.getJSONObject(i);
+                    String fileName = entry.getString("fileName");
+                    String containerPath = entry.getString("path");
+                    File temporary = File.createTempFile("plugin-export-", ".tgz", getApplication().getCacheDir());
+                    try {
+                        if (!proot.pullFileFromContainer(containerPath, temporary)) {
+                            throw new IOException("插件包取回失败：" + fileName);
+                        }
+                        Uri document = DocumentsContract.createDocument(getApplication().getContentResolver(),
+                                treeUri, "application/gzip", fileName);
+                        if (document == null) throw new IOException("无法在所选目录创建文件：" + fileName);
+                        created.add(document);
+                        try (InputStream in = new FileInputStream(temporary);
+                             OutputStream out = getApplication().getContentResolver()
+                                     .openOutputStream(document, "wt")) {
+                            copy(in, out);
+                        }
+                        saved++;
+                    } finally {
+                        temporary.delete();
+                        cleanup(proot, containerPath);
+                    }
+                }
+                String message = "已导出 " + saved + " 个官方兼容插件包，可用 dsh 官方安装器逐个安装";
+                if (!skipped.isEmpty()) {
+                    StringBuilder detail = new StringBuilder("\n未导出（仅支持本终端单包）：\n");
+                    for (int i = 0; i < skipped.size(); i++) {
+                        if (i > 0) detail.append("\n");
+                        detail.append(skipped.get(i));
+                    }
+                    message += detail;
+                }
+                return message;
+            } catch (Exception error) {
+                for (Uri document : created) {
+                    try { DocumentsContract.deleteDocument(getApplication().getContentResolver(), document); }
+                    catch (Exception ignored) { }
+                }
+                throw error;
+            } finally {
+                new File(proot.getRootfsDir(), containerDir.substring(1)).delete();
             }
         });
     }

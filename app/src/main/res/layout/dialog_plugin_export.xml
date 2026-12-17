@@ -78,6 +78,16 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
+        <TextView
+            android:id="@+id/dialogExportWarning"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:lineSpacingMultiplier="1.25"
+            android:textColor="@color/primary"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
         <!-- 3. 插件列表容器 (限制最大高度可滚动，内嵌 bg_input 容器) -->
         <androidx.core.widget.NestedScrollView
             android:id="@+id/dialogExportScrollView"
@@ -104,7 +114,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
             android:lineSpacingMultiplier="1.3"
-            android:text="• 导出格式为 .tar.gz 归档包\n• 导出包可在其他 dsh 插件市场中直接导入使用"
+            android:text="• 导出多个压缩包：每个插件生成一个标准 .tgz，可用 dsh 官方安装器逐个安装，也可在本 App 导入。\n• 导出一个压缩包：合并为单个 .tar.gz，仅支持本终端（本 App）导入，dsh 官方安装器无法安装。\n• 含 link / file 本机依赖的插件无法生成官方兼容包，只能使用本终端单包。"
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -147,6 +157,20 @@
                 android:textSize="15sp"
                 android:textStyle="bold" />
         </LinearLayout>
+
+        <Button
+            android:id="@+id/btnDialogExportLocal"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/m3_btn_tonal_expressive"
+            android:elevation="0dp"
+            android:stateListAnimator="@animator/btn_press_scale"
+            android:text="导出一个压缩包（仅本终端安装）"
+            android:textAllCaps="false"
+            android:textColor="@color/primary"
+            android:textSize="15sp"
+            android:textStyle="bold" />
 
     </com.deepseekharness.app.ui.ModernCardView>
 

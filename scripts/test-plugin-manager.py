@@ -198,6 +198,92 @@ class PluginManagerTest(PluginTestBase):
             self.assertEqual("export default {};", (self.home / "plugin-src" / name / "index.js").read_text())
         self.assertFalse(list((self.home / "plugin-src").glob(".install-*")))
 
+    def test_official_export_uses_npm_pack_layout_and_dsha_can_import_it(self):
+        name = "dsh-official-demo"
+        self.package(self.home / "plugin-src" / name, name, "1.2.3")
+        archive = self.home / "official.tgz"
+        self.manager.cmd_export_official(name, str(archive))
+        with tarfile.open(archive) as tar:
+            names = set(tar.getnames())
+            self.assertIn("package/package.json", names)
+            self.assertIn("package/index.js", names)
+            self.assertFalse(any(item.startswith("plugins/") for item in names))
+            self.assertEqual("1.2.3", json.loads(tar.extractfile("package/package.json").read())["version"])
+        self.assertEqual(0, self.manager.cmd_import(str(archive)))
+        self.assertTrue((self.home / "plugin-src" / name / "index.js").is_file())
+
+    def test_official_dir_export_names_scoped_packages_and_skips_local_dependencies(self):
+        ok_name = "@sample/demo"
+        blocked_name = "dsh-local-deps"
+        self.package(self.home / "plugin-src" / ok_name, ok_name, "2.0.0")
+        blocked = self.package(self.home / "plugin-src" / blocked_name, blocked_name, "1.0.0")
+        manifest = json.loads((blocked / "package.json").read_text())
+        manifest["dependencies"] = {"@dep/foo": "link:/root/.dsh/profiles/web/node_modules/@dep/foo"}
+        (blocked / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+        out = self.home / "official-dir"
+        payload = self.manager.cmd_export_official_dir(json.dumps([ok_name, blocked_name]), str(out))
+        self.assertEqual(0, payload)
+        result = json.loads(self.out.getvalue().split("PLUGIN_RESULT: ")[-1])
+        self.assertEqual("ok", result["status"])
+        self.assertEqual([ok_name], [entry["name"] for entry in result["packages"]])
+        self.assertEqual([blocked_name], [entry["name"] for entry in result["skipped"]])
+        filename = result["packages"][0]["fileName"]
+        self.assertEqual("sample-demo-2.0.0.tgz", filename)
+        with tarfile.open(out / filename) as tar:
+            self.assertIn("package/package.json", tar.getnames())
+        with self.assertRaisesRegex(ValueError, "本机依赖"):
+            self.manager.cmd_export_official(blocked_name, str(self.home / "blocked.tgz"))
+
+    def test_local_export_bundles_link_dependencies_for_import(self):
+        name = "dsh-linked"
+        plugin = self.package(self.home / "plugin-src" / name, name, "1.0.0")
+        manifest = json.loads((plugin / "package.json").read_text())
+        manifest["dependencies"] = {"@dep/foo": "link:/root/.dsh/profiles/web/node_modules/@dep/foo"}
+        (plugin / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+        dep = self.home / "profiles/web/node_modules/@dep/foo"
+        dep.mkdir(parents=True)
+        (dep / "package.json").write_text(json.dumps({
+            "name": "@dep/foo", "version": "3.0.0", "main": "index.js",
+            "dependencies": {"bar": "^1.0.0"}}), encoding="utf-8")
+        (dep / "index.js").write_text("module.exports = 1;", encoding="utf-8")
+        bar = self.home / "profiles/web/node_modules/bar"
+        bar.mkdir(parents=True)
+        (bar / "package.json").write_text(json.dumps({
+            "name": "bar", "version": "1.0.0", "main": "index.js"}), encoding="utf-8")
+        (bar / "index.js").write_text("module.exports = 2;", encoding="utf-8")
+        archive = self.home / "linked.tar.gz"
+        self.manager.cmd_export(json.dumps([name]), str(archive))
+        with tarfile.open(archive) as tar:
+            names = set(tar.getnames())
+            self.assertIn("plugins/" + name + "/node_modules/@dep/foo/package.json", names)
+            self.assertIn("plugins/" + name + "/node_modules/@dep/foo/index.js", names)
+            self.assertIn("plugins/" + name + "/node_modules/@dep/foo/node_modules/bar/package.json", names)
+        self.assertEqual(0, self.manager.cmd_import(str(archive)))
+        self.assertTrue((self.home / "plugin-src" / name / "node_modules/@dep/foo/index.js").is_file())
+        self.assertTrue((self.home / "plugin-src" / name / "node_modules/@dep/foo/node_modules/bar/index.js").is_file())
+
+    def test_list_marks_plugins_with_local_dependencies_not_official_exportable(self):
+        good = "dsh-good"
+        local = "dsh-local"
+        self.package(self.home / "plugin-src" / good, good, "1.0.0")
+        blocked = self.package(self.home / "plugin-src" / local, local, "1.0.0")
+        manifest = json.loads((blocked / "package.json").read_text())
+        manifest["dependencies"] = {"foo": "file:vendor/foo"}
+        (blocked / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+        for name in (good, local):
+            link = self.home / "profiles/web/node_modules" / name
+            link.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(str(self.home / "plugin-src" / name), str(link))
+        self.manager.builtin.write_manifest({
+            "dependencies": {name: "link:/root/.dsh/plugin-src/" + name for name in (good, local)},
+            "dsh": {"profile": {"bundles": [good, local]}}})
+        self.manager.cmd_list()
+        items = {item["name"]: item for item in json.loads(
+            self.out.getvalue().split("PLUGIN_RESULT: ")[-1])["items"]}
+        self.assertTrue(items[good]["officialExportable"])
+        self.assertFalse(items[local]["officialExportable"])
+        self.assertIn("file:vendor/foo", items[local]["officialExportReason"])
+
     def test_bad_update_keeps_existing_plugin_and_manifest(self):
         name = "dsh-demo"
         self.package(self.home / "plugin-src" / name, name, "old")
