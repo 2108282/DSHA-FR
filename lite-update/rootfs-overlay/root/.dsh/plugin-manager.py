@@ -722,6 +722,20 @@ def bundle_archive_dependencies(archive, package, package_dir, package_arc, stat
             stack.discard(target)
 
 
+def local_export_dirname(name, used):
+    """本终端合并归档的顶层目录：扁平化包名，避免 plugins/@scope/name 多层嵌套。"""
+    base = name[1:] if name.startswith("@") else name
+    base = re.sub(r"[^A-Za-z0-9._-]", "-", base.replace("/", "-"))
+    base = base or "plugin"
+    candidate = base
+    index = 2
+    while candidate in used:
+        candidate = base + "-" + str(index)
+        index += 1
+    used.add(candidate)
+    return candidate
+
+
 def cmd_export(names, out):
     names = json.loads(names)
     if not isinstance(names, list) or not names or len(names) > 30:
@@ -729,6 +743,7 @@ def cmd_export(names, out):
     out = local(out)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     state = {"total": 0, "count": 0, "placed": set()}
+    used_dirs = set()
 
     try:
         with tarfile.open(out, "w:gz", dereference=False) as archive:
@@ -740,7 +755,7 @@ def cmd_export(names, out):
                     raise ValueError("找不到插件实体：" + str(name))
                 real_root = os.path.realpath(directory)
                 pkg = read_json(os.path.join(real_root, "package.json"), {})
-                arc_root = "plugins/" + name
+                arc_root = local_export_dirname(name, used_dirs)
                 archive.addfile(archive.gettarinfo(real_root, arcname=arc_root))
                 state["count"] += 1
                 expand_archive_tree(archive, real_root, arc_root, real_root, state)
