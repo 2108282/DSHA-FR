@@ -315,7 +315,7 @@ timeout() { shift; "$@"; }
                             payload.rglob("*") if p.is_file() and p.name != ".gitkeep")
             expected.add("coordinated-update.list")
             for name in ("dsha-lan-proxy.js", "dsha-lan-config.js", "dsha-lan-runtime.js", "dsha-lan.patch.yml",
-                         "dsha-startup-log.js", "dsha-startup.patch.yml"):
+                         "dsha-startup-log.js", "dsha-startup.patch.yml", "plugin-manager.py"):
                 expected.add("rootfs-overlay/root/.dsh/" + name)
             for name in ("lib/index.js", "package.json", "cordis.patch.yml"):
                 expected.add("rootfs-overlay/root/dsha-device-shell-guide/" + name)
@@ -362,6 +362,8 @@ timeout() { shift; "$@"; }
         self.assertIn("已跳过基础脚本覆盖", output)
         self.assertFalse((data / "scripts").exists())
         self.assertEqual("existing backup", sentinel.read_text())
+        self.assertEqual((REPO / "rootfs-overlay/root/.dsh/plugin-manager.py").read_bytes(),
+                         (data / "rootfs/root/.dsh/plugin-manager.py").read_bytes())
         # Native LAN migration must not install half of its protocol when scripts were skipped.
         for name in ("dsha-lan-proxy.js", "dsha-lan-config.js", "dsha-lan-runtime.js", "dsha-lan.patch.yml"):
             self.assertFalse((data / 'rootfs/root/.dsh' / name).exists())

@@ -123,4 +123,4 @@ Full 的容器完整文件集与 Lite 的显式容器热更载荷分别维护。
 1. **`dsha_ksu_native_lite` (`dsha_ksu_native_lite.zip`)**：模块入口、全部七个基础脚本与 `lite-update/rootfs-overlay/` 中显式选择的容器载荷；
 2. **`dsha_ksu_native_full` (`dsha_ksu_native_full.zip`)**：全内置完整刷机包。
 
-当前模块版本为 `0.3.0-rc.1-u2`，`versionCode=168`。Full 共享 overlay 将移动插件更新为 Mobile Lite `1.0.15`，在插件目录内提供按需加载的私有 TypeScript 解析库。Full 和 Lite 同步 QuickChat Gesture `1.0.2` 和设备指南 `0.1.20`。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐。该工作流上传 GitHub Actions 构建产物。联合发版由 `dsha-for-root.x` 分支管理，见 [BUILD.md](./BUILD.md)。
+当前模块版本为 `0.3.0-rc.1-u2`，`versionCode=168`。Full 共享 overlay 将移动插件更新为 Mobile Lite `1.0.15`，在插件目录内提供按需加载的私有 TypeScript 解析库。Full 和 Lite 同步 QuickChat Gesture `1.0.2` 和设备指南 `0.1.20`。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐，其中 `plugin-manager.py` 覆盖为支持 npm pack 官方兼容导出与本终端依赖打包的新版本。该工作流上传 GitHub Actions 构建产物。联合发版由 `dsha-for-root.x` 分支管理，见 [BUILD.md](./BUILD.md)。
