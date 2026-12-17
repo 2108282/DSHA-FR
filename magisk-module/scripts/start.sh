@@ -41,6 +41,47 @@ case "$PORT" in
     ''|*[!0-9]*) PORT=3080 ;;
 esac
 
+# 启动进度事件：供 APK 启动页实时渲染（与 DiagnosticLog 共用 [DSHA_STARTUP] 协议）
+STARTUP_EVENT_FILE="$ROOTFS/root/.dsh/logs/startup-events.jsonl"
+SEEN_EVENT_LINES=0
+PLUGIN_EVENT_DONE=0
+PLUGIN_PATCH_ENABLED=0
+
+json_escape() {
+    printf '%s' "$1" | tr '\r\n' '  ' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+emit_step() {
+    _id=$(json_escape "$1")
+    _label=$(json_escape "$2")
+    _status=$(json_escape "$3")
+    _message=$(json_escape "$4")
+    if [ -n "$_message" ]; then
+        printf '[DSHA_STARTUP] {"type":"step","id":"%s","label":"%s","status":"%s","message":"%s"}\n' \
+            "$_id" "$_label" "$_status" "$_message"
+    else
+        printf '[DSHA_STARTUP] {"type":"step","id":"%s","label":"%s","status":"%s"}\n' \
+            "$_id" "$_label" "$_status"
+    fi
+}
+
+# 把容器诊断插件写入的 [DSHA_STARTUP] 事件实时转发到 start.sh 标准输出
+forward_startup_events() {
+    [ -f "$STARTUP_EVENT_FILE" ] || return 0
+    _total=$(wc -l < "$STARTUP_EVENT_FILE" 2>/dev/null | tr -d ' \r\n')
+    case "$_total" in ''|*[!0-9]*) return 0 ;; esac
+    if [ "$_total" -gt "$SEEN_EVENT_LINES" ]; then
+        _events=$(sed -n "$((SEEN_EVENT_LINES + 1)),${_total}p" "$STARTUP_EVENT_FILE" 2>/dev/null | grep '^\[DSHA_STARTUP\] ' || true)
+        if [ -n "$_events" ]; then
+            printf '%s\n' "$_events"
+            if printf '%s\n' "$_events" | grep -Eq '"id":"plugins".*"status":"(ok|fail)"'; then
+                PLUGIN_EVENT_DONE=1
+            fi
+        fi
+        SEEN_EVENT_LINES=$_total
+    fi
+}
+
 mkdir -p "$RUN_DIR"
 chmod 777 "$RUN_DIR" 2>/dev/null || true
 
@@ -69,6 +110,8 @@ if [ -f "$PID_FILE" ]; then
 fi
 echo "$PORT" > "$PORT_FILE" 2>/dev/null || true
 
+emit_step preflight "检查运行环境" running
+
 # 2. 解除 Android 12+ 幽灵进程限制
 /system/bin/device_config put activity_manager max_phantom_processes 2147483647 2>/dev/null
 
@@ -91,6 +134,8 @@ if [ -f "$ROOTFS/usr/local/share/dsha/ca-certificates.crt" ]; then
 fi
 
 # 3. 挂载原生虚拟文件系统（基于 /proc/mounts 精准判重，杜绝挂载泄漏与层叠）
+emit_step preflight "检查运行环境" ok
+emit_step mounts "挂载容器文件系统" running
 is_mounted() {
     local target="${1%/}"
     grep -q " $target " /proc/mounts 2>/dev/null || mountpoint -q "$target" 2>/dev/null
@@ -212,6 +257,8 @@ mkdir -p "$ROOTFS/root" 2>/dev/null || true
 rm -f "$ROOTFS/root/内部存储" 2>/dev/null || true
 ln -sf /sdcard/Download/DSHA "$ROOTFS/root/内部存储" 2>/dev/null || true
 
+emit_step mounts "挂载容器文件系统" ok
+
 # 4. 修复 DNS 配置（若缺失则写入稳定公共 DNS）
 mkdir -p "$ROOTFS/etc"
 if [ ! -f "$ROOTFS/etc/resolv.conf" ] || [ ! -s "$ROOTFS/etc/resolv.conf" ]; then
@@ -222,6 +269,8 @@ nameserver 119.29.29.29
 nameserver 1.1.1.1
 DNS_EOF
 fi
+
+emit_step guards "生成安全守卫与工具包装" running
 
 # 5. 部署守护包装器与安全策略（按需生成，免除每次重复 I/O）
 DSH_BIN="$ROOTFS/root/dsh-bin"
@@ -813,6 +862,9 @@ exec $REAL_PNPM "$@"
 PNPM_EOF
 chmod 755 "$DSH_BIN/pnpm"
 
+emit_step guards "生成安全守卫与工具包装" ok
+emit_step patches "准备启动补丁与日志" running
+
 # 清空旧日志：实体放在容器内，宿主 run 路径通过软链访问同一文件。
 # 旧版容器内绝对宿主路径软链在 chroot 中无法解析，先只移除该软链。
 mkdir -p "$ROOTFS/root"
@@ -940,9 +992,42 @@ fi
 if [ -f "$LAN_CONFIG_JS" ] && [ -f "$ROOTFS/root/.dsh/dsha-lan-runtime.js" ] && [ -f "$ROOTFS/root/.dsh/dsha-lan.patch.yml" ]; then
     PATCH_ARG="$PATCH_ARG --patch /root/.dsh/dsha-lan.patch.yml"
 fi
+if [ -f "$ROOTFS/root/.dsh/dsha-startup-log.js" ] && [ -f "$ROOTFS/root/.dsh/dsha-startup.patch.yml" ]; then
+    PATCH_ARG="$PATCH_ARG --patch /root/.dsh/dsha-startup.patch.yml"
+    PLUGIN_PATCH_ENABLED=1
+fi
+mkdir -p "$ROOTFS/root/.dsh/logs" 2>/dev/null || true
+: > "$STARTUP_EVENT_FILE" 2>/dev/null || true
 rm -f "$LOCAL_AUTH_FILE" "$ROOTFS/root/.dsh/.launch_token" "$ROOTFS/root/.dsh/.lan_public_host" "$ROOTFS/root/.dsh/.lan_public_pid" "$ROOTFS/root/.dsh/.lan_native_pid" 2>/dev/null || true
 
+emit_step patches "准备启动补丁与日志" ok
+emit_step node "启动 DSH 主进程" running
+
 # 6. 原生拉起 Node.js DSH Web 服务 (独立 Session 隔离 + SIGHUP 免疫，彻底根除孤儿进程组误杀)
+cat << 'NODE_SUPERVISOR_EOF' > "$ROOTFS/root/.dsh/dsha-node-supervisor.sh"
+#!/bin/sh
+# DSH 主进程薄包装：记录真实 node PID 与退出码，信号透传，不改变 DSH 运行逻辑
+NODE_PID_FILE="/root/.dsh/.dsh-node.pid"
+EXIT_FILE="/root/.dsh/logs/last-exit.json"
+mkdir -p /root/.dsh/logs 2>/dev/null || true
+rm -f "$NODE_PID_FILE" "$EXIT_FILE" 2>/dev/null || true
+"$@" &
+child=$!
+echo "$child" > "$NODE_PID_FILE" 2>/dev/null || true
+trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
+wait "$child"
+rc=$?
+while kill -0 "$child" 2>/dev/null; do
+    wait "$child"
+    rc=$?
+done
+rm -f "$NODE_PID_FILE" 2>/dev/null || true
+now=$(date +%s 2>/dev/null || echo 0)
+printf '{"code":%s,"at":%s}\n' "$rc" "$now" > "$EXIT_FILE" 2>/dev/null || true
+exit "$rc"
+NODE_SUPERVISOR_EOF
+chmod 755 "$ROOTFS/root/.dsh/dsha-node-supervisor.sh"
+rm -f "$ROOTFS/root/.dsh/.dsh-node.pid" "$ROOTFS/root/.dsh/logs/last-exit.json" 2>/dev/null || true
 trap '' HUP 2>/dev/null || true
 chroot "$ROOTFS" /usr/bin/setsid /usr/bin/env -i \
     HOME=/root \
@@ -957,9 +1042,28 @@ chroot "$ROOTFS" /usr/bin/setsid /usr/bin/env -i \
     NODE_PATH=/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules \
     UV_THREADPOOL_SIZE=3 \
     $PRELOAD_OPT \
-    nice -n 10 /usr/local/bin/node --v8-pool-size=2 /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js web $PATCH_ARG --no-open --port "$PORT" --host 127.0.0.1 $EXTRA_ARGS > "$LOG_FILE" 2>&1 &
+    nice -n 10 /bin/sh /root/.dsh/dsha-node-supervisor.sh /usr/local/bin/node --v8-pool-size=2 /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js web $PATCH_ARG --no-open --port "$PORT" --host 127.0.0.1 $EXTRA_ARGS > "$LOG_FILE" 2>&1 &
 
-NEW_PID=$!
+SUPERVISOR_PID=$!
+NEW_PID=""
+for i in $(seq 1 50); do
+    if [ -s "$ROOTFS/root/.dsh/.dsh-node.pid" ]; then
+        NEW_PID=$(cat "$ROOTFS/root/.dsh/.dsh-node.pid" 2>/dev/null | tr -d ' \n\r')
+        [ -n "$NEW_PID" ] && break
+    fi
+    kill -0 "$SUPERVISOR_PID" 2>/dev/null || break
+    sleep 0.1
+done
+if [ -z "$NEW_PID" ] || ! kill -0 "$NEW_PID" 2>/dev/null; then
+    _detail=$(tail -n 6 "$LOG_FILE" 2>/dev/null | tr '\n' ' ' | cut -c1-800)
+    [ -n "$_detail" ] || _detail="无法拉起 DSH 主进程"
+    emit_step node "启动 DSH 主进程" fail "$_detail"
+    emit_step ready "等待服务就绪" fail "$_detail"
+    echo "STATUS:FAILED"
+    cat "$LOG_FILE"
+    exit 1
+fi
+emit_step node "启动 DSH 主进程" ok "PID:$NEW_PID"
 echo "$NEW_PID" > "$PID_FILE"
 echo "$NEW_PID" > "$ROOTFS/root/.dsh/dsh.pid" 2>/dev/null || true
 echo -800 > "/proc/$NEW_PID/oom_score_adj" 2>/dev/null || true
@@ -994,7 +1098,9 @@ fi
 
 # 7. 等待服务启动并提取鉴权 Token 链接（0.2s 极速轮询 300 次，就绪即刻返回，消除 1s 量子化延迟）
 AUTH_URL=""
+emit_step ready "等待服务就绪" running
 for i in $(seq 1 300); do
+    forward_startup_events
     # DSH 可能打印 3081 的公告地址；给 APK 的地址始终重新构造为本机 3080/自定义端口。
     ENTRY_URL=$(grep '^dsh web: http' "$LOG_FILE" 2>/dev/null | grep -o 'https\{0,1\}://[^ ]*/?token=[A-Za-z0-9_-]*' | tail -n 1)
     if [ -n "$ENTRY_URL" ] && [ -f "$LAN_CONFIG_JS" ]; then
@@ -1006,6 +1112,17 @@ for i in $(seq 1 300); do
         break
     fi
     if ! kill -0 "$NEW_PID" 2>/dev/null; then
+        forward_startup_events
+        _exit_info=""
+        if [ -f "$ROOTFS/root/.dsh/logs/last-exit.json" ]; then
+            _exit_info=$(tr -d '\r\n' < "$ROOTFS/root/.dsh/logs/last-exit.json" 2>/dev/null)
+        fi
+        _tail=$(tail -n 6 "$LOG_FILE" 2>/dev/null | tr '\n' ' ' | cut -c1-800)
+        _detail="进程已退出 ${_exit_info}${_tail:+：$_tail}"
+        emit_step ready "等待服务就绪" fail "$_detail"
+        if [ "$PLUGIN_EVENT_DONE" != "1" ]; then
+            emit_step plugins "加载 DSH 插件" fail "$_detail"
+        fi
         echo "STATUS:FAILED"
         cat "$LOG_FILE"
         exit 1
@@ -1013,15 +1130,43 @@ for i in $(seq 1 300); do
     sleep 0.2
 done
 
+if [ -n "$AUTH_URL" ]; then
+    # 给容器诊断插件留一点时间把最后一批插件事件写入事件文件
+    for i in 1 2 3; do
+        sleep 0.2
+        forward_startup_events
+    done
+    emit_step ready "等待服务就绪" ok "端口 $PORT"
+    if [ "$PLUGIN_EVENT_DONE" != "1" ]; then
+        if [ "$PLUGIN_PATCH_ENABLED" = "1" ]; then
+            emit_step plugins "加载 DSH 插件" fail "插件加载状态未上报"
+        else
+            emit_step plugins "加载 DSH 插件" ok "核心已就绪"
+        fi
+    fi
+else
+    forward_startup_events
+    emit_step ready "等待服务就绪" fail "未在日志中捕获到鉴权链接"
+fi
+
 echo "STATUS:STARTED PID:$NEW_PID PORT:$PORT"
 # 核心启动完成：通过 Shell 广播通道通知常驻通知显示「大肥鱼运行中」
 am broadcast -a com.deepseekharness.app.ACTION_CORE_STATE --ei state 1 -p com.dsha.fr >/dev/null 2>&1 || true
 [ -n "$CURRENT_TOKEN" ] && echo "BRIDGE_TOKEN:$CURRENT_TOKEN"
+emit_step helpers "启动辅助服务" running
+HELPER_FAILED=0
+HELPER_DETAIL=""
 if [ -f "$RUN_DIR/lan_enabled" ]; then
     if [ -f "/data/adb/dsha/scripts/lan-proxy.sh" ]; then
         sh "/data/adb/dsha/scripts/lan-proxy.sh" start >/dev/null 2>&1 || true
     fi
-    [ -f "$RUN_DIR/lan-proxy.pid" ] && kill -0 "$(cat "$RUN_DIR/lan-proxy.pid" 2>/dev/null)" 2>/dev/null && echo "LAN_STATUS:RUNNING PORT:3081"
+    if [ -f "$RUN_DIR/lan-proxy.pid" ] && kill -0 "$(cat "$RUN_DIR/lan-proxy.pid" 2>/dev/null)" 2>/dev/null; then
+        echo "LAN_STATUS:RUNNING PORT:3081"
+        HELPER_DETAIL="局域网代理已启动"
+    else
+        HELPER_FAILED=1
+        HELPER_DETAIL="局域网代理启动失败"
+    fi
 fi
 
 # 联动闲置休眠模式守护
@@ -1029,6 +1174,17 @@ if [ -f "$RUN_DIR/idle_freeze_enabled" ]; then
     if [ -f "/data/adb/dsha/scripts/idle-freezer.sh" ]; then
         sh "/data/adb/dsha/scripts/idle-freezer.sh" start >/dev/null 2>&1 || true
     fi
+    if [ -n "$HELPER_DETAIL" ]; then
+        HELPER_DETAIL="$HELPER_DETAIL；闲置守护已启动"
+    else
+        HELPER_DETAIL="闲置守护已启动"
+    fi
+fi
+if [ "$HELPER_FAILED" = "1" ]; then
+    emit_step helpers "启动辅助服务" fail "$HELPER_DETAIL"
+else
+    [ -n "$HELPER_DETAIL" ] || HELPER_DETAIL="无附加辅助服务"
+    emit_step helpers "启动辅助服务" ok "$HELPER_DETAIL"
 fi
 
 # 动态同步 KernelSU / Magisk 模块描述状态

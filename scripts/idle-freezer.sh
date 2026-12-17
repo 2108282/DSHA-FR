@@ -60,11 +60,25 @@ is_screen_on() {
     return 0
 }
 
+trim_freezer_log() {
+    [ -f "$FREEZER_LOG" ] || return 0
+    local size
+    size=$(wc -c < "$FREEZER_LOG" 2>/dev/null | tr -d ' \r\n')
+    case "$size" in ''|*[!0-9]*) return 0 ;; esac
+    # 超过 500KB 时裁剪为保留末尾 200KB，避免长期挂机日志无限增长
+    if [ "$size" -gt 512000 ]; then
+        tail -c 204800 "$FREEZER_LOG" > "$FREEZER_LOG.tmp" 2>/dev/null \
+            && mv -f "$FREEZER_LOG.tmp" "$FREEZER_LOG" 2>/dev/null \
+            || rm -f "$FREEZER_LOG.tmp" 2>/dev/null
+    fi
+}
+
 log_msg() {
     local ACTION="$1"
     local MSG="$2"
     local NOW_STR=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date)
     echo "[$NOW_STR] [$ACTION] $MSG" >> "$FREEZER_LOG" 2>/dev/null
+    trim_freezer_log
 }
 
 notify_core_state() {

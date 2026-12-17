@@ -314,7 +314,8 @@ timeout() { shift; "$@"; }
             expected.update(str(p.relative_to(project / "lite-update")) for p in
                             payload.rglob("*") if p.is_file() and p.name != ".gitkeep")
             expected.add("coordinated-update.list")
-            for name in ("dsha-lan-proxy.js", "dsha-lan-config.js", "dsha-lan-runtime.js", "dsha-lan.patch.yml"):
+            for name in ("dsha-lan-proxy.js", "dsha-lan-config.js", "dsha-lan-runtime.js", "dsha-lan.patch.yml",
+                         "dsha-startup-log.js", "dsha-startup.patch.yml"):
                 expected.add("rootfs-overlay/root/.dsh/" + name)
             for name in ("lib/index.js", "package.json", "cordis.patch.yml"):
                 expected.add("rootfs-overlay/root/dsha-device-shell-guide/" + name)

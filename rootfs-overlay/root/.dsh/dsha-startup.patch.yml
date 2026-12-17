@@ -1,0 +1,3 @@
+- insert:
+    - id: dsha-startup-log
+      name: /root/.dsh/dsha-startup-log.js

@@ -56,6 +56,12 @@ function logFreezer(action, msg) {
     for (const logPath of FREEZER_LOG_FILES) {
       try {
         fs.appendFileSync(logPath, line, { mode: 0o666 });
+        try {
+          if (fs.statSync(logPath).size > 512000) {
+            const data = fs.readFileSync(logPath);
+            fs.writeFileSync(logPath, data.subarray(Math.max(0, data.length - 204800)));
+          }
+        } catch (e) {}
         break;
       } catch (e) {}
     }
