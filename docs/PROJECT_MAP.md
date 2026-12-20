@@ -113,7 +113,6 @@
 app/src/main/
 ├── AndroidManifest.xml             # 清单文件：权限、Foreground Service、AccessibilityService
 ├── assets/                         # 随 APK 打包的基础资源与补丁脚本
-│   └── builtin-plugins/            # DSH 内置前端拓展插件
 │
 └── java/com/deepseekharness/app/
     ├── DshaApp.java                # Application 实例，全局状态初始化
