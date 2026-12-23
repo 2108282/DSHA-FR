@@ -195,6 +195,21 @@ class PluginManagerTest(PluginTestBase):
             self.assertEqual("export default {};", (self.home / "plugin-src" / name / "index.js").read_text())
         self.assertFalse(list((self.home / "plugin-src").glob(".install-*")))
 
+    def test_export_skips_symlink_pointing_to_sibling_with_same_prefix(self):
+        name = "dsh-foo"
+        plugin = self.package(self.home / "plugin-src" / name, name, "1.0.0")
+        sibling = self.home / "plugin-src" / (name + "-secret")
+        sibling.mkdir(parents=True)
+        (sibling / "secret.txt").write_text("top-secret", encoding="utf-8")
+        os.symlink(str(sibling / "secret.txt"), str(plugin / "leak-link"))
+        archive = self.home / "safe-export.tar.gz"
+        self.manager.cmd_export(json.dumps([name]), str(archive))
+        with tarfile.open(archive) as tar:
+            names = set(tar.getnames())
+            self.assertIn("package.json", names)
+            self.assertNotIn("leak-link", names)
+            self.assertFalse(any("secret" in item for item in names))
+
     def test_bad_update_keeps_existing_plugin_and_manifest(self):
         name = "dsh-demo"
         self.package(self.home / "plugin-src" / name, name, "old")

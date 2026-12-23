@@ -8,6 +8,7 @@ const fs = require('node:fs')
 const EVENT_FILE = '/root/.dsh/logs/startup-events.jsonl'
 const MAX_ISSUES = 80
 let issues = 0
+let logDirReady = false
 
 function safeText(value, max) {
   let text
@@ -38,7 +39,10 @@ function formatArgs(args) {
 
 function emit(event) {
   try {
-    fs.mkdirSync('/root/.dsh/logs', { recursive: true })
+    if (!logDirReady) {
+      fs.mkdirSync('/root/.dsh/logs', { recursive: true })
+      logDirReady = true
+    }
     fs.appendFileSync(EVENT_FILE, '[DSHA_STARTUP] ' + JSON.stringify(event) + '\n')
   } catch (e) {}
 }
@@ -67,28 +71,40 @@ function missingServices(entry) {
 exports.name = 'dsha-startup-log'
 exports.apply = function apply(ctx) {
   emit({ type: 'step', id: 'plugins', label: '加载 DSH 插件', status: 'running' })
+  let disposeExporter = null
+  const stopExporter = () => {
+    if (!disposeExporter) return
+    try { disposeExporter() } catch (e) {}
+    disposeExporter = null
+  }
 
   try {
-    ctx.logger.exporter({
+    disposeExporter = ctx.logger.exporter({
       levels: { default: 2 },
       export: ({ name, type, args }) => {
         if (type !== 'warn' && type !== 'error') return
-        if (issues >= MAX_ISSUES) return
+        if (issues >= MAX_ISSUES) {
+          stopExporter()
+          return
+        }
         const message = safeText(formatArgs(args))
         if (!message) return
         issues += 1
         emit({ type: 'issue', plugin: safeText(name || 'dsh', 180), message })
+        if (issues >= MAX_ISSUES) stopExporter()
       },
     })
   } catch (e) {}
 
   const loader = ctx.get('loader')
   if (!loader || typeof loader.await !== 'function') {
+    stopExporter()
     emit({ type: 'step', id: 'plugins', label: '加载 DSH 插件', status: 'fail', message: 'loader 服务不可用' })
     return
   }
 
   Promise.resolve(loader.await()).then(() => {
+    stopExporter()
     let entries = []
     try { entries = [...loader.entries()] } catch (e) {}
     let active = 0
@@ -128,6 +144,7 @@ exports.apply = function apply(ctx) {
       })
     }
   }).catch((error) => {
+    stopExporter()
     emit({
       type: 'step',
       id: 'plugins',

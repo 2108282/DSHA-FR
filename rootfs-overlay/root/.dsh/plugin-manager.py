@@ -665,7 +665,11 @@ def expand_archive_tree(archive, path, arc, root_real, state, exclude_dirs=None)
         # 遇到软链接：若指向插件外部或循环指向自身，坚决不解引用展开，直接安全跳过！
         if os.path.islink(child_path):
             resolved = os.path.realpath(child_path)
-            if resolved == root_real or not resolved.startswith(root_real):
+            try:
+                inside = os.path.commonpath([root_real, resolved]) == root_real
+            except ValueError:
+                inside = False
+            if resolved == root_real or not inside:
                 continue
             info = normalized_tarinfo(archive, child_path, child_arc)
             archive.addfile(info)
