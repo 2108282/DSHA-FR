@@ -98,7 +98,7 @@ move conversation data into `Documents/dshdata`, which is what makes **data surv
 
 Once intercepted, approve through **any of three channels**: the notification, the in-app
 dialog, or the button on the floating bar. All three share one decision — first tap wins —
-and 60 seconds of silence counts as a refusal.
+and 300 seconds of silence counts as a refusal.
 
 > ⚠️ **The gate is not a sandbox.** It's a denylist over command text, and it isn't hard to
 > get around — it defends against an AI slipping, not against someone deliberately writing a

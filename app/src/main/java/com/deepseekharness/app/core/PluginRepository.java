@@ -432,6 +432,8 @@ public final class PluginRepository extends AndroidViewModel {
                 if (!"ok".equals(output.optString("status")) || packages == null || packages.length() == 0) {
                     throw new IOException(output.optString("message"));
                 }
+                Uri parentDocumentUri = DocumentsContract.buildDocumentUriUsingTree(
+                        treeUri, DocumentsContract.getTreeDocumentId(treeUri));
                 for (int i = 0; i < packages.length(); i++) {
                     JSONObject entry = packages.getJSONObject(i);
                     String fileName = entry.getString("fileName");
@@ -442,7 +444,7 @@ public final class PluginRepository extends AndroidViewModel {
                             throw new IOException("插件包取回失败：" + fileName);
                         }
                         Uri document = DocumentsContract.createDocument(getApplication().getContentResolver(),
-                                treeUri, "application/gzip", fileName);
+                                parentDocumentUri, "application/gzip", fileName);
                         if (document == null) throw new IOException("无法在所选目录创建文件：" + fileName);
                         created.add(document);
                         try (InputStream in = new FileInputStream(temporary);
@@ -473,7 +475,14 @@ public final class PluginRepository extends AndroidViewModel {
                 }
                 throw error;
             } finally {
-                new File(proot.getRootfsDir(), containerDir.substring(1)).delete();
+                File exportDir = new File(proot.getRootfsDir(), containerDir.substring(1));
+                File[] remaining = exportDir.listFiles();
+                if (remaining != null) {
+                    for (File file : remaining) {
+                        if (file.isFile()) file.delete();
+                    }
+                }
+                exportDir.delete();
             }
         });
     }

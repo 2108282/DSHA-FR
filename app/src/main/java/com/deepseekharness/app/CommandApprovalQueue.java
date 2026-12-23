@@ -57,8 +57,11 @@ public final class CommandApprovalQueue {
     }
 
     private static final long MINUTE = 60_000L;
-    private static final int DEFAULT_MAX_PENDING = 64;
-    private static final int DEFAULT_MAX_RESULTS = 1024;
+    public static final int DEFAULT_MAX_PENDING = 64;
+    public static final int DEFAULT_MAX_RESULTS = 1024;
+    public static final long DEFAULT_QUEUE_WAIT_MS = 10 * MINUTE;
+    public static final long DEFAULT_DISPLAY_MS = 5 * MINUTE;
+    public static final long DEFAULT_TERMINAL_RETENTION_MS = 10 * MINUTE;
     private static final Pattern ID_PATTERN = Pattern.compile("[A-Za-z0-9_-]{24,128}");
     private static final Pattern OWNER_PATTERN = Pattern.compile("[A-Za-z0-9_-]{1,200}");
 
@@ -90,8 +93,8 @@ public final class CommandApprovalQueue {
     private boolean closed;
 
     public CommandApprovalQueue(LongSupplier clock, Policy policy) {
-        this(clock, policy, DEFAULT_MAX_PENDING, 10 * MINUTE, MINUTE,
-                10 * MINUTE, DEFAULT_MAX_RESULTS);
+        this(clock, policy, DEFAULT_MAX_PENDING, DEFAULT_QUEUE_WAIT_MS, DEFAULT_DISPLAY_MS,
+                DEFAULT_TERMINAL_RETENTION_MS, DEFAULT_MAX_RESULTS);
     }
 
     /** Configurable limits; maxStoredResults bounds pending and retained terminal records together. */

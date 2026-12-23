@@ -161,6 +161,17 @@ public final class CommandApprovalQueueTest {
         qTimeout.clock.advance(100);
         qTimeout.q.tick();
         eq(State.QUEUE_TIMEOUT, qTimeout.q.status(A, "rootA", "rootA").state);
+
+        Clock defaultClock = new Clock();
+        CommandApprovalQueue defaultQueue = new CommandApprovalQueue(defaultClock, new TestPolicy());
+        eq(State.QUEUED, defaultQueue.submit(req(A, "default timeout", "rootA", "rootA", false)).state);
+        eq(A, defaultQueue.next().id);
+        defaultClock.advance(299_999L);
+        defaultQueue.tick();
+        eq(State.SHOWING, defaultQueue.status(A, "rootA", "rootA").state);
+        defaultClock.advance(1L);
+        defaultQueue.tick();
+        eq(State.CONFIRM_TIMEOUT, defaultQueue.status(A, "rootA", "rootA").state);
     }
 
     private static void cancellationAndShutdown() {

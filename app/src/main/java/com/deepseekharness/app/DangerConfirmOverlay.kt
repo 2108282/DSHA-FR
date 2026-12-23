@@ -88,7 +88,7 @@ object DangerConfirmOverlay {
         cmd: String,
         source: CommandApprovalSource,
         epoch: Long,
-        timeoutSeconds: Long = 60L,
+        timeoutSeconds: Long = 300L,
         onDecision: OnDecisionListener
     ): Boolean {
         val request = Any()

@@ -41,14 +41,14 @@ import java.util.concurrent.TimeUnit;
  * 其中 T 取自 /root/.dsh/.bridge_token；返回 JSON：{"result":"..."}
  *
  * 安全：命中危险命令（删除/格式化/卸载/重启等）时，若设置开启"需确认"，
- * 前台弹窗 / 后台高优先级通知（允许/拒绝按钮），60 秒超时默认拒绝。
+ * 前台弹窗 / 后台高优先级通知（允许/拒绝按钮），300 秒超时默认拒绝。
  */
 public final class HttpShellService {
 
     public static final int PORT = Constants.SHELL_BRIDGE_PORT;
     private static final String CONFIRM_CHANNEL = "dsh_confirm_channel";
     private static final int CONFIRM_NOTIF_ID = Constants.NOTIF_SHELL_CONFIRM;
-    private static final long CONFIRM_TIMEOUT_S = 60;
+    private static final long CONFIRM_TIMEOUT_S = 300;
 
     /** Error text can echo a URL/header supplied by the caller; responses and
      * diagnostics must never expose credentials. This only sanitizes text for
@@ -139,7 +139,7 @@ public final class HttpShellService {
     /** IPv6 回环监听（兼容脚本用 localhost 解析成 ::1 的场景；绑不上则忽略） */
     private ServerSocket server6;
     private volatile boolean running;
-    /** 连接处理线程池（请求可能阻塞等用户确认 60s，必须并发处理，否则一个确认卡死全部请求） */
+    /** 连接处理线程池（请求可能阻塞等用户确认 300s，必须并发处理，否则一个确认卡死全部请求） */
     private java.util.concurrent.ExecutorService pool;
     /** 鉴权 token（随机生成，rootfs 内 agent 通过它访问；外部网络无法到达 127.0.0.1）。
      *  初始化依次读取内存、App 首选项与可访问的 token 文件，均无有效值时生成；
@@ -159,7 +159,11 @@ public final class HttpShellService {
                     @Override public void grantGlobal() {
                         grantAuthLease(UI_GRANT_MS);
                     }
-                });
+                },
+                CommandApprovalQueue.DEFAULT_MAX_PENDING,
+                CommandApprovalQueue.DEFAULT_QUEUE_WAIT_MS, CONFIRM_TIMEOUT_S * 1000L,
+                CommandApprovalQueue.DEFAULT_TERMINAL_RETENTION_MS,
+                CommandApprovalQueue.DEFAULT_MAX_RESULTS);
     }
 
     public static HttpShellService instance() {
@@ -359,7 +363,7 @@ public final class HttpShellService {
         running = true;
         instance = this;
         ensureToken();
-        // 固定小线程池：请求可能挂起等用户确认（60s），串行处理会互相阻塞
+        // 固定小线程池：请求可能挂起等用户确认（300s），串行处理会互相阻塞
         pool = java.util.concurrent.Executors.newFixedThreadPool(4, r -> {
             Thread t = new Thread(r, "http-shell");
             t.setDaemon(true);

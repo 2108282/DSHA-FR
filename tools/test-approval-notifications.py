@@ -296,10 +296,11 @@ public final class HttpShellService {
  boolean running = true;
  static boolean isApprovalWaiting;
  static long sCurrentApprovalEpoch;
- static final long CONFIRM_TIMEOUT_S = 60;
+ static final long CONFIRM_TIMEOUT_S = 300;
  boolean enabled = true;
  long leaseUntil, grantedDuration;
  int grants, coreDisplays, notificationDisplays, dismissals;
+ static long lastOverlayTimeout;
  static int checks, sequence;
 
  boolean confirmEnabled() { return enabled; }
@@ -321,7 +322,7 @@ public final class HttpShellService {
    static int shows, dismissals;
    static boolean available = true;
    static boolean show(Context c, String command, CommandApprovalSource source,
-                       long epoch, long timeout, Listener listener) { ui(); shows++; return available; }
+                       long epoch, long timeout, Listener listener) { ui(); shows++; lastOverlayTimeout = timeout; return available; }
    static void dismiss(long epoch) { ui(); dismissals++; }
  }
  static class ConfirmReceiver {
@@ -346,6 +347,7 @@ public final class HttpShellService {
    SystemClock.now = 100;
    DangerConfirmOverlay.shows = DangerConfirmOverlay.dismissals = 0;
    DangerConfirmOverlay.available = true;
+   lastOverlayTimeout = 0;
    ConfirmReceiver.submitted = ConfirmReceiver.writes = 0;
    ConfirmReceiver.value = null;
    instance = new HttpShellService(new Context());
@@ -566,6 +568,19 @@ public final class HttpShellService {
     check(p.commandApprovals.isConversationGranted("rootA"), "Task stop revoked conversation grant");
   }
 
+  static void confirmDisplayTimeoutIs300Seconds() {
+    HttpShellService p = fresh();
+    String id = p.submit("rootA", "child", "2", "timeout check");
+    p.pump();
+    eq(300L, lastOverlayTimeout);
+    SystemClock.now += 299_999L;
+    p.pump();
+    p.state(id, "rootA", "child", "SHOWING");
+    SystemClock.now += 1L;
+    p.pump();
+    p.state(id, "rootA", "child", "CONFIRM_TIMEOUT");
+  }
+
   public static void main(String[] args) throws Exception {
    nativeDecisionsAndEpochs();
    conversationGrantUsesVisibleSource();
@@ -574,6 +589,7 @@ public final class HttpShellService {
     coreWriterSerializesQueue();
     gateConcurrencyAndStaleWriters();
      taskCancellationOwnership();
+    confirmDisplayTimeoutIs300Seconds();
    System.out.println("Production approval service integration passed: " + checks + " assertions");
  }
 }
