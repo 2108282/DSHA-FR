@@ -93,7 +93,9 @@ Full 的完整文件集与 Lite 的选定更新分别维护，**代码修改与�
 
 Lite 包含 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和来自 `magisk-module/scripts/` 的全部七个基础控制脚本。额外容器热更载荷仅来自 `lite-update/rootfs-overlay/`，占位 `.gitkeep` 不进入包内；不复制 Full 的共享 `rootfs-overlay/`。
 
-第 1 步确认容器更新，第 2 步独立询问是否覆盖 `/data/adb/dsha/scripts/`。每步按音量 - 或超时均跳过该步。`lite-update/coordinated-update.list` 声明跨层协同文件：本次原生 LAN 迁移需要两步都确认；否则只保留这些协同文件，其他已确认的插件/独立脚本更新照常应用。构建拒绝缺失或不安全的声明路径，安装器不硬编码业务文件名。Lite 不携带底包，不执行历史现场补丁。
+第 1 步确认容器更新，第 2 步独立询问是否覆盖 `/data/adb/dsha/scripts/`。每步按音量 - 或超时均跳过该步。`lite-update/coordinated-update.list` 声明跨层协同文件：原生 LAN 迁移和设备指南分片需要两步都确认；否则这些协同文件保留原版，其他已确认的插件/独立脚本更新照常应用。构建拒绝缺失或不安全的声明路径，安装器不硬编码业务文件名。Lite 不携带底包，不执行历史现场补丁。
+
+使用 `node --test tools/test-device-guide.mjs` 校验手机 MCP 配置回退。在装有 DSH 的测试环境将 `DSH_INSTALL_DIR` 设为 CLI 包目录，还会用隔离的官方服务与模拟 stdio 端点检查技能、工作区规则及工具作用域，不连接真实手机桥。
 
 3081 保持 wildcard 监听；宿主运行时补丁使用独立 provider 和公开的 WebServer 钩子提供当前 LAN 公告/来源检查，不改官方核心。原生 Token/Remote Cookie 验证、页面、QR 和签名凭据仍由 DSH 管理。装载新版后换网不重启 DSH；跨 IP Cookie/旧 QR 可能需重新原生配对。本机 3080/3095 不参与这次 LAN 身份替换。
 
@@ -132,7 +134,7 @@ bash scripts/build-module.sh full
 * 产物：`dist/dsha_ksu_native_full.zip`；
 * 特性：自动检测本地 `rootfs.tar.gz`（若无则自动拉取基准底包），调用 `dynamic-rootfs-merge.sh` 将 `rootfs-overlay/` 深度熔铸入底包。
 * Full 和 Lite 均将 Mobile Lite `1.0.14` 更新为 `1.0.15`。两处均保留 `vendor/typescript/` 中的私有解析库、许可与第三方声明。可在插件目录运行 `npm run test:distribution` 验证离线安装、缺失降级与恢复。全局 TypeScript 仍由精简规则排除。
-* Full 和 Lite 同步 QuickChat Gesture `1.0.2` 和设备指南 `0.1.20`。备用引导通过 `NODE_PATH` 使用 DSH 自带的消息工厂。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单保持与基准底包对齐，其中 `plugin-manager.py` 覆盖为支持 npm pack 官方兼容导出与本终端依赖打包的新版本。发布前仍须核对合成结果与来源。
+* Full 和 Lite 同步 QuickChat Gesture `1.0.2` 和设备指南 `0.1.21`（含三份随包技能）。备用引导通过 `NODE_PATH` 使用 DSH 自带的消息工厂。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单保持与基准底包对齐，其中 `plugin-manager.py` 覆盖为支持 npm pack 官方兼容导出与本终端依赖打包的新版本。发布前仍须核对合成结果与来源。
 * 权限处理：合成归档逐路径保留原底包 uid/gid/mode；ZIP 外层 overlay 附带权限清单，安装时恢复特殊权限位。Full 包不运行额外的内容验收器。
 * Full 直接使用基准底包中的 DSH `0.3.0-rc.1` 和 smooth-stream `0.12.4`，已移除旧插件覆盖层；Full 包构建不运行全包内容校验器。
 

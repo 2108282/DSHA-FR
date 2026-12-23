@@ -2,6 +2,12 @@ rootfs-overlay/root/.dsh/dsha-lan-proxy.js
 rootfs-overlay/root/.dsh/dsha-lan-config.js
 rootfs-overlay/root/.dsh/dsha-lan-runtime.js
 rootfs-overlay/root/.dsh/dsha-lan.patch.yml
+rootfs-overlay/root/dsha-device-shell-guide/cordis.patch.yml
+rootfs-overlay/root/dsha-device-shell-guide/package.json
+rootfs-overlay/root/dsha-device-shell-guide/lib/index.js
+rootfs-overlay/root/dsha-device-shell-guide/skills/dsha-phone/SKILL.md
+rootfs-overlay/root/dsha-device-shell-guide/skills/dsha-ui/SKILL.md
+rootfs-overlay/root/dsha-device-shell-guide/skills/dsha-device/SKILL.md
 scripts/start.sh
 scripts/stop.sh
 scripts/status.sh

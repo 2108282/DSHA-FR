@@ -466,7 +466,6 @@ while :; do
   fi
   sleep "$POLL_INTERVAL"
 done
-
 CONFIRM_EOF
 chmod 755 "$ROOTFS/root/dsh-confirm.sh" 
 
@@ -964,6 +963,18 @@ cat << 'PHONE_PATCH_EOF' > "$ROOTFS/opt/dsh-app/phone/phone.patch.yml"
         toolCallTimeoutMs: 660000
         failOnStartupError: false
 PHONE_PATCH_EOF
+# Lite 会沿用用户的核心版本。只校验随该核心安装的公开 Config，不连接手机。
+# 旧版可能原样透传未知字段，因此同时验证默认值；失败或超时保留原来的 eager 配置。
+if [ ! -f "$RUN_DIR/phone_control_disabled" ] && [ ! -f "$RUN_DIR/phone_tools_eager" ] &&
+    timeout 4 chroot "$ROOTFS" /usr/bin/env -i HOME=/root PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node -e '
+        const { Config } = require("/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-mcp-client")
+        const base = { serverName: "phone", transport: "stdio", command: process.execPath }
+        const defaults = Config({ ...base })
+        const lazy = Config({ ...base, toolLoading: "on-demand" })
+        if (defaults.toolLoading !== "eager" || lazy.toolLoading !== "on-demand") process.exitCode = 1
+    ' >/dev/null 2>&1; then
+    printf '%s\n' '        toolLoading: on-demand' >> "$ROOTFS/opt/dsh-app/phone/phone.patch.yml"
+fi
 chmod 644 "$ROOTFS/opt/dsh-app/phone/phone.patch.yml" 2>/dev/null || true
 
 if [ -f "/data/data/com.dsha.fr/files/phone/bridge.json" ] && [ ! -f "$RUN_DIR/phone_control_disabled" ]; then
@@ -1039,6 +1050,7 @@ chroot "$ROOTFS" /usr/bin/setsid /usr/bin/env -i \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     DSH_CONFIRM=1 \
+    DSH_BUNDLED_SKILL_DIR=/root/dsha-device-shell-guide/skills \
     NODE_PATH=/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules \
     UV_THREADPOOL_SIZE=3 \
     $PRELOAD_OPT \

@@ -4,7 +4,7 @@
 
 - `/root/dsh-quickchat-gesture/` 更新到 `1.0.2`，配合新版 APK，在收起抽屉时暂停连接重试，回到前台时立即请求重连。
 
-- `/root/dsha-device-shell-guide/` 更新到 `0.1.20`。只有备用引导需要创建消息时，才从启动脚本设置的 `NODE_PATH` 加载 DSH 自带的 `@deepseek-ai/dsh-llm`。无需单独安装依赖。
+- `/root/dsha-device-shell-guide/` 更新到 `0.1.21`。常驻安全与路由，`skills/` 下三份说明由官方文件技能按需加载。与 `start.sh` 协同更新：两步均按音量 + 才会安装，单侧确认保留原引导。重新启动后端并新建标准会话验证；不覆盖用户的技能和指令。手机 MCP 按实际客户端能力选择按需或全量加载，见[运行说明](../README.md#设备指南与手机工具按需加载)。备用引导仍按需通过 `NODE_PATH` 加载 `@deepseek-ai/dsh-llm`。
 
 - `/root/.dsh/dsha-lan-proxy.js` 保持 wildcard 3081 监听，只转发当前 LAN 接口的请求；不再代持登录、生成 LAN Token 或重放 401/403。配套 `dsha-lan-config.js`、`dsha-lan-runtime.js`、`dsha-lan.patch.yml` 提供动态 LAN 地址与原生来源校验，签名 Cookie 和配对继续由 DSH 管理。
 - `/root/.dsh/dsha-startup-log.js` 与 `dsha-startup.patch.yml` 提供启动阶段事件（插件加载状态与错误日志），由 `start.sh` 转发给 APK 启动页并汇入诊断日志。

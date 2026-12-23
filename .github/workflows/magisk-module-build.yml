@@ -31,11 +31,13 @@ jobs:
         with:
           node-version: '24'
 
-      - name: 验证原生局域网登录与配套更新
+      - name: 验证原生局域网登录、设备引导与配套更新
         run: |
           set -euo pipefail
           node --check rootfs-overlay/root/.dsh/dsha-lan-runtime.js
           node --test tools/test-lan-*.cjs
+          node --test tools/test-device-guide.mjs
+          python3 -B tools/test-approval-source.py ApprovalSourceTest.test_guide_uses_node_path_only_for_fallback
           python3 -B scripts/test-ordinary-plugin-migration.py
           for script in scripts/*.sh magisk-module/*.sh magisk-module/scripts/*.sh; do bash -n "$script"; done
 

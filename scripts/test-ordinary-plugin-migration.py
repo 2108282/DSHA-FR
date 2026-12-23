@@ -23,6 +23,10 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parents[1]
 ASSETS = REPO / "rootfs-overlay/root/.dsh"
 NAME = "dsh-classic-chat"
+GUIDE_FILES = (
+    "lib/index.js", "package.json", "cordis.patch.yml",
+    "skills/dsha-phone/SKILL.md", "skills/dsha-ui/SKILL.md", "skills/dsha-device/SKILL.md",
+)
 
 
 def load(path):
@@ -211,6 +215,9 @@ class OrdinaryMigrationTest(unittest.TestCase):
             manifest = json.load(archive.extractfile("./root/.dsh/profiles/web/package.json"))
             self.assertNotIn(NAME, manifest["dependencies"])
             self.assertTrue(any("dsh-mobile-lite/package.json" in name for name in names))
+            for name in GUIDE_FILES:
+                rel = "root/dsha-device-shell-guide/" + name
+                self.assertEqual(archive.extractfile("./" + rel).read(), (REPO / "rootfs-overlay" / rel).read_bytes())
 
     def test_full_rebuild_drops_retired_entries_from_existing_zip(self):
         project = self.root / "project"
@@ -317,8 +324,13 @@ timeout() { shift; "$@"; }
             for name in ("dsha-lan-proxy.js", "dsha-lan-config.js", "dsha-lan-runtime.js", "dsha-lan.patch.yml",
                          "dsha-startup-log.js", "dsha-startup.patch.yml", "plugin-manager.py"):
                 expected.add("rootfs-overlay/root/.dsh/" + name)
-            for name in ("lib/index.js", "package.json", "cordis.patch.yml"):
-                expected.add("rootfs-overlay/root/dsha-device-shell-guide/" + name)
+            coordinated = set(archive.read("coordinated-update.list").decode().splitlines())
+            self.assertIn("scripts/start.sh", coordinated)
+            for name in GUIDE_FILES:
+                entry = "rootfs-overlay/root/dsha-device-shell-guide/" + name
+                expected.add(entry)
+                self.assertIn(entry, coordinated)
+                self.assertEqual(archive.read(entry), (REPO / entry).read_bytes(), name)
             for name in ("lib/index.js", "lib/client.js", "lib/types/index.d.ts", "package.json", "cordis.patch.yml", "README.md"):
                 expected.add("rootfs-overlay/root/dsh-quickchat-gesture/" + name)
             self.assertEqual(expected, files)
@@ -357,6 +369,9 @@ timeout() { shift; "$@"; }
         sentinel = mobile / "patches/command-menu-focus.local/deployment.json"
         sentinel.parent.mkdir()
         sentinel.write_text("existing backup")
+        guide = data / "rootfs/root/dsha-device-shell-guide"
+        (guide / "lib").mkdir(parents=True)
+        (guide / "lib/index.js").write_text("original full guide")
         output = self.install_lite(package, data, apply_scripts=False, apply_container=True)
         self.assertIn("rootfs-overlay 已应用", output)
         self.assertIn("已跳过基础脚本覆盖", output)
@@ -367,10 +382,10 @@ timeout() { shift; "$@"; }
         # Native LAN migration must not install half of its protocol when scripts were skipped.
         for name in ("dsha-lan-proxy.js", "dsha-lan-config.js", "dsha-lan-runtime.js", "dsha-lan.patch.yml"):
             self.assertFalse((data / 'rootfs/root/.dsh' / name).exists())
-        for name in ("lib/index.js", "package.json", "cordis.patch.yml"):
-            guide = Path("root/dsha-device-shell-guide") / name
-            self.assertEqual((REPO / "rootfs-overlay" / guide).read_bytes(),
-                             (data / "rootfs" / guide).read_bytes(), name)
+        # The old startup script does not expose the bundled skill directory.
+        self.assertEqual((guide / "lib/index.js").read_text(), "original full guide")
+        for name in GUIDE_FILES[1:]:
+            self.assertFalse((guide / name).exists(), name)
         gesture = Path("root/dsh-quickchat-gesture")
         self.assertEqual("1.0.2", json.loads((data / "rootfs" / gesture / "package.json").read_text())["version"])
         for name in ("lib/index.js", "lib/client.js", "lib/types/index.d.ts", "package.json", "cordis.patch.yml", "README.md"):
@@ -415,12 +430,16 @@ timeout() { shift; "$@"; }
                 self.assertEqual(0o640, (target / "data.txt").stat().st_mode & 0o777)
                 self.assertEqual("fixture", (target / "data.txt").read_text())
 
-    def test_lite_coordinated_native_lan_applies_only_when_both_steps_confirmed(self):
+    def test_lite_coordinated_lan_and_device_guide_apply_when_both_steps_confirmed(self):
         project = self.lite_project()
         package = self.build_lite(project)
         data = self.root / "data"
         (data / "rootfs/usr").mkdir(parents=True)
+        user_skill = data / "rootfs/root/.dsh/skills/dsha-phone/SKILL.md"
+        user_skill.parent.mkdir(parents=True)
+        user_skill.write_text("user-owned skill")
         self.install_lite(package, data, apply_scripts=True, apply_container=True)
+        self.assertEqual(user_skill.read_text(), "user-owned skill")
         for entry in (project / "lite-update/coordinated-update.list").read_text().splitlines():
             if entry.startswith("rootfs-overlay/"):
                 source = project / "lite-update" / entry

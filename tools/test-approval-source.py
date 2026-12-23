@@ -30,6 +30,13 @@ apply({
 });
 const decision = {kind: 'enter', messages: [{}]};
 const result = await step({agent: {session: {}}, step: 1}, () => decision);
+const core = process.env.NODE_PATH ? result.messages[0].content[0].text : prompt.text;
+assert.ok(core.length < 700, 'Only core safety and routing should be resident');
+for (const rule of ['dsha-phone', 'dsha-ui', 'dsha-device', 'mcp__phone__load_tools', 'request_id',
+                    'verified=false', 'POLICY_BLOCKED', '/dev/block', 'SELinux', '3080', '3095']) {
+  assert.ok(core.includes(rule), rule);
+}
+assert.doesNotMatch(core, /phone_account_id|tap_xy|\.bridge_token|\/app\/sensors/);
 if (!process.env.NODE_PATH) {
   assert.equal(prompt.name, 'dsh:device-shell-guide');
   assert.equal(result, decision);

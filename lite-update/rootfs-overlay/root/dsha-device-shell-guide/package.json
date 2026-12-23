@@ -1,7 +1,7 @@
 {
   "name": "dsh-device-shell-guide",
-  "description": "DSHA builtin plugin: inject device-shell (ADB/Shizuku) steering into each new conversation's system prompt",
-  "version": "0.1.20",
+  "description": "DSHA 设备指南：常驻本机安全和工具选择规则，手机业务、界面操作与设备桥说明由 DSH 按需加载。",
+  "version": "0.1.21",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
