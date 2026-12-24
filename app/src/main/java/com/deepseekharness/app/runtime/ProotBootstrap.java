@@ -3,7 +3,6 @@ import com.deepseekharness.app.util.Compat;
 import com.deepseekharness.app.util.ShellQuote;
 
 import android.content.Context;
-import android.util.Base64;
 import android.util.Log;
 
 import com.deepseekharness.app.util.SensitiveData;
@@ -12,10 +11,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -216,20 +217,27 @@ public class ProotBootstrap {
 
     private boolean injectPluginScript(String name, String content, boolean executable) {
         if (name == null || !name.matches("[A-Za-z0-9._-]+") || content == null || content.isEmpty()) return false;
-        String encoded = Base64.encodeToString(content.getBytes(java.nio.charset.StandardCharsets.UTF_8), Base64.NO_WRAP);
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
         String target = "/root/.dsh/" + name;
         String staged = "/root/.dsh/." + name + ".dsha-tmp";
         String marker = "DSHA_SCRIPT_INSTALLED:" + name;
         String cmd = "set -e; mkdir -p /root/.dsh; "
-                + "printf '%s' '" + encoded + "' | base64 -d > " + ShellQuote.arg(staged) + "; "
+                + "rm -f -- " + ShellQuote.arg(staged) + "; "
+                + "trap 'rm -f -- " + ShellQuote.arg(staged) + "' EXIT; "
+                + "(set -C; cat > " + ShellQuote.arg(staged) + "); "
+                + "test \"$(wc -c < " + ShellQuote.arg(staged) + ")\" -eq " + bytes.length + "; "
                 + (executable ? "chmod +x " + ShellQuote.arg(staged) + "; " : "")
                 + "mv -f -- " + ShellQuote.arg(staged) + " " + ShellQuote.arg(target) + "; "
+                + "trap - EXIT; "
                 + "printf '%s\\n' '" + marker + "'";
-        return execAndRead(cmd, 90_000).contains(marker);
+        String result = execAndReadWithInput(cmd, bytes, 90_000);
+        if (!result.startsWith("ERROR:") && result.contains(marker)) return true;
+        Log.w("DSHA", "同步插件脚本失败(" + name + "): " + SensitiveData.redact(result));
+        return false;
     }
 
     /**
-     * 分次原子注入三份脚本，避免合并 Base64 后超过 su/chroot 单参数长度上限。
+     * 分次经 stdin 原子注入三份脚本，避免脚本内容超过 su/chroot 单参数长度上限。
      * 末行 PLUGIN_RESULT JSON 区分成功、部分成功和失败。
      *
      * @param extraArgs 例如 {@code import /root/.dsh/import-upload.bin}、
@@ -430,6 +438,10 @@ public class ProotBootstrap {
 
     /** 在 rootfs 内执行 bash 命令，返回进程（stderr 并入 stdout）。 */
     public Process execRootfs(String bashCommand) throws IOException {
+        return execRootfsProcess(bashCommand, true);
+    }
+
+    private Process execRootfsProcess(String bashCommand, boolean closeStdin) throws IOException {
         List<String> argv = new ArrayList<>();
         argv.add("su");
         argv.add("-mm");
@@ -441,8 +453,61 @@ public class ProotBootstrap {
                 + "/bin/bash -c " + ShellQuote.arg(bashCommand);
         argv.add(fullCmd);
         ProcessBuilder pb = new ProcessBuilder(argv).redirectErrorStream(true);
-        Compat.redirectStdinDevNull(pb);
+        if (closeStdin) Compat.redirectStdinDevNull(pb);
         return pb.start();
+    }
+
+    private String execAndReadWithInput(String bashCommand, byte[] input, long timeoutMs) {
+        Process p = null;
+        try {
+            p = execRootfsProcess(bashCommand, false);
+            final Process proc = p;
+            final FutureTask<String> reader = new FutureTask<>(
+                    () -> readStream(proc.getInputStream()));
+            final FutureTask<Void> writer = new FutureTask<>(() -> {
+                try (OutputStream out = proc.getOutputStream()) {
+                    for (int offset = 0; offset < input.length; offset += 16384) {
+                        out.write(input, offset, Math.min(16384, input.length - offset));
+                    }
+                    out.flush();
+                }
+                return null;
+            });
+            Thread readThread = new Thread(reader, "exec-read");
+            readThread.setDaemon(true);
+            readThread.start();
+            Thread writeThread = new Thread(writer, "exec-write");
+            writeThread.setDaemon(true);
+            writeThread.start();
+            String out;
+            try {
+                out = reader.get(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (Exception te) {
+                writer.cancel(true);
+                Compat.destroy(p);
+                return "ERROR: 命令执行超时(>" + (timeoutMs / 1000) + "s)，已强杀";
+            }
+            if (!Compat.waitFor(p, 3000)) {
+                Compat.destroy(p);
+                return "ERROR: 命令退出超时，已强杀";
+            }
+            if (p.exitValue() != 0) {
+                writer.cancel(true);
+                String detail = out.trim();
+                if (detail.length() > 300) detail = detail.substring(0, 300) + "…";
+                return "ERROR: 命令退出码异常(" + p.exitValue() + ")"
+                        + (detail.isEmpty() ? "" : "：" + SensitiveData.redact(detail));
+            }
+            try {
+                writer.get(1000, TimeUnit.MILLISECONDS);
+            } catch (Exception we) {
+                return "ERROR: 写入脚本输入失败：" + SensitiveData.redact(String.valueOf(we));
+            }
+            return out;
+        } catch (Throwable e) {
+            if (p != null) Compat.destroy(p);
+            return "ERROR: " + SensitiveData.redact(String.valueOf(e));
+        }
     }
 
     /** 同步执行 rootfs 命令并读回输出（默认 60s 超时防卡死）。 */
