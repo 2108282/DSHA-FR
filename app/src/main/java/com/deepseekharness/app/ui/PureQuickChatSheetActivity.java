@@ -298,6 +298,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
 
         sCurrentInstance = this;
         controller = HarnessController.get(this);
+        HttpShellService.ensureStarted(this);
         isDarkTheme = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
         currentTheme = new BrowserTheme(isDarkTheme);
@@ -1962,6 +1963,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
         if (controller != null && controller.isFrozen()) {
             controller.resumeIfFrozen("快捷抽屉拉出");
         }
+        HttpShellService.ensureStarted(this);
         sWebLifecycle.setForeground(getActiveWebView());
         // 首次启动与 onNewIntent 已执行入场动画，仅补上系统直接恢复已收起的抽屉。
         if (isDismissing) animateIn();

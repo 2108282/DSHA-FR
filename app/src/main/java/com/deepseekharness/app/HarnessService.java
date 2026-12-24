@@ -21,7 +21,7 @@ import com.deepseekharness.app.util.SensitiveData;
 /**
  * 前台保活服务：
  *  - startForeground 常驻通知，防止 Android LMK 回收进程；
- *  - 维护 3095 设备能力桥（HttpShellService）；
+ *  - 配合确保 3095 设备能力桥（HttpShellService）已启动，但不托管其关闭（随应用进程常驻）；
  *  - 动态 WakeLock 调度（仅在长任务执行时持锁，任务结束与熄屏自动休眠）；
  *  - 纯粹的前台保活，不设置误杀守护进程的看门狗。
  */
@@ -34,7 +34,6 @@ public class HarnessService extends Service {
     private static final int NOTIF_ID = 1001;
 
     private HarnessController c;
-    private HttpShellService shellHttp;
     public static volatile HarnessService currentInstance;
     private android.content.BroadcastReceiver screenReceiver;
 
@@ -82,18 +81,13 @@ public class HarnessService extends Service {
             stopSelf();
             return;
         }
-        // 3095 桥（Agent 调用设备与运行时能力）随前台服务拉起
+        // 确保 3095 桥（Agent 调用设备与运行时能力）已启动；其生命周期独立于本前台服务
         ensureBridgeRunning();
     }
 
     private void ensureBridgeRunning() {
         try {
-            if (HttpShellService.instance() == null) {
-                shellHttp = new HttpShellService(this);
-                shellHttp.start();
-            } else {
-                shellHttp = HttpShellService.instance();
-            }
+            HttpShellService.ensureStarted(this);
         } catch (Throwable e) {
             android.util.Log.w("DSHA", "3090 桥启动异常: " + e.getMessage());
         }
@@ -124,10 +118,6 @@ public class HarnessService extends Service {
         releaseLocks();
         try {
             c.stopWeb(msg -> { });
-        } catch (Throwable ignored) {
-        }
-        try {
-            if (shellHttp != null) shellHttp.stop();
         } catch (Throwable ignored) {
         }
         stopForeground(true);
@@ -276,12 +266,6 @@ public class HarnessService extends Service {
         if (currentInstance == this) currentInstance = null;
         stopScreenWatcher();
         releaseLocks();
-        if (shellHttp != null) {
-            try {
-                shellHttp.stop();
-            } catch (Throwable ignored) {
-            }
-        }
         super.onDestroy();
     }
 

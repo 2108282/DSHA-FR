@@ -452,6 +452,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
 
         sCurrentInstance = this;
         controller = HarnessController.get(this);
+        HttpShellService.ensureStarted(this);
         ConfigStore initCfg = new ConfigStore(this);
         isDarkMode = initCfg.isSheetInvertColor();
         isMonetColor = initCfg.isSheetMonetColor();
@@ -3371,6 +3372,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         if (controller != null && controller.isFrozen()) {
             controller.resumeIfFrozen("快捷抽屉拉出");
         }
+        HttpShellService.ensureStarted(this);
         if (sheetCard != null) {
             // 若卡片当前处于屏幕外（平移距离大于 0 或不可见），可靠执行进场动画恢复显示
             if (sheetCard.getTranslationY() > 0 || sheetCard.getVisibility() != View.VISIBLE) {

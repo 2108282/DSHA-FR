@@ -151,6 +151,22 @@ class SourceProbe {
             for value in ('true', 'false'):
                 self.assertRegex(text, rf'if\s*\(svc.isCoreApproval\({epoch}\)\)\s*syncApprovalDecision\({value}\);')
 
+    def test_bridge_lifecycle_independent_of_harness_service_and_ensured_by_sheets(self):
+        harness = (JAVA / 'HarnessService.java').read_text()
+        ensure_body = method(harness, 'private void ensureBridgeRunning()')
+        self.assertIn('HttpShellService.ensureStarted(this);', ensure_body)
+        self.assertNotIn('new HttpShellService(', harness)
+        self.assertNotIn('.stop()', method(harness, 'public void onDestroy()'))
+        self.assertNotIn('shellHttp', harness)
+        for signature in ('private void stopWebAndSelf()', 'public void onDestroy()'):
+            self.assertNotIn('HttpShellService', method(harness, signature))
+        for name in ('QuickChatSheetActivity.java', 'PureQuickChatSheetActivity.java'):
+            text = (JAVA / 'ui' / name).read_text()
+            for signature in ('protected void onCreate(Bundle savedInstanceState)',
+                              'protected void onResume()'):
+                self.assertIn('HttpShellService.ensureStarted(this);', method(text, signature),
+                              f'{name}: {signature} must ensure 3095 bridge is started')
+
     def test_core_writer_calls_completion_even_for_stale_generation(self):
         receiver = (JAVA / 'ConfirmReceiver.java').read_text()
         writer = method(receiver, 'static void writeApprovalDecision(String decision, ApprovalRequestGate gate, long epoch, Runnable completed)')
