@@ -91,6 +91,31 @@ function closeSettingsModal(): void {
 }
 
 /**
+ * 判定元素是否真实可见：排除自身或祖先被 hidden / inert / display:none 隐藏的节点
+ */
+function isElementVisible(el: HTMLElement | null): el is HTMLElement {
+  if (!el) return false
+  if (typeof el.closest === 'function' && el.closest('[hidden], [inert]')) return false
+  const cs = getComputedStyle(el)
+  if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false
+  if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false
+  return true
+}
+
+/**
+ * 按选择器优先级顺序查找第一个真实可见元素（避免单条 querySelector 受 DOM 顺序影响）
+ */
+function findFirstVisible(selectors: readonly string[], root: ParentNode = document): HTMLElement | null {
+  for (const selector of selectors) {
+    const nodes = root.querySelectorAll<HTMLElement>(selector)
+    for (const node of nodes) {
+      if (isElementVisible(node)) return node
+    }
+  }
+  return null
+}
+
+/**
  * 全面屏手势响应核心：根据当前顶层页面自动触发对应退出动作
  *
  * @param ctx 插件上下文（可选）
@@ -107,10 +132,14 @@ export function triggerMobileBack(ctx?: ClientContext): true | 'none' {
   )
   if (settingsModal && getComputedStyle(settingsModal).display !== 'none') {
     // 优先检测设置弹窗内部是否处于二级子页面（如具体插件的配置表单、面包屑返回）
-    const settingsSubBack = settingsModal.querySelector<HTMLElement>(
-      'button[class*="crumb"], button[class*="back"], button[aria-label*="返回"], button[aria-label*="Back"], [class*="detailTop"] > button'
-    )
-    if (settingsSubBack && getComputedStyle(settingsSubBack).display !== 'none' && getComputedStyle(settingsSubBack).visibility !== 'hidden') {
+    const settingsSubBack = findFirstVisible([
+      'button[class*="crumb"]',
+      'button[class*="back"]',
+      'button[aria-label*="返回"]',
+      'button[aria-label*="Back"]',
+      '[class*="detailTop"] > button',
+    ], settingsModal)
+    if (settingsSubBack) {
       settingsSubBack.click()
       return true
     }
@@ -207,31 +236,48 @@ export function triggerMobileBack(ctx?: ClientContext): true | 'none' {
   }
 
   // 4.2 插件管理器面板（包含官方 [data-plugin-panel] 及侧边栏激活的全局面板）
-  const pluginPanel = document.querySelector<HTMLElement>('section[data-plugin-panel], [data-plugin-panel]')
-  const hasGlobalPanel = document.querySelector<HTMLElement>('[class*="panelRow"][aria-current="page"]') !== null
-    || document.querySelector<HTMLElement>('[data-global-panel]') !== null
+  const pluginPanel = findFirstVisible(['section[data-plugin-panel]', '[data-plugin-panel]'])
+  const hasGlobalPanel = findFirstVisible([
+    '[class*="panelRow"][aria-current="page"]',
+    '[data-global-panel]',
+  ]) !== null
 
   if (pluginPanel || hasGlobalPanel) {
-    // 【关键修复点】：优先检测是否处于插件的二级/下级页面！
-    // 下级页面判定特征：
-    // a) 官方插件详情页 (BundleDetail / ItemDetail / RowDetail)：[data-plugin-detail]、[data-plugin-item-detail]、[data-plugin-row-detail]
-    // b) 更多实验性插件页：header[class*="moreHead"]
-    // c) 面包屑返回按钮：button[class*="crumb"]、button[class*="moreBack"]、[class*="detailTop"] > button
-    // d) 带明确返回文案或无障碍标签的按钮
-    const subpageBackBtn = document.querySelector<HTMLElement>(
-      // 官方插件详情面包屑按钮 (DetailTop 的 .crumb 按钮)
-      '[data-plugin-panel] button[class*="crumb"], [data-plugin-detail] [class*="crumb"], [data-plugin-item-detail] [class*="crumb"], [data-plugin-row-detail] [class*="crumb"], [class*="detailTop"] > button, ' +
-      // 更多实验性插件列表顶部的返回按钮
-      '[data-plugin-panel] button[class*="moreBack"], header[class*="moreHead"] button, ' +
-      // 带明确返回文案或无障碍标签的按钮
-      '[data-plugin-panel] button[aria-label*="返回"], [data-plugin-panel] button[aria-label*="Back"], [data-plugin-panel] button[title*="返回"], ' +
-      // 全局主面板通用子级返回按钮
-      '[data-global-panel] [class*="crumb"], [data-global-panel] button[class*="back"], [data-global-panel] button[aria-label*="返回"], [data-global-panel] button[aria-label*="Back"], ' +
+    // 按层级优先级顺序查找真实可见的返回按钮，避免：
+    // 1) DSH 0.4.0 窄屏隐藏的 detailPane[hidden] 中残留按钮被误点导致列表页无法退出；
+    // 2) 单条 querySelector 按 DOM 顺序先命中 mobileBar，跳过 RowDetail / returnCrumb 等更深子页。
+    const subpageBackBtn = findFirstVisible([
+      // 1. 最深层子页 / 详情内面包屑（RowDetail、跨 Tab 来源返回、发现页详情、tabPage 等）
+      '[data-plugin-row-detail] button[class*="crumb"]',
+      '[data-plugin-row-detail] [class*="detailTop"] > button',
+      '[data-plugin-detail] [class*="detailBackBar"] button',
+      '[data-plugin-detail] button[class*="crumb"]',
+      '[data-plugin-item-detail] button[class*="crumb"]',
+      '[data-market-detail] button[class*="crumb"]',
+      '[data-plugin-panel] [class*="detailTop"] > button',
+      '[data-plugin-panel] button[class*="crumb"]',
+      // 旧版（<= 0.3.x）更多实验性插件列表顶部的返回按钮
+      '[data-plugin-panel] button[class*="moreBack"]',
+      'header[class*="moreHead"] button',
       // Git 等第三方面板子级关闭/返回
-      '[class*="dsgDetailMask"] [class*="dsgDetailClose"], [class*="dsgDetailClose"]'
-    )
+      '[class*="dsgDetailMask"] [class*="dsgDetailClose"]',
+      '[class*="dsgDetailClose"]',
 
-    if (subpageBackBtn && getComputedStyle(subpageBackBtn).display !== 'none' && getComputedStyle(subpageBackBtn).visibility !== 'hidden') {
+      // 2. DSH 0.4.0 窄屏双栏 Workspace：详情页退回插件列表
+      '[data-plugin-panel] [data-compact] [class*="mobileBar"] button[class*="back"]',
+      '[data-plugin-panel] [data-compact] [class*="mobileBar"] button',
+
+      // 3. 通用无障碍/语义返回兜底（兼容旧版及未知第三方面板）
+      '[data-plugin-panel] button[aria-label*="返回"]',
+      '[data-plugin-panel] button[aria-label*="Back"]',
+      '[data-plugin-panel] button[title*="返回"]',
+      '[data-global-panel] [class*="crumb"]',
+      '[data-global-panel] button[class*="back"]',
+      '[data-global-panel] button[aria-label*="返回"]',
+      '[data-global-panel] button[aria-label*="Back"]',
+    ])
+
+    if (subpageBackBtn) {
       subpageBackBtn.click()
       return true
     }

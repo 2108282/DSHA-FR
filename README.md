@@ -76,7 +76,7 @@ dsh-magisk 分支仓库根目录
 
 已有 Full 环境的用户可刷入 `dsha_ksu_native_lite.zip` 更新 Mobile Lite 至 `1.0.15`，并将 3081 登录交回 DSH 原生配对与凭据验证。第 1 步确认容器更新，第 2 步确认基础脚本覆盖；原生 LAN 迁移和设备指南分片需要两步均按音量 +。单侧确认时，协同清单中的文件保留原版，其他已确认更新照常应用。两步超时均默认跳过。Lite 不携带 rootfs、共享 overlay 或历史现场补丁。
 
-Full 共享 overlay 预装 Mobile Lite `1.0.15`，开启输入法保护时才加载随插件分发的 TypeScript 解析库。缺少解析库时仍可使用聊天区左右侧滑。Full 和 Lite 均包含 QuickChat Gesture `1.0.2` 和设备指南 `0.1.22`。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐，其中 `plugin-manager.py` 更新为支持 npm pack 官方兼容导出与本终端依赖打包的版本。配套 APK 为 `0.3.0-rc.1-u2`（`versionCode=164`）。
+Full 共享 overlay 预装 Mobile Lite `1.0.15`，开启输入法保护时才加载随插件分发的 TypeScript 解析库。缺少解析库时仍可使用聊天区左右侧滑。Full 和 Lite 均包含 QuickChat Gesture `1.0.3` 和设备指南 `0.1.22`。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐，其中 `plugin-manager.py` 更新为支持 npm pack 官方兼容导出与本终端依赖打包的版本。配套 APK 为 `0.3.0-rc.1-u2`（`versionCode=164`）。
 
 ### 设备指南与手机工具按需加载
 

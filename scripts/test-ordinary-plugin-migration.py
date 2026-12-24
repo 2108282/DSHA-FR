@@ -387,7 +387,7 @@ timeout() { shift; "$@"; }
         for name in GUIDE_FILES[1:]:
             self.assertFalse((guide / name).exists(), name)
         gesture = Path("root/dsh-quickchat-gesture")
-        self.assertEqual("1.0.2", json.loads((data / "rootfs" / gesture / "package.json").read_text())["version"])
+        self.assertEqual("1.0.3", json.loads((data / "rootfs" / gesture / "package.json").read_text())["version"])
         for name in ("lib/index.js", "lib/client.js", "lib/types/index.d.ts", "package.json", "cordis.patch.yml", "README.md"):
             self.assertEqual((REPO / "rootfs-overlay" / gesture / name).read_bytes(),
                              (data / "rootfs" / gesture / name).read_bytes(), name)
