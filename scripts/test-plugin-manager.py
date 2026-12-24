@@ -2075,6 +2075,222 @@ else:
                     with self.assertRaises(ValueError):
                         life._reconcile_check(work.name)
 
+    def test_is_plugin_absent_fails_closed_on_damaged_manifest_and_bundle_types(self):
+        life = self.manager.lifecycle()
+        profile = self.home / 'profiles/web'
+        profile.mkdir(parents=True, exist_ok=True)
+        name = 'dsh-new-demo'
+        for content in ('[]', '"text"', '{"dsh": []}', '{"dsh": {"profile": []}}',
+                        '{"dsh": {"profile": {"bundles": "dsh-new-demo"}}}',
+                        '{"dsh": {"profile": {"bundles": {}}}}',
+                        '{"dsh": {"profile": {"bundles": null}}}',
+                        '{"dependencies": []}', '{"devDependencies": "x"}',
+                        '{"optionalDependencies": true}'):
+            with self.subTest(content=content):
+                (profile / 'package.json').write_text(content)
+                with self.assertRaises(ValueError):
+                    life._is_plugin_absent(name)
+        self.manager.builtin.write_manifest(
+            {'dependencies': {}, 'dsh': {'profile': {'bundles': []}}})
+        self.assertTrue(life._is_plugin_absent(name))
+
+    def test_is_plugin_absent_rejects_linked_parents_and_detects_scoped_packages(self):
+        life = self.manager.lifecycle()
+        profile = self.home / 'profiles/web'
+        profile.mkdir(parents=True, exist_ok=True)
+        self.manager.builtin.write_manifest(
+            {'dependencies': {}, 'dsh': {'profile': {'bundles': []}}})
+        node_modules = profile / 'node_modules'
+        self.assertTrue(life._is_plugin_absent('dsh-new-demo'))
+        node_modules.symlink_to(self.root / 'missing-node-modules')
+        self.assertFalse(life._is_plugin_absent('dsh-new-demo'))
+        node_modules.unlink()
+        node_modules.write_text('')
+        self.assertFalse(life._is_plugin_absent('dsh-new-demo'))
+        node_modules.unlink()
+        node_modules.mkdir()
+        self.assertTrue(life._is_plugin_absent('dsh-new-demo'))
+        scope = node_modules / '@scope'
+        scope.symlink_to(self.root / 'missing-scope')
+        self.assertFalse(life._is_plugin_absent('@scope/demo'))
+        scope.unlink()
+        scope.write_text('')
+        self.assertFalse(life._is_plugin_absent('@scope/demo'))
+        scope.unlink()
+        scope.mkdir()
+        entry = scope / 'demo'
+        entry.symlink_to(self.root / 'missing-demo')
+        self.assertFalse(life._is_plugin_absent('@scope/demo'))
+        self.assertTrue(life._is_plugin_absent('dsh-new-demo'))
+        entry.unlink()
+        self.assertTrue(life._is_plugin_absent('@scope/demo'))
+        entry.mkdir()
+        self.assertFalse(life._is_plugin_absent('@scope/demo'))
+
+    def test_is_plugin_absent_rejects_pnpm_lock_residue_and_corruption(self):
+        life = self.manager.lifecycle()
+        profile = self.home / 'profiles/web'
+        profile.mkdir(parents=True, exist_ok=True)
+        (profile / 'node_modules').mkdir()
+        self.manager.builtin.write_manifest(
+            {'dependencies': {}, 'dsh': {'profile': {'bundles': []}}})
+        lock = profile / 'pnpm-lock.yaml'
+        name = 'dsh-new-demo'
+        for section in ('dependencies', 'devDependencies', 'optionalDependencies'):
+            with self.subTest(section=section):
+                lock.write_text("lockfileVersion: '9.0'\nimporters:\n  .:\n    %s:\n      %s:\n"
+                                "        specifier: 1.0.0\n        version: 1.0.0\n"
+                                % (section, name))
+                self.assertFalse(life._is_plugin_absent(name))
+        lock.write_text("lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n"
+                        "      '@scope/demo':\n        specifier: 1.0.0\n        version: 1.0.0\n")
+        self.assertFalse(life._is_plugin_absent('@scope/demo'))
+        lock.write_text("lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n"
+                        "      other-plugin:\n        specifier: 1.0.0\n        version: 1.0.0\n")
+        self.assertTrue(life._is_plugin_absent(name))
+        for content in ('importers: [', '[]', 'importers: {}\n',
+                        "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: []\n"):
+            with self.subTest(content=content):
+                lock.write_text(content)
+                self.assertFalse(life._is_plugin_absent(name))
+        lock.unlink()
+        lock.symlink_to(self.root / 'missing-lock.yaml')
+        self.assertFalse(life._is_plugin_absent(name))
+        lock.unlink()
+        with self.assertRaises(ValueError):
+            life._is_plugin_absent(name, deadline=time.monotonic() - 1)
+
+    def test_recover_and_reconcile_refuse_abnormal_absent_snapshot_fields(self):
+        life, work = self.new_install_pending_fixture()
+        (self.home / '.plugins.lock').touch()
+        state_path = work / 'backup/state.json'
+        original = json.loads(state_path.read_text())
+        bad = {
+            'archive': (None, [], True, 1),
+            'sha256': (None, [], True, 1),
+            'originalDirectory': (None, [], True, 1, ['/tmp/x']),
+            'version': (None, [], True, 1),
+            'dependencyPresent': (None, [], True, 1, 0, '', 'false'),
+            'dependency': ({}, [], True, 0, '', 'x'),
+            'dependencyGroups': (None, [], True, 1, '', ['dsh-new-demo']),
+        }
+        for field, values in bad.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    state = json.loads(json.dumps(original))
+                    state[field] = value
+                    state_path.write_text(json.dumps(state))
+                    before = self.tree_state(self.home)
+                    with patch.object(life, '_official_recovery_lock', self.recovery_lock_fixture), \
+                            patch.object(life, '_reconcile_processes', return_value=None):
+                        self.assertEqual(0, life.recover_pending())
+                    self.assertEqual('blocked', self.recovery_result()['status'])
+                    self.assertEqual('recovery-required',
+                                     json.loads((work / 'operation.json').read_text())['phase'])
+                    with patch.object(life, '_reconcile_processes', return_value=None):
+                        with self.assertRaises(ValueError):
+                            life.reconcile(work.name)
+                        with self.assertRaises(ValueError):
+                            life.reconcile(work.name, commit=True)
+                    self.assertFalse((self.home / 'profiles/web/package.json.lock').exists())
+                    self.assertEqual(before, self.tree_state(self.home))
+
+    def test_recover_and_reconcile_refuse_pnpm_lock_residue_or_corruption(self):
+        life, work = self.new_install_pending_fixture()
+        (self.home / '.plugins.lock').touch()
+        profile = self.home / 'profiles/web'
+        lock = profile / 'pnpm-lock.yaml'
+        cases = (
+            ('dependency', "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n"
+                           "      dsh-new-demo:\n        specifier: 1.0.0\n        version: 1.0.0\n"),
+            ('devDependency', "lockfileVersion: '9.0'\nimporters:\n  .:\n    devDependencies:\n"
+                              "      dsh-new-demo:\n        specifier: 1.0.0\n        version: 1.0.0\n"),
+            ('corrupt', 'importers: ['),
+            ('structure', 'importers: {}\n'),
+        )
+        for label, content in cases:
+            with self.subTest(case=label):
+                if os.path.lexists(lock):
+                    lock.unlink()
+                lock.write_text(content)
+                before = self.tree_state(self.home)
+                with patch.object(life, '_official_recovery_lock', self.recovery_lock_fixture), \
+                        patch.object(life, '_reconcile_processes', return_value=None):
+                    self.assertEqual(0, life.recover_pending())
+                self.assertEqual('blocked', self.recovery_result()['status'])
+                self.assertEqual('recovery-required',
+                                 json.loads((work / 'operation.json').read_text())['phase'])
+                with patch.object(life, '_reconcile_processes', return_value=None):
+                    with self.assertRaises(ValueError):
+                        life.reconcile(work.name)
+                    with self.assertRaises(ValueError):
+                        life.reconcile(work.name, commit=True)
+                self.assertEqual(before, self.tree_state(self.home))
+        lock.unlink()
+        lock.symlink_to(self.root / 'missing-lock.yaml')
+        before = self.tree_state(self.home)
+        with patch.object(life, '_official_recovery_lock', self.recovery_lock_fixture), \
+                patch.object(life, '_reconcile_processes', return_value=None):
+            self.assertEqual(0, life.recover_pending())
+        self.assertEqual('blocked', self.recovery_result()['status'])
+        self.assertEqual(before, self.tree_state(self.home))
+
+    def test_recover_and_reconcile_refuse_damaged_manifest_types(self):
+        life, work = self.new_install_pending_fixture()
+        (self.home / '.plugins.lock').touch()
+        profile = self.home / 'profiles/web'
+        for content in ('[]', '{"dsh": {"profile": {"bundles": "dsh-new-demo"}}}',
+                        '{"dependencies": []}'):
+            with self.subTest(content=content):
+                (profile / 'package.json').write_text(content)
+                before = self.tree_state(self.home)
+                with patch.object(life, '_official_recovery_lock', self.recovery_lock_fixture), \
+                        patch.object(life, '_reconcile_processes', return_value=None):
+                    self.assertEqual(0, life.recover_pending())
+                self.assertEqual('blocked', self.recovery_result()['status'])
+                self.assertEqual('recovery-required',
+                                 json.loads((work / 'operation.json').read_text())['phase'])
+                with patch.object(life, '_reconcile_processes', return_value=None):
+                    with self.assertRaises(ValueError):
+                        life.reconcile(work.name)
+                    with self.assertRaises(ValueError):
+                        life.reconcile(work.name, commit=True)
+                self.assertEqual(before, self.tree_state(self.home))
+
+    def test_remove_failed_install_raises_other_errors_and_rechecks_zero_exit(self):
+        life = self.manager.lifecycle()
+        profile = self.home / 'profiles/web'
+        profile.mkdir(parents=True, exist_ok=True)
+        (profile / 'node_modules').mkdir()
+        self.manager.builtin.write_manifest(
+            {'dependencies': {}, 'dsh': {'profile': {'bundles': []}}})
+        entry = profile / 'node_modules/dsh-new-demo'
+        entry.mkdir()
+        other_error = subprocess.CompletedProcess(
+            ['dsh'], 1, '', 'ERR_PNPM_FETCH_404 registry failure')
+        def unlink_and_fail(args, **kwargs):
+            entry.rmdir()
+            return other_error
+        with patch.object(self.manager, 'run_official_command', side_effect=unlink_and_fail):
+            with self.assertRaisesRegex(ValueError, '官方清理失败'):
+                life._remove_failed_install('dsh-new-demo')
+        ok = subprocess.CompletedProcess(['dsh'], 0, '', '')
+        entry.mkdir()
+        def leave_entry(args, **kwargs):
+            return ok
+        with patch.object(self.manager, 'run_official_command', side_effect=leave_entry):
+            with self.assertRaisesRegex(ValueError, '回查未通过'):
+                life._remove_failed_install('dsh-new-demo')
+        entry.rmdir()
+        with patch.object(self.manager, 'run_official_command', return_value=ok):
+            life._remove_failed_install('dsh-new-demo')
+        missing_err = subprocess.CompletedProcess(
+            ['dsh'], 1, '', 'ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS Cannot remove dsh-new-demo')
+        (profile / 'package.json').write_text('[]')
+        with patch.object(self.manager, 'run_official_command', return_value=missing_err):
+            with self.assertRaisesRegex(ValueError, '清单格式异常'):
+                life._remove_failed_install('dsh-new-demo')
+
 
 class ArchiveCleanupSafetyTest(PluginTestBase):
     tree_state = OfficialInstallTransactionTest.tree_state
