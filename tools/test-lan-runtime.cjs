@@ -45,6 +45,7 @@ function loadRuntime(options = {}) {
   let interfaces = { wlan0: [row('192.168.10.2')] };
   const marker = { value: options.marker, mode: 0o644, writes: 0, deletes: 0, open: 0 };
   const printed = [];
+  const warned = [];
   const opened = [];
   const audits = [];
   const fileMock = {
@@ -82,7 +83,7 @@ function loadRuntime(options = {}) {
   const exports = {};
   const sandbox = {
     exports, module: { exports }, process: { pid: 987654 }, Headers, URL, AbortController,
-    console: { log: text => printed.push(text), error: text => printed.push(text) },
+    console: { log: text => printed.push(text), error: text => printed.push(text), warn: text => warned.push(text) },
     require(name) {
       if (name === 'node:fs') return fileMock;
       if (name === 'node:os') return { networkInterfaces: () => { if (interfaces instanceof Error) throw interfaces; return interfaces; } };
@@ -92,7 +93,7 @@ function loadRuntime(options = {}) {
     },
   };
   vm.runInNewContext(fs.readFileSync(RUNTIME, 'utf8'), sandbox, { filename: RUNTIME });
-  return { plugin: exports, marker, printed, opened, audits, interfaces(value) { interfaces = value; } };
+  return { plugin: exports, marker, printed, warned, opened, audits, interfaces(value) { interfaces = value; } };
 }
 
 function fakeContext() {
@@ -333,8 +334,16 @@ async function testNativeContracts() {
   // Simulate a plugin (e.g. dsh-better-sidebar) capturing connection.admit
   // BEFORE dsha-lan-runtime mounts.
   let cachedAdmit;
+  let capturedBeforeWrap = false;
+  const mkAdmitReq = (host, extras = {}) => ({
+    ...request(host, extras),
+    url: `http://${host}/sidebar/api/ping`,
+    signal: new AbortController().signal,
+    socket: { destroyed: false },
+  });
   ctx.inject(['connection', 'connection.authentication'], providerCtx => {
     const conn = providerCtx.connection;
+    capturedBeforeWrap = !Object.prototype.hasOwnProperty.call(conn, 'isTrustedRequest');
     const call = conn.admit;
     cachedAdmit = req => call.call(conn, req);
   });
@@ -435,12 +444,14 @@ async function testNativeContracts() {
     });
     await check('direct connection.admit() callers cached early follow dynamic LAN trust', () => {
       assert.equal(typeof cachedAdmit, 'function');
-      const mkAdmitReq = (host, extras = {}) => ({
-        ...request(host, extras),
-        url: `http://${host}/sidebar/api/ping`,
-        signal: new AbortController().signal,
-        socket: { destroyed: false },
-      });
+      assert.equal(capturedBeforeWrap, true);
+      assert.equal(Object.prototype.hasOwnProperty.call(ctx.connection, 'isTrustedRequest'), true);
+      assert.equal(cachedAdmit(mkAdmitReq('127.0.0.1:3080', {
+        origin: 'http://127.0.0.1:3080', 'sec-fetch-site': 'same-origin',
+      })).rejection, 401);
+      assert.equal(cachedAdmit(mkAdmitReq('127.0.0.1:3080', {
+        origin: 'http://attacker.test', 'sec-fetch-site': 'cross-site',
+      })).rejection, 403);
       const ok = cachedAdmit(mkAdmitReq('192.168.10.2:3081', {
         origin: 'http://192.168.10.2:3081', 'sec-fetch-site': 'same-origin', cookie,
       }));
@@ -465,11 +476,11 @@ async function testNativeContracts() {
       assert.equal(authorize(request('192.168.10.2:3081', { cookie }), 'required').status, 403);
       // Native Cookies are deliberately authority-bound; a new IP is a new login.
       assert.equal(authorize(request('10.4.0.3:3081', { cookie }), 'required').status, 401);
-      assert.equal(cachedAdmit({ ...request('192.168.10.2:3081', { cookie }), url: 'http://192.168.10.2:3081/sidebar/api/ping', signal: new AbortController().signal, socket: { destroyed: false } }).rejection, 403);
-      assert.equal(cachedAdmit({ ...request('10.4.0.3:3081', { cookie }), url: 'http://10.4.0.3:3081/sidebar/api/ping', signal: new AbortController().signal, socket: { destroyed: false } }).rejection, 401);
+      assert.equal(cachedAdmit(mkAdmitReq('192.168.10.2:3081', { cookie })).rejection, 403);
+      assert.equal(cachedAdmit(mkAdmitReq('10.4.0.3:3081', { cookie })).rejection, 401);
       loaded.interfaces({});
       assert.equal(ctx.remoteConnection.deployment().availability, 'unreachable-host');
-      assert.equal(cachedAdmit({ ...request('10.4.0.3:3081', { cookie }), url: 'http://10.4.0.3:3081/sidebar/api/ping', signal: new AbortController().signal, socket: { destroyed: false } }).rejection, 403);
+      assert.equal(cachedAdmit(mkAdmitReq('10.4.0.3:3081', { cookie })).rejection, 403);
     });
     await check('real Cordis unload removes own marker, webApp and static fallback', async () => {
       await runtimeFork.dispose();
@@ -478,7 +489,7 @@ async function testNativeContracts() {
       assert.equal(fallback, undefined);
       assert.equal(Object.prototype.hasOwnProperty.call(ctx.connection, 'isTrustedRequest'), false);
       loaded.interfaces({ wlan0: [row('192.168.10.2')] });
-      assert.equal(cachedAdmit({ ...request('192.168.10.2:3081', { cookie }), url: 'http://192.168.10.2:3081/sidebar/api/ping', signal: new AbortController().signal, socket: { destroyed: false } }).rejection, 403);
+      assert.equal(cachedAdmit(mkAdmitReq('192.168.10.2:3081', { cookie })).rejection, 403);
     });
   } finally { await ctx.fiber.dispose(); }
 }

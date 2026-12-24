@@ -140,7 +140,10 @@ function installLanTrustAdapter(ctx) {
   // runtime activates after those plugins cached connection.admit, while
   // keeping authentication and non-LAN checks completely native.
   const connection = ctx.connection;
-  if (!connection || typeof connection.isTrustedRequest !== 'function') return () => {};
+  if (!connection || typeof connection.isTrustedRequest !== 'function') {
+    console.warn('dsha-lan: connection.isTrustedRequest is unavailable; direct connection.admit() callers keep native trust policy');
+    return () => {};
+  }
   const hadOwn = Object.prototype.hasOwnProperty.call(connection, 'isTrustedRequest');
   const ownDesc = hadOwn ? Object.getOwnPropertyDescriptor(connection, 'isTrustedRequest') : undefined;
   const original = connection.isTrustedRequest;
@@ -152,7 +155,8 @@ function installLanTrustAdapter(ctx) {
   };
   try {
     connection.isTrustedRequest = wrapped;
-  } catch {
+  } catch (error) {
+    console.warn(`dsha-lan: could not wrap connection.isTrustedRequest (${error instanceof Error ? error.message : String(error)}); direct connection.admit() callers keep native trust policy`);
     return () => {};
   }
   return () => {
