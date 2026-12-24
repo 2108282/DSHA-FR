@@ -330,6 +330,14 @@ async function testNativeContracts() {
   ctx.provide('webServer', webServer);
   ctx.provide('credentials', memoryCredentials());
   const loaded = loadRuntime({ realFrontend: true });
+  // Simulate a plugin (e.g. dsh-better-sidebar) capturing connection.admit
+  // BEFORE dsha-lan-runtime mounts.
+  let cachedAdmit;
+  ctx.inject(['connection', 'connection.authentication'], providerCtx => {
+    const conn = providerCtx.connection;
+    const call = conn.admit;
+    cachedAdmit = req => call.call(conn, req);
+  });
   const connectionFork = ctx.plugin(NativeConnection);
   const tokenFork = ctx.plugin(NativeToken);
   const runtimeFork = ctx.plugin(loaded.plugin, { openBrowser: false, printUrl: false, surfaceContext: true });
@@ -425,6 +433,30 @@ async function testNativeContracts() {
       const html = await routes.get('/').resource(new Request('http://192.168.10.2:3081/', { headers: reqFacts.headers }));
       assert.equal(html.status, 200);
     });
+    await check('direct connection.admit() callers cached early follow dynamic LAN trust', () => {
+      assert.equal(typeof cachedAdmit, 'function');
+      const mkAdmitReq = (host, extras = {}) => ({
+        ...request(host, extras),
+        url: `http://${host}/sidebar/api/ping`,
+        signal: new AbortController().signal,
+        socket: { destroyed: false },
+      });
+      const ok = cachedAdmit(mkAdmitReq('192.168.10.2:3081', {
+        origin: 'http://192.168.10.2:3081', 'sec-fetch-site': 'same-origin', cookie,
+      }));
+      assert.equal(ok.peer?.principal?.kind, 'owner');
+      assert.equal(cachedAdmit(mkAdmitReq('192.168.10.2:3081', {
+        origin: 'http://192.168.10.2:3081', 'sec-fetch-site': 'same-origin',
+      })).rejection, 401);
+      assert.equal(cachedAdmit(mkAdmitReq('192.168.10.2:3081', {
+        origin: 'http://attacker.test', 'sec-fetch-site': 'cross-site', cookie,
+      })).rejection, 403);
+      assert.equal(cachedAdmit(mkAdmitReq('192.168.10.2:3081', {
+        origin: 'null', cookie,
+      })).rejection, 403);
+      assert.equal(cachedAdmit(mkAdmitReq('attacker.test:3081', { cookie })).rejection, 403);
+      assert.equal(cachedAdmit(mkAdmitReq('127.0.0.1:3081', { cookie })).rejection, 403);
+    });
     await check('native Remote deployment and admission follow IP switch without restart', () => {
       assert.equal(ctx.remoteConnection.deployment().availability, 'available');
       loaded.interfaces({ wlan0: [row('10.4.0.3')] });
@@ -433,14 +465,20 @@ async function testNativeContracts() {
       assert.equal(authorize(request('192.168.10.2:3081', { cookie }), 'required').status, 403);
       // Native Cookies are deliberately authority-bound; a new IP is a new login.
       assert.equal(authorize(request('10.4.0.3:3081', { cookie }), 'required').status, 401);
+      assert.equal(cachedAdmit({ ...request('192.168.10.2:3081', { cookie }), url: 'http://192.168.10.2:3081/sidebar/api/ping', signal: new AbortController().signal, socket: { destroyed: false } }).rejection, 403);
+      assert.equal(cachedAdmit({ ...request('10.4.0.3:3081', { cookie }), url: 'http://10.4.0.3:3081/sidebar/api/ping', signal: new AbortController().signal, socket: { destroyed: false } }).rejection, 401);
       loaded.interfaces({});
       assert.equal(ctx.remoteConnection.deployment().availability, 'unreachable-host');
+      assert.equal(cachedAdmit({ ...request('10.4.0.3:3081', { cookie }), url: 'http://10.4.0.3:3081/sidebar/api/ping', signal: new AbortController().signal, socket: { destroyed: false } }).rejection, 403);
     });
     await check('real Cordis unload removes own marker, webApp and static fallback', async () => {
       await runtimeFork.dispose();
       assert.equal(loaded.marker.value, undefined);
       assert.equal(ctx.get('webApp'), undefined);
       assert.equal(fallback, undefined);
+      assert.equal(Object.prototype.hasOwnProperty.call(ctx.connection, 'isTrustedRequest'), false);
+      loaded.interfaces({ wlan0: [row('192.168.10.2')] });
+      assert.equal(cachedAdmit({ ...request('192.168.10.2:3081', { cookie }), url: 'http://192.168.10.2:3081/sidebar/api/ping', signal: new AbortController().signal, socket: { destroyed: false } }).rejection, 403);
     });
   } finally { await ctx.fiber.dispose(); }
 }

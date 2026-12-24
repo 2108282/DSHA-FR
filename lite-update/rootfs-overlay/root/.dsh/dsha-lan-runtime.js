@@ -97,7 +97,8 @@ function removeOwnMarker() {
 
 // Startup publication is the small browser-surface glue from the MIT-licensed
 // @deepseek-ai/dsh-web-app (0.3.0-rc.1), with its maintained helpers reused.
-// No official core module, service method or authentication provider is patched.
+// No core module on disk or authentication provider is patched; only
+// connection.isTrustedRequest is wrapped at runtime for direct admit() callers.
 function publishStartup(ctx, config, appRootUrl) {
   const handoffBrowser = config.openBrowser && !launchedThroughSsh(launchEnvironmentOf(ctx));
   if (!config.printUrl && !handoffBrowser) return;
@@ -132,6 +133,37 @@ function publishStartup(ctx, config, appRootUrl) {
   });
 }
 
+function installLanTrustAdapter(ctx) {
+  // Plugins such as dsh-better-sidebar call connection.admit(req) directly on
+  // anonymous routes, bypassing webserver/authorize. Wrapping isTrustedRequest
+  // (looked up dynamically inside admit() on every call) works even when this
+  // runtime activates after those plugins cached connection.admit, while
+  // keeping authentication and non-LAN checks completely native.
+  const connection = ctx.connection;
+  if (!connection || typeof connection.isTrustedRequest !== 'function') return () => {};
+  const hadOwn = Object.prototype.hasOwnProperty.call(connection, 'isTrustedRequest');
+  const ownDesc = hadOwn ? Object.getOwnPropertyDescriptor(connection, 'isTrustedRequest') : undefined;
+  const original = connection.isTrustedRequest;
+  const wrapped = function isTrustedRequest(request) {
+    if (isLanAuthority(header(request.headers, 'host'))) {
+      return trustedLanRequest(request, currentAddress());
+    }
+    return original.call(this, request);
+  };
+  try {
+    connection.isTrustedRequest = wrapped;
+  } catch {
+    return () => {};
+  }
+  return () => {
+    // Cordis service proxies re-bind method reads, so compare the raw descriptor.
+    const current = Object.getOwnPropertyDescriptor(connection, 'isTrustedRequest');
+    if (current?.value !== wrapped) return;
+    if (hadOwn && ownDesc) Object.defineProperty(connection, 'isTrustedRequest', ownDesc);
+    else if (!delete connection.isTrustedRequest) connection.isTrustedRequest = original;
+  };
+}
+
 exports.name = 'dsha-lan-runtime';
 exports.inject = ['webServer', 'connection', 'connection.authentication'];
 exports.Config = NativeWebApp.Config;
@@ -139,6 +171,7 @@ exports.apply = function apply(ctx, config) {
   const appRootUrl = () => advertisedUrl(ctx.webServer);
   ctx.provide('webApp', { getAdvertisedUrl: appRootUrl });
   ctx.plugin(FrontendStatic, { distIndex: NativeWebApp.internals.resolveDistIndex() });
+  ctx.effect(() => installLanTrustAdapter(ctx), 'dsha-lan: dynamic LAN trust for connection.admit');
   ctx.on('webserver/authorize', (request, policy) => authorizeLan(ctx, request, policy), { prepend: true });
   // Token's /?token= middleware precedes normal route authorization. Guard that
   // public extension too, without performing or bypassing its token exchange.
