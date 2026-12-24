@@ -267,17 +267,76 @@ class Lifecycle:
         kind = self.g.get('OfficialInstallUncertain')
         return isinstance(kind, type) and isinstance(error, kind)
 
-    def _is_plugin_absent(self, name):
-        doc = self.builtin.read_manifest() or {}
+    @staticmethod
+    def _profile_bundles(doc):
+        if not isinstance(doc, dict):
+            raise ValueError('profile 清单格式异常，不能确认插件状态')
+        dsh = doc.get('dsh', {})
+        if not isinstance(dsh, dict):
+            raise ValueError('profile 清单 dsh 字段格式异常，不能确认插件状态')
+        profile = dsh.get('profile', {})
+        if not isinstance(profile, dict):
+            raise ValueError('profile 清单 profile 字段格式异常，不能确认插件状态')
+        bundles = profile.get('bundles', [])
+        if not isinstance(bundles, list):
+            raise ValueError('profile 清单 bundles 字段格式异常，不能确认插件状态')
+        return bundles
+
+    def _is_plugin_absent(self, name, deadline=None):
+        self._check_recovery_deadline(deadline)
+        doc = self.builtin.read_manifest()
+        if doc is None:
+            doc = {}
+        elif not isinstance(doc, dict):
+            raise ValueError('profile 清单格式异常，不能确认插件不存在')
+        for section in ('dependencies', 'devDependencies', 'optionalDependencies'):
+            value = doc.get(section)
+            if value is not None and not isinstance(value, dict):
+                raise ValueError('profile ' + section + ' 格式异常，不能确认插件不存在')
         if name in self.g['profile_dependencies'](doc):
             return False
-        if name in doc.get('dsh', {}).get('profile', {}).get('bundles', []):
+        if name in self._profile_bundles(doc):
             return False
+        node_modules = self.local(self.builtin.NODE_MODULES)
+        parents = [node_modules]
+        if '/' in name:
+            parents.append(os.path.join(node_modules, name.split('/', 1)[0]))
+        for parent in parents:
+            if os.path.islink(parent) or (os.path.lexists(parent) and not os.path.isdir(parent)):
+                return False
         if self.g['resolve_profile_plugin_dir'](name):
             return False
-        entry = os.path.join(self.local(self.builtin.NODE_MODULES), *name.split('/'))
+        entry = os.path.join(node_modules, *name.split('/'))
         if os.path.lexists(entry):
             return False
+        lock = os.path.join(self.local(self.builtin.PROFILE), 'pnpm-lock.yaml')
+        if os.path.lexists(lock):
+            try:
+                self._check_recovery_deadline(deadline)
+                info = os.lstat(lock)
+                if not stat.S_ISREG(info.st_mode) or os.path.realpath(lock) != os.path.abspath(lock) \
+                        or info.st_size > 16 * 1024 * 1024:
+                    return False
+                with open(lock, encoding='utf-8') as stream:
+                    locked = self._cleanup_yaml(stream.read(), deadline=deadline)
+                if not isinstance(locked, dict):
+                    return False
+                importers = locked.get('importers')
+                if not isinstance(importers, dict):
+                    return False
+                importer = importers.get('.')
+                if not isinstance(importer, dict):
+                    return False
+                for section in ('dependencies', 'devDependencies', 'optionalDependencies'):
+                    group = importer.get(section)
+                    if group is None:
+                        continue
+                    if not isinstance(group, dict) or name in group:
+                        return False
+            except Exception:
+                self._check_recovery_deadline(deadline)
+                return False
+        self._check_recovery_deadline(deadline)
         return True
 
     def _remove_failed_install(self, name):
@@ -465,10 +524,21 @@ class Lifecycle:
         self._reconcile_processes(owned_lock)
         if os.path.lexists(os.path.join(work, 'previous-history')):
             raise ValueError('事务中存在待归位的历史，需人工处理')
-        doc = self.builtin.read_manifest() or {}
-        groups = {section: doc[section][name] for section in
-                  ('dependencies', 'devDependencies', 'optionalDependencies') if name in (doc.get(section) or {})}
-        bundles = doc.get('dsh', {}).get('profile', {}).get('bundles', [])
+        doc = self.builtin.read_manifest()
+        if doc is None:
+            doc = {}
+        elif not isinstance(doc, dict):
+            raise ValueError('profile 清单格式异常，需人工处理')
+        groups = {}
+        for section in ('dependencies', 'devDependencies', 'optionalDependencies'):
+            value = doc.get(section)
+            if value is None:
+                continue
+            if not isinstance(value, dict):
+                raise ValueError('profile ' + section + ' 格式异常，需人工处理')
+            if name in value:
+                groups[section] = value[name]
+        bundles = self._profile_bundles(doc)
         sources = self._sources()
         if (name in sources) != state['sourcePresent'] or \
                 (state['sourcePresent'] and sources[name] != state.get('source')):
@@ -484,10 +554,13 @@ class Lifecycle:
                 if base64.b64encode(stream.read()).decode('ascii') != state['disabledMarkerContent']:
                     raise ValueError('插件禁用标记内容与备份不一致')
         if not state['existed']:
-            if state.get('archive', '') != '' or state.get('sha256', '') != '' \
-                    or state.get('originalDirectory') or state.get('version') \
+            if state.get('archive') != '' or state.get('sha256') != '' \
+                    or state.get('originalDirectory') != '' or state.get('version') != '' \
+                    or state.get('dependencyPresent', False) is not False \
+                    or state.get('dependency', None) is not None \
+                    or not isinstance(state.get('dependencyGroups'), dict) \
                     or state['dependencyGroups'] or groups != state['dependencyGroups'] \
-                    or name in bundles or not self._is_plugin_absent(name):
+                    or name in bundles or not self._is_plugin_absent(name, deadline=deadline):
                 raise ValueError('新装失败事务的目标插件仍存在残留或空快照不完整，需人工处理')
             self._reconcile_processes(owned_lock)
             self._check_recovery_deadline(deadline)
@@ -640,14 +713,21 @@ await withFileLock(process.argv[2], async () => {
             return result
         return json.loads(text, object_pairs_hook=pairs)
 
-    def _cleanup_yaml(self, text):
+    def _cleanup_yaml(self, text, deadline=None):
         """安全解析锁文件；没有 Python YAML 时复用官方安装随附的 yaml。"""
+        self._check_recovery_deadline(deadline)
         try:
             import yaml
         except ImportError:
             node, dsh = shutil.which('node'), shutil.which('dsh')
             if not node or not dsh:
                 raise ValueError('缺少 pnpm 锁文件解析器，保留全部归档')
+            timeout = 10
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._check_recovery_deadline(deadline)
+                timeout = min(timeout, remaining)
             script = """
 import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -659,8 +739,13 @@ const doc = parseDocument(text, { uniqueKeys: true });
 if (doc.errors.length) throw doc.errors[0];
 process.stdout.write(JSON.stringify(doc.toJS({ maxAliasCount: 100 })));
 """
-            process = subprocess.run([node, '--input-type=module', '-e', script, dsh], input=text,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+            try:
+                process = subprocess.run([node, '--input-type=module', '-e', script, dsh], input=text,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                         timeout=timeout)
+            except subprocess.TimeoutExpired as error:
+                raise ValueError('pnpm 锁文件无法安全解析，保留全部归档') from error
+            self._check_recovery_deadline(deadline)
             if process.returncode:
                 raise ValueError('pnpm 锁文件无法安全解析，保留全部归档')
             return self._cleanup_json(process.stdout)
@@ -675,7 +760,9 @@ process.stdout.write(JSON.stringify(doc.toJS({ maxAliasCount: 100 })));
                 result[key] = loader.construct_object(value_node, deep=deep)
             return result
         Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
-        return yaml.load(text, Loader=Loader)
+        result = yaml.load(text, Loader=Loader)
+        self._check_recovery_deadline(deadline)
+        return result
 
     def _cleanup_writers(self, locks):
         web = self.local(self.builtin.PROFILE)

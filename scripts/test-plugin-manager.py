@@ -84,8 +84,11 @@ class PluginTestBase(unittest.TestCase):
 
     def fake_command(self, args, **kwargs):
         prefix = ['dsh', 'plugin', '--profile', 'web']
-        if args[:4] != prefix or len(args) != 6 or args[4] not in ('add', 'remove'):
+        if args[:4] != prefix or len(args) not in (6, 7) or args[4] not in ('add', 'remove'):
             raise AssertionError('测试禁止真实外部命令：' + str(args))
+        if len(args) == 7:
+            self.assertEqual('add', args[4])
+            self.assertIn(args[6], ['--registry=' + value for value in self.manager.TRUSTED_REGISTRIES])
         self.assertEqual(str(self.home / 'profiles/web'), kwargs['cwd'])
         self.assertEqual(str(self.home), kwargs['env']['DSH_HOME'])
         doc = self.manager.builtin.read_manifest()
@@ -187,6 +190,11 @@ class PluginManagerTest(PluginTestBase):
             self.marker(name)
         archive = self.home / "out.tar.gz"
         self.manager.cmd_export(json.dumps(names), str(archive))
+        with tarfile.open(archive) as tar:
+            entries = set(tar.getnames())
+            self.assertIn("sample-demo/package.json", entries)
+            self.assertIn("dsh-extra/package.json", entries)
+            self.assertFalse(any(item.startswith("plugins/") or item.startswith("sample-demo/@") for item in entries))
         self.assertEqual(0, self.manager.cmd_import(str(archive)))
         manifest = self.manager.builtin.read_manifest()
         self.assertEqual(list(self.manager.builtin.OFFICIAL_BUNDLES), manifest["dsh"]["profile"]["bundles"])
@@ -195,6 +203,94 @@ class PluginManagerTest(PluginTestBase):
             self.assertEqual("export default {};", (self.home / "plugin-src" / name / "index.js").read_text())
         self.assertFalse(list((self.home / "plugin-src").glob(".install-*")))
 
+    def test_official_export_uses_npm_pack_layout_and_dsha_can_import_it(self):
+        name = "dsh-official-demo"
+        self.package(self.home / "plugin-src" / name, name, "1.2.3")
+        archive = self.home / "official.tgz"
+        self.manager.cmd_export_official(name, str(archive))
+        with tarfile.open(archive) as tar:
+            names = set(tar.getnames())
+            self.assertIn("package/package.json", names)
+            self.assertIn("package/index.js", names)
+            self.assertFalse(any(item.startswith("plugins/") for item in names))
+            self.assertEqual("1.2.3", json.loads(tar.extractfile("package/package.json").read())["version"])
+        self.assertEqual(0, self.manager.cmd_import(str(archive)))
+        self.assertTrue((self.home / "plugin-src" / name / "index.js").is_file())
+
+    def test_official_dir_export_names_scoped_packages_and_skips_local_dependencies(self):
+        ok_name = "@sample/demo"
+        blocked_name = "dsh-local-deps"
+        self.package(self.home / "plugin-src" / ok_name, ok_name, "2.0.0")
+        blocked = self.package(self.home / "plugin-src" / blocked_name, blocked_name, "1.0.0")
+        manifest = json.loads((blocked / "package.json").read_text())
+        manifest["dependencies"] = {"@dep/foo": "link:/root/.dsh/profiles/web/node_modules/@dep/foo"}
+        (blocked / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+        out = self.home / "official-dir"
+        payload = self.manager.cmd_export_official_dir(json.dumps([ok_name, blocked_name]), str(out))
+        self.assertEqual(0, payload)
+        result = json.loads(self.out.getvalue().split("PLUGIN_RESULT: ")[-1])
+        self.assertEqual("ok", result["status"])
+        self.assertEqual([ok_name], [entry["name"] for entry in result["packages"]])
+        self.assertEqual([blocked_name], [entry["name"] for entry in result["skipped"]])
+        filename = result["packages"][0]["fileName"]
+        self.assertEqual("sample-demo-2.0.0.tar.gz", filename)
+        with tarfile.open(out / filename) as tar:
+            self.assertIn("package/package.json", tar.getnames())
+        with self.assertRaisesRegex(ValueError, "本机依赖"):
+            self.manager.cmd_export_official(blocked_name, str(self.home / "blocked.tgz"))
+
+    def test_local_export_bundles_link_dependencies_for_import(self):
+        name = "dsh-linked"
+        plugin = self.package(self.home / "plugin-src" / name, name, "1.0.0")
+        manifest = json.loads((plugin / "package.json").read_text())
+        manifest["dependencies"] = {"@dep/foo": "link:/root/.dsh/profiles/web/node_modules/@dep/foo"}
+        (plugin / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+        dep = self.home / "profiles/web/node_modules/@dep/foo"
+        dep.mkdir(parents=True)
+        (dep / "package.json").write_text(json.dumps({
+            "name": "@dep/foo", "version": "3.0.0", "main": "index.js",
+            "dependencies": {"bar": "^1.0.0"}}), encoding="utf-8")
+        (dep / "index.js").write_text("module.exports = 1;", encoding="utf-8")
+        bar = self.home / "profiles/web/node_modules/bar"
+        bar.mkdir(parents=True)
+        (bar / "package.json").write_text(json.dumps({
+            "name": "bar", "version": "1.0.0", "main": "index.js"}), encoding="utf-8")
+        (bar / "index.js").write_text("module.exports = 2;", encoding="utf-8")
+        archive = self.home / "linked.tar.gz"
+        self.manager.cmd_export(json.dumps([name]), str(archive))
+        with tarfile.open(archive) as tar:
+            names = set(tar.getnames())
+            self.assertIn("package.json", names)
+            self.assertIn("node_modules/@dep/foo/package.json", names)
+            self.assertIn("node_modules/@dep/foo/index.js", names)
+            self.assertIn("node_modules/bar/package.json", names)
+            self.assertFalse(any(item.startswith("plugins/") for item in names))
+        self.assertEqual(0, self.manager.cmd_import(str(archive)))
+        self.assertTrue((self.home / "plugin-src" / name / "node_modules/@dep/foo/index.js").is_file())
+        self.assertTrue((self.home / "plugin-src" / name / "node_modules/bar/index.js").is_file())
+
+    def test_list_marks_plugins_with_local_dependencies_not_official_exportable(self):
+        good = "dsh-good"
+        local = "dsh-local"
+        self.package(self.home / "plugin-src" / good, good, "1.0.0")
+        blocked = self.package(self.home / "plugin-src" / local, local, "1.0.0")
+        manifest = json.loads((blocked / "package.json").read_text())
+        manifest["dependencies"] = {"foo": "file:vendor/foo"}
+        (blocked / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+        for name in (good, local):
+            link = self.home / "profiles/web/node_modules" / name
+            link.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(str(self.home / "plugin-src" / name), str(link))
+        self.manager.builtin.write_manifest({
+            "dependencies": {name: "link:/root/.dsh/plugin-src/" + name for name in (good, local)},
+            "dsh": {"profile": {"bundles": [good, local]}}})
+        self.manager.cmd_list()
+        items = {item["name"]: item for item in json.loads(
+            self.out.getvalue().split("PLUGIN_RESULT: ")[-1])["items"]}
+        self.assertTrue(items[good]["officialExportable"])
+        self.assertFalse(items[local]["officialExportable"])
+        self.assertIn("file:vendor/foo", items[local]["officialExportReason"])
+
     def test_export_skips_symlink_pointing_to_sibling_with_same_prefix(self):
         name = "dsh-foo"
         plugin = self.package(self.home / "plugin-src" / name, name, "1.0.0")
@@ -202,12 +298,12 @@ class PluginManagerTest(PluginTestBase):
         sibling.mkdir(parents=True)
         (sibling / "secret.txt").write_text("top-secret", encoding="utf-8")
         os.symlink(str(sibling / "secret.txt"), str(plugin / "leak-link"))
-        archive = self.home / "safe-export.tar.gz"
-        self.manager.cmd_export(json.dumps([name]), str(archive))
+        archive = self.home / "safe-export.tgz"
+        self.manager.cmd_export_official(name, str(archive))
         with tarfile.open(archive) as tar:
             names = set(tar.getnames())
-            self.assertIn("package.json", names)
-            self.assertNotIn("leak-link", names)
+            self.assertIn("package/package.json", names)
+            self.assertNotIn("package/leak-link", names)
             self.assertFalse(any("secret" in item for item in names))
 
     def test_bad_update_keeps_existing_plugin_and_manifest(self):
@@ -600,6 +696,224 @@ class PluginLifecycleTest(PluginTestBase):
         self.assertEqual([], list(outside.iterdir()))
 
 
+class PluginRegistryTest(PluginTestBase):
+    archive = PluginLifecycleTest.archive
+
+    def test_npm_selected_registry_is_fixed_from_query_and_pack_through_confirmation(self):
+        for index, registry in enumerate(self.manager.TRUSTED_REGISTRIES):
+            with self.subTest(registry=registry):
+                name = 'dsh-selected-' + str(index)
+                archive = self.archive(name=name)
+                calls = []
+
+                def npm(args, **kwargs):
+                    calls.append(list(args))
+                    self.assertEqual(['--registry=' + registry], [arg for arg in args if arg.startswith('--registry')])
+                    self.assertNotIn('shell', kwargs)
+                    if args[:2] == ['npm', 'view']:
+                        return subprocess.CompletedProcess(args, 0, json.dumps({'name': name, 'version': '1.0.0'}), '')
+                    self.assertEqual(['npm', 'pack'], args[:2])
+                    self.assertEqual(['--', name + '@1.0.0'], args[-2:])
+                    destination = Path(args[args.index('--pack-destination') + 1]) / 'plugin.tgz'
+                    shutil.copyfile(archive, destination)
+                    return subprocess.CompletedProcess(args, 0, '[{"filename":"plugin.tgz"}]', '')
+
+                request = {'command': 'npm ' + name, 'registry': registry}
+                life = self.manager.lifecycle()
+                with patch.object(self.manager.shutil, 'which', return_value='/usr/bin/npm'), \
+                        patch.object(self.manager.subprocess, 'run', side_effect=npm):
+                    preview = life.inspect(request, False)
+                self.assertEqual(2, len(calls))
+                self.assertEqual(registry, preview['registry'])
+                saved = life.read(os.path.join(life.preview_path(preview['previewId']), 'preview.json'))
+                self.assertEqual(registry, saved['registry'])
+                request['registry'] = ''
+                with patch.dict(os.environ, {'npm_config_registry': 'https://other.invalid'}):
+                    self.assertEqual(0, life.install_preview(preview['previewId']))
+                self.assertEqual(['dsh', 'plugin', '--profile', 'web', 'add', name + '@1.0.0',
+                                  '--registry=' + registry], self.command_calls[-1])
+
+    def test_local_archive_dependencies_use_preview_registry(self):
+        archive = self.archive()
+        # 重新打包含 registry 依赖的本地插件；确认后仍由官方 pnpm writer 处理依赖。
+        root = self.root / 'source-1.0.0'
+        metadata = self.manager.read_json(root / 'package.json')
+        metadata.update(dependencies={'dependency-demo': '^1.0.0'}, optionalDependencies={'optional-demo': '2.0.0'})
+        (root / 'package.json').write_text(json.dumps(metadata))
+        with zipfile.ZipFile(archive, 'w') as output:
+            for file in root.iterdir():
+                output.write(file, 'package/' + file.name)
+        registry = 'https://registry.npmmirror.com'
+        life = self.manager.lifecycle()
+        preview = life.inspect({'command': 'file ' + str(archive), 'registry': registry}, False)
+        self.assertEqual(0, life.install_preview(preview['previewId']))
+        self.assertTrue(self.command_calls[-1][5].startswith('file:'))
+        self.assertEqual('--registry=' + registry, self.command_calls[-1][-1])
+        installed = self.manager.read_json(Path(self.manager.resolve_profile_plugin_dir('dsh-demo')) / 'package.json')
+        self.assertEqual(metadata['dependencies'], installed['dependencies'])
+        self.assertEqual(metadata['optionalDependencies'], installed['optionalDependencies'])
+
+    def test_empty_and_legacy_previews_preserve_default_official_command(self):
+        life = self.manager.lifecycle()
+        for index, explicit in enumerate((False, True)):
+            with self.subTest(explicit=explicit):
+                name = 'dsh-default-' + str(index)
+                archive = self.archive(name=name)
+                request = {'command': 'file ' + str(archive)}
+                if explicit:
+                    request['registry'] = ''
+                preview = life.inspect(request, False)
+                self.assertEqual('', preview['registry'])
+                if not explicit:
+                    preview.pop('registry')
+                    life.write(os.path.join(life.preview_path(preview['previewId']), 'preview.json'), preview)
+                self.assertEqual(0, life.install_preview(preview['previewId']))
+                self.assertEqual(6, len(self.command_calls[-1]))
+
+    def test_empty_registry_keeps_npm_default_arguments(self):
+        archive = self.archive()
+        calls = []
+
+        def npm(args, **kwargs):
+            calls.append(list(args))
+            self.assertFalse(any(arg.startswith('--registry') for arg in args))
+            if args[:2] == ['npm', 'view']:
+                self.assertEqual(['npm', 'view', 'dsh-demo', '--json'], args)
+                return subprocess.CompletedProcess(args, 0, '{"name":"dsh-demo","version":"1.0.0"}', '')
+            target = Path(args[args.index('--pack-destination') + 1]) / 'plugin.tgz'
+            shutil.copyfile(archive, target)
+            return subprocess.CompletedProcess(args, 0, '[{"filename":"plugin.tgz"}]', '')
+
+        with patch.object(self.manager.shutil, 'which', return_value='/usr/bin/npm'), \
+                patch.object(self.manager.subprocess, 'run', side_effect=npm):
+            preview = self.manager.lifecycle().inspect({'command': 'npm dsh-demo', 'registry': ''}, False)
+        self.assertEqual(2, len(calls))
+        self.assertEqual('', preview['registry'])
+
+    def test_registry_rejects_untrusted_urls_and_non_strings_before_network_or_install(self):
+        values = [None, False, 1, [], {}, 'https://evil.invalid', 'http://registry.npmmirror.com',
+                  'https://registry.npmmirror.com.evil.invalid', 'https://user@registry.npmmirror.com',
+                  'https://registry.npmmirror.com/path', 'https://registry.npmmirror.com?registry=evil',
+                  'https://registry.npmmirror.com; touch /tmp/injected', '--global',
+                  'https://registry.npmjs.org\n--ignore-scripts=false']
+        life = self.manager.lifecycle()
+        with patch.object(self.manager.subprocess, 'run') as command, \
+                patch.object(self.manager, 'run_official_command') as official:
+            for registry in values:
+                with self.subTest(registry=registry):
+                    with self.assertRaises(ValueError):
+                        life.inspect({'command': 'npm dsh-demo', 'registry': registry}, False)
+                    with self.assertRaises(ValueError):
+                        self.manager.cmd_npm('dsh-demo', registry=registry)
+                    with self.assertRaises(ValueError):
+                        self.manager.cmd_official_add('dsh-demo@1.0.0', 'dsh-demo', registry=registry)
+                    with self.assertRaises(ValueError):
+                        life.check_updates('', {'registry': registry})
+            command.assert_not_called()
+            official.assert_not_called()
+        self.assertFalse((self.home / 'plugin-transactions').exists())
+
+    def test_npm_inspect_cannot_override_selected_registry_with_package_options(self):
+        life = self.manager.lifecycle()
+        for spec in ('--registry=https://evil.invalid', '--global', 'https://evil.invalid/plugin.tgz'):
+            with self.subTest(spec=spec), patch.object(self.manager.subprocess, 'run') as command:
+                with self.assertRaises(ValueError):
+                    life.inspect({'command': 'npm ' + spec, 'registry': 'https://registry.npmmirror.com'}, False)
+                command.assert_not_called()
+
+    def test_changed_preview_registry_is_revalidated_before_official_install(self):
+        life = self.manager.lifecycle()
+        preview = life.inspect({'command': 'file ' + str(self.archive()),
+                                'registry': 'https://registry.npmmirror.com'}, False)
+        preview['registry'] = 'https://evil.invalid'
+        path = os.path.join(life.preview_path(preview['previewId']), 'preview.json')
+        life.write(path, preview)
+        with self.assertRaisesRegex(ValueError, 'registry'):
+            life.show_preview(preview['previewId'])
+        with self.assertRaisesRegex(ValueError, 'registry'):
+            life.install_preview(preview['previewId'])
+        self.assertEqual([], self.command_calls)
+
+    def test_selected_registry_query_or_pack_failure_never_retries_another_source(self):
+        registry = 'https://registry.npmmirror.com'
+        life = self.manager.lifecycle()
+        failed = subprocess.CompletedProcess([], 1, '', 'selected registry unavailable')
+        with patch.object(self.manager.shutil, 'which', return_value='/usr/bin/npm'), \
+                patch.object(self.manager.subprocess, 'run', return_value=failed) as command:
+            with self.assertRaisesRegex(ValueError, '查询失败'):
+                life.inspect({'command': 'npm dsh-demo', 'registry': registry}, False)
+            self.assertEqual(1, command.call_count)
+            self.assertIn('--registry=' + registry, command.call_args.args[0])
+            command.reset_mock()
+            with self.assertRaisesRegex(ValueError, '下载失败'):
+                self.manager.cmd_npm('dsh-demo', registry=registry)
+            self.assertEqual(1, command.call_count)
+            self.assertIn('--registry=' + registry, command.call_args.args[0])
+        self.assertEqual([], self.command_calls)
+
+    def test_failed_official_install_restores_using_the_same_selected_registry(self):
+        life = self.manager.lifecycle()
+        life.install_package('dsh-demo@1.0.0', 'dsh-demo', '1.0.0')
+        registry = 'https://registry.npmmirror.com'
+        self.command_calls.clear()
+
+        def fail_new(args, **kwargs):
+            outcome = self.fake_command(args, **kwargs)
+            if args[5] == 'dsh-demo@2.0.0':
+                return subprocess.CompletedProcess(args, 1, '', 'selected registry unavailable')
+            return outcome
+
+        with patch.object(self.manager, 'run_official_command', side_effect=fail_new):
+            with self.assertRaisesRegex(ValueError, '已恢复'):
+                life.install_package('dsh-demo@2.0.0', 'dsh-demo', '2.0.0', registry=registry)
+        self.assertEqual(2, len(self.command_calls))
+        self.assertTrue(self.command_calls[1][5].startswith('file:'))
+        for args in self.command_calls:
+            self.assertEqual('--registry=' + registry, args[-1])
+        operation = next((self.home / 'plugin-transactions').glob('*/operation.json'))
+        self.assertEqual(registry, self.manager.read_json(operation)['registry'])
+
+    def test_check_updates_json_options_fixed_in_state_and_preview(self):
+        self.manager.register_plugin(self.package(self.root / 'installed', version='1.0.0'), 'npm:dsh-demo')
+        archive = self.archive(version='2.0.0')
+        registry = 'https://registry.npmmirror.com'
+
+        def npm(args, **kwargs):
+            self.assertIn('--registry=' + registry, args)
+            if args[:2] == ['npm', 'view']:
+                return subprocess.CompletedProcess(args, 0, '{"name":"dsh-demo","version":"2.0.0"}', '')
+            target = Path(args[args.index('--pack-destination') + 1]) / 'plugin.tgz'
+            shutil.copyfile(archive, target)
+            return subprocess.CompletedProcess(args, 0, '[{"filename":"plugin.tgz"}]', '')
+
+        with patch.object(self.manager.shutil, 'which', return_value='/usr/bin/npm'), \
+                patch.object(self.manager.subprocess, 'run', side_effect=npm), \
+                patch.object(self.manager.sys, 'argv', [str(ASSET), 'check-updates', 'dsh-demo',
+                                                       json.dumps({'registry': registry})]):
+            self.assertEqual(0, self.manager.main())
+        state = self.manager.read_json(self.home / 'plugin-updates.json')['dsh-demo']
+        self.assertTrue(state['available'])
+        self.assertEqual(registry, state['registry'])
+        life = self.manager.lifecycle()
+        self.assertEqual(registry, life.read(os.path.join(life.preview_path(state['previewId']), 'preview.json'))['registry'])
+        self.assertEqual(0, life.install_preview(state['previewId']))
+        self.assertEqual('--registry=' + registry, self.command_calls[-1][-1])
+
+    def test_check_updates_old_and_json_argument_dispatch_remain_compatible(self):
+        life = self.manager.lifecycle()
+        cases = [(['check-updates'], ('', None)),
+                 (['check-updates', 'dsh-demo'], ('dsh-demo', None)),
+                 (['check-updates', '', '{"registry":""}'], ('', '{"registry":""}'))]
+        for args, expected in cases:
+            with self.subTest(args=args), patch.object(life, 'check_updates', return_value=0) as check, \
+                    patch.object(self.manager.sys, 'argv', [str(ASSET)] + args):
+                self.assertEqual(0, self.manager.main())
+                check.assert_called_once_with(*expected)
+        for options in ('[]', 'false', '"https://registry.npmmirror.com"'):
+            with self.assertRaises(ValueError):
+                life.check_updates('', options)
+
+
 class PluginSafetyRegressionTest(PluginTestBase):
     def profile_package(self, name='dsh-demo'):
         return self.package(Path(self.manager.local(self.manager.builtin.NODE_MODULES)) / name, name)
@@ -841,6 +1155,60 @@ class OfficialInstallTransactionTest(PluginTestBase):
                 self.assertEqual('2.0.0', self.installed_version(name))
                 self.assertNotIn(name, self.manager.builtin.read_manifest()['dsh']['profile']['bundles'])
                 self.assertFalse(Path(self.manager.builtin.marker_path(name)).exists())
+
+    def test_hardlinked_snapshot_preserves_bytes_symlinks_and_recovery_comparison(self):
+        source = self.package(self.root / 'hardlinked-package', version='1.0.0')
+        payload = b'hardlinked README payload\x00'
+        (source / 'README.md').write_bytes(payload)
+        os.link(source / 'README.md', source / 'README.zh-CN.md')
+        (source / 'docs').mkdir()
+        os.link(source / 'README.md', source / 'docs/copy.md')
+        os.symlink('../README.md', source / 'docs/current.md')
+        original_inode = (source / 'README.md').stat().st_ino
+        archive = self.manager.store_plugin_archive(str(source))
+        with tarfile.open(archive) as package:
+            self.assertFalse(any(member.islnk() for member in package))
+            for name in ('README.md', 'README.zh-CN.md', 'docs/copy.md'):
+                member = package.getmember('package/' + name)
+                self.assertTrue(member.isfile())
+                self.assertEqual(len(payload), member.size)
+                self.assertEqual(payload, package.extractfile(member).read())
+            link = package.getmember('package/docs/current.md')
+            self.assertTrue(link.issym())
+            self.assertEqual('../README.md', link.linkname)
+        state = {'archive': archive, 'sha256': self.manager.lifecycle().digest(archive)}
+        self.manager.lifecycle()._compare_archive(str(source), state)
+        extracted = self.root / 'restored-hardlinks'
+        self.manager.extract_archive(archive, str(extracted))
+        self.manager.lifecycle()._compare_archive(str(extracted / 'package'), state)
+        self.assertEqual(original_inode, (source / 'README.zh-CN.md').stat().st_ino)
+        self.assertEqual(original_inode, (source / 'docs/copy.md').stat().st_ino)
+
+    def test_hardlinked_snapshot_counts_expanded_bytes_and_cleans_failed_archive(self):
+        source = self.package(self.root / 'oversized-hardlinks')
+        (source / 'README.md').write_bytes(b'x' * 1024)
+        os.link(source / 'README.md', source / 'README.zh-CN.md')
+        expanded = sum(path.stat().st_size for path in source.iterdir())
+        with patch.object(self.manager, 'MAX_EXPANDED', expanded - 1):
+            with self.assertRaisesRegex(ValueError, '容量限制'):
+                self.manager.store_plugin_archive(str(source))
+        self.assertEqual([], list((self.home / 'plugin-archives').iterdir()))
+        self.assertEqual([], self.command_calls)
+
+    def test_update_and_rollback_preserve_both_hardlinked_readmes(self):
+        life = self.manager.lifecycle()
+        life.install_package('dsh-demo@1.0.0', 'dsh-demo', '1.0.0')
+        current = Path(self.manager.resolve_profile_plugin_dir('dsh-demo'))
+        payload = b'original README content\x00'
+        (current / 'README.md').write_bytes(payload)
+        os.link(current / 'README.md', current / 'README.zh-CN.md')
+        life.install_package('dsh-demo@2.0.0', 'dsh-demo', '2.0.0')
+        self.assertEqual('1.0.0', life.history_info('dsh-demo')['version'])
+        life.rollback('dsh-demo', '1.0.0')
+        restored = Path(self.manager.resolve_profile_plugin_dir('dsh-demo'))
+        self.assertEqual('1.0.0', self.installed_version())
+        for name in ('README.md', 'README.zh-CN.md'):
+            self.assertEqual(payload, (restored / name).read_bytes())
 
     def test_snapshot_precedes_add_and_migration_preserves_state_and_bytes(self):
         legacy = self.legacy()
@@ -1352,6 +1720,143 @@ class OfficialInstallTransactionTest(PluginTestBase):
         work = next((self.home / 'plugin-transactions').iterdir())
         return life, work
 
+    @contextlib.contextmanager
+    def recovery_lock_fixture(self):
+        # 单元测试不启动 Node；真实 withFileLock 接管由独立离线集成测试覆盖。
+        lock = self.home / 'profiles/web/package.json.lock'
+        with lock.open('x') as stream:
+            stream.write(str(os.getpid()) + '\n')
+            stream.flush()
+            held = os.fstat(stream.fileno())
+            try:
+                yield held.st_dev, held.st_ino, os.getpid()
+            finally:
+                if lock.exists():
+                    lock.unlink()
+
+    def recovery_result(self):
+        return json.loads(self.out.getvalue().split('PLUGIN_RESULT: ')[-1])
+
+    def test_recover_fast_path_is_read_only_and_skips_completed_transactions(self):
+        life = self.manager.lifecycle()
+        with patch.object(life, '_official_recovery_lock', side_effect=AssertionError('不应启动锁助手')), \
+                patch.object(life, '_reconcile_check', side_effect=AssertionError('不应读取插件文件')):
+            before = self.tree_state(self.home)
+            self.assertEqual(0, life.recover_pending())
+            self.assertEqual(before, self.tree_state(self.home))
+            life, work = self.pending_fixture()
+            operation = json.loads((work / 'operation.json').read_text())
+            operation['phase'] = 'restored'
+            (work / 'operation.json').write_text(json.dumps(operation))
+            before = self.tree_state(self.home)
+            self.assertEqual(0, life.recover_pending())
+            self.assertEqual(before, self.tree_state(self.home))
+        self.assertEqual('', self.recovery_result()['message'])
+        self.assertEqual([], self.command_calls)
+
+    def test_recover_confirms_old_state_under_lock_and_preserves_backup(self):
+        life, work = self.pending_fixture()
+        backup = self.tree_state(work / 'backup')
+        profile = self.tree_state(self.home / 'profiles')
+        with patch.object(life, '_official_recovery_lock', self.recovery_lock_fixture):
+            self.assertEqual(0, life.recover_pending())
+        self.assertEqual('ok', self.recovery_result()['status'])
+        self.assertEqual('1.0.0', self.recovery_result()['recovered'][0]['version'])
+        self.assertEqual('restored', json.loads((work / 'operation.json').read_text())['phase'])
+        self.assertEqual(backup, self.tree_state(work / 'backup'))
+        self.assertEqual(profile, self.tree_state(self.home / 'profiles'))
+        self.manager.builtin.assert_no_pending_plugin_transactions()
+        self.assertEqual([], self.command_calls)
+
+    def test_recover_does_not_wait_for_active_dsha_operation(self):
+        life, work = self.pending_fixture()
+        with self.manager.builtin.operation_lock(), \
+                patch.object(life, '_official_recovery_lock', side_effect=AssertionError('操作仍在运行')):
+            before = self.tree_state(self.home)
+            started = time.monotonic()
+            self.assertEqual(0, life.recover_pending())
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertEqual(before, self.tree_state(self.home))
+        self.assertEqual('blocked', self.recovery_result()['status'])
+
+    def test_recover_preserves_live_or_invalid_official_lock(self):
+        life, work = self.pending_fixture()
+        lock = self.home / 'profiles/web/package.json.lock'
+        for content in (str(os.getpid()) + '\n', '0', '-1', 'bad'):
+            with self.subTest(content=content), \
+                    patch.object(life, '_official_recovery_lock', side_effect=AssertionError('不可接管活锁或坏锁')):
+                lock.write_text(content)
+                before = self.tree_state(self.home)
+                self.assertEqual(0, life.recover_pending())
+                self.assertEqual('blocked', self.recovery_result()['status'])
+                self.assertEqual(before, self.tree_state(self.home))
+
+    def test_recover_rejects_changed_files_and_deadline_without_installing(self):
+        life, work = self.pending_fixture()
+        payload = self.home / 'plugin-src/dsh-demo/index.js'
+        original = payload.read_bytes()
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                payload.write_bytes(original if expired else b'changed same version')
+                before = self.tree_state(self.home)
+                budget = patch.object(life, '_check_recovery_deadline', side_effect=ValueError('超过 5 秒预算')) \
+                    if expired else contextlib.nullcontext()
+                with patch.object(life, '_official_recovery_lock', self.recovery_lock_fixture), budget:
+                    self.assertEqual(0, life.recover_pending())
+                self.assertEqual('blocked', self.recovery_result()['status'])
+                self.assertEqual(before, self.tree_state(self.home))
+                self.assertEqual('uncertain', json.loads((work / 'operation.json').read_text())['phase'])
+        self.assertEqual([], self.command_calls)
+
+    def test_recover_refuses_multiple_or_corrupt_transactions(self):
+        life, work = self.pending_fixture()
+        second = work.with_name('f' * 32)
+        shutil.copytree(work, second)
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt):
+                if corrupt:
+                    (second / 'operation.json').write_text('{')
+                before = self.tree_state(self.home)
+                with patch.object(life, '_official_recovery_lock', side_effect=AssertionError('不可修改')):
+                    self.assertEqual(0, life.recover_pending())
+                self.assertEqual('blocked', self.recovery_result()['status'])
+                self.assertEqual(before, self.tree_state(self.home))
+
+    def test_recover_retains_block_when_official_helper_is_unavailable(self):
+        life, work = self.pending_fixture()
+        before = self.tree_state(self.home)
+        with patch.object(life, '_official_recovery_lock', side_effect=ValueError('官方能力不可用')):
+            self.assertEqual(0, life.recover_pending())
+        self.assertEqual('blocked', self.recovery_result()['status'])
+        self.assertEqual(before, self.tree_state(self.home))
+
+    def test_recover_reports_lock_release_failure_after_state_was_confirmed(self):
+        life, work = self.pending_fixture()
+        @contextlib.contextmanager
+        def fail_release():
+            with self.recovery_lock_fixture() as identity:
+                yield identity
+            raise ValueError('helper cleanup failed')
+        with patch.object(life, '_official_recovery_lock', fail_release):
+            self.assertEqual(0, life.recover_pending())
+        result = self.recovery_result()
+        self.assertEqual('partial', result['status'])
+        self.assertNotIn('仍受保护', result['message'])
+        self.assertEqual('restored', json.loads((work / 'operation.json').read_text())['phase'])
+        self.assertTrue((work / 'backup/state.json').exists())
+
+    def test_reconcile_rejects_lost_or_replaced_owned_lock(self):
+        life, work = self.pending_fixture()
+        lock = self.home / 'profiles/web/package.json.lock'
+        with self.recovery_lock_fixture() as identity:
+            lock.unlink()
+            with self.assertRaisesRegex(ValueError, '锁已丢失'):
+                life._reconcile_check(work.name, owned_lock=identity)
+            # 持有原 inode，避免文件系统复用 inode 影响 fixture。
+            lock.write_text(str(os.getpid()) + '\n')
+            with self.assertRaisesRegex(ValueError, '文件身份发生变化'):
+                life._reconcile_check(work.name, owned_lock=identity)
+
     def test_reconcile_read_only_then_explicit_commit_preserves_backup(self):
         life, work = self.pending_fixture()
         lock = self.home / 'profiles/web/package.json.lock'
@@ -1466,6 +1971,596 @@ else:
             except FileNotFoundError:
                 continue
             self.assertEqual('Z', state, '超时后的子孙进程不得仍运行')
+
+    def new_install_pending_fixture(self, phase='recovery-required', name='dsh-new-demo'):
+        life = self.manager.lifecycle()
+        (self.home / 'profiles/web/node_modules').mkdir(parents=True, exist_ok=True)
+        work = self.home / 'plugin-transactions' / ('a' * 32)
+        backup = work / 'backup'
+        backup.mkdir(parents=True, exist_ok=True)
+        (work / 'operation.json').write_text(json.dumps({
+            'name': name, 'spec': name + '@1.0.0', 'version': '1.0.0',
+            'source': 'npm:' + name + '@1.0.0', 'registry': '',
+            'createdAt': 100, 'updatedAt': 101, 'phase': phase,
+            'error': 'dsh: installation rejected\ndsh: nothing was installed.',
+        }))
+        (backup / 'state.json').write_text(json.dumps({
+            'schema': 2, 'name': name, 'version': '', 'archive': '', 'sha256': '',
+            'source': '', 'sourcePresent': False, 'dependency': None, 'dependencyPresent': False,
+            'dependencyGroups': {}, 'enabled': True, 'disabledMarker': False,
+            'disabledMarkerContent': '', 'originalDirectory': '', 'savedAt': 100, 'existed': False,
+        }))
+        return life, work
+
+    def test_failed_new_install_rejected_before_write_skips_remove_and_recovers(self):
+        life = self.manager.lifecycle()
+        calls = []
+
+        def fake_cmd(args, **kwargs):
+            calls.append(list(args))
+            if 'add' in args:
+                return subprocess.CompletedProcess(args, 1, '', 'dsh: installation rejected\ndsh: nothing was installed.')
+            raise AssertionError('未写入依赖时不应调用 remove: ' + repr(args))
+
+        with patch.object(self.manager, 'run_official_command', side_effect=fake_cmd):
+            with self.assertRaisesRegex(ValueError, '已恢复安装前的插件和状态'):
+                life.install_package('dsh-new-demo@0.29.1', 'dsh-new-demo', '0.29.1', source='npm:dsh-new-demo@0.29.1')
+        self.assertEqual(1, len(calls))
+        work = next((self.home / 'plugin-transactions').iterdir())
+        self.assertEqual('restored', json.loads((work / 'operation.json').read_text())['phase'])
+        self.manager.builtin.assert_no_pending_plugin_transactions()
+
+    def test_remove_failed_install_tolerates_missing_deps_only_when_truly_absent(self):
+        life = self.manager.lifecycle()
+        node_entry = self.home / 'profiles/web/node_modules/dsh-new-demo'
+        node_entry.parent.mkdir(parents=True, exist_ok=True)
+        node_entry.symlink_to('/nonexistent/dsh-new-demo')
+        missing_err = subprocess.CompletedProcess(
+            ['dsh'], 1, '', 'ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS Cannot remove dsh-new-demo')
+        with patch.object(self.manager, 'run_official_command', return_value=missing_err):
+            with self.assertRaisesRegex(ValueError, '官方清理失败'):
+                life._remove_failed_install('dsh-new-demo')
+
+        def remove_and_unlink(args, **kwargs):
+            node_entry.unlink()
+            return missing_err
+
+        with patch.object(self.manager, 'run_official_command', side_effect=remove_and_unlink):
+            life._remove_failed_install('dsh-new-demo')
+        self.assertFalse(node_entry.exists())
+
+    def test_recover_pending_clears_absent_new_install_transaction(self):
+        life, work = self.new_install_pending_fixture()
+        with patch.object(life, '_official_recovery_lock', self.recovery_lock_fixture), \
+                patch.object(life, '_reconcile_processes', return_value=None):
+            self.assertEqual(0, life.recover_pending())
+        result = self.recovery_result()
+        self.assertEqual('ok', result['status'])
+        self.assertEqual('restored', json.loads((work / 'operation.json').read_text())['phase'])
+        self.assertTrue(result['recovered'][0]['absentConfirmed'])
+        self.manager.builtin.assert_no_pending_plugin_transactions()
+
+    def test_reconcile_refuses_absent_new_install_when_leftovers_or_bad_snapshot_exist(self):
+        life, work = self.new_install_pending_fixture()
+        manifest = self.manager.builtin.read_manifest() or {'name': 'isolated', 'private': True, 'dependencies': {}, 'dsh': {'profile': {'bundles': []}}}
+        node_entry = self.home / 'profiles/web/node_modules/dsh-new-demo'
+        node_entry.parent.mkdir(parents=True, exist_ok=True)
+        for case in ('dependency', 'bundle', 'broken_link', 'source', 'marker', 'archive'):
+            with self.subTest(case=case):
+                self.manager.builtin.write_manifest(json.loads(json.dumps(manifest)))
+                self.manager.write_json(str(self.home / 'plugin-sources.json'), {})
+                marker = Path(self.manager.builtin.marker_path('dsh-new-demo'))
+                if marker.exists(): marker.unlink()
+                if os.path.lexists(node_entry): node_entry.unlink()
+                state_path = work / 'backup/state.json'
+                state = json.loads(state_path.read_text())
+                state.update(archive='', sha256='')
+                state_path.write_text(json.dumps(state))
+                if case == 'dependency':
+                    doc = json.loads(json.dumps(manifest)); doc['dependencies']['dsh-new-demo'] = '1.0.0'
+                    self.manager.builtin.write_manifest(doc)
+                elif case == 'bundle':
+                    doc = json.loads(json.dumps(manifest)); doc['dsh']['profile']['bundles'].append('dsh-new-demo')
+                    self.manager.builtin.write_manifest(doc)
+                elif case == 'broken_link':
+                    node_entry.symlink_to('/nonexistent/dsh-new-demo')
+                elif case == 'source':
+                    self.manager.write_json(str(self.home / 'plugin-sources.json'), {'dsh-new-demo': 'npm:dsh-new-demo@1.0.0'})
+                elif case == 'marker':
+                    marker.parent.mkdir(parents=True, exist_ok=True); marker.write_text('')
+                elif case == 'archive':
+                    state['archive'] = '/root/.dsh/plugin-archives/' + ('b' * 64) + '.tgz'
+                    state_path.write_text(json.dumps(state))
+                with patch.object(life, '_reconcile_processes', return_value=None):
+                    with self.assertRaises(ValueError):
+                        life._reconcile_check(work.name)
+
+    def test_is_plugin_absent_fails_closed_on_damaged_manifest_and_bundle_types(self):
+        life = self.manager.lifecycle()
+        profile = self.home / 'profiles/web'
+        profile.mkdir(parents=True, exist_ok=True)
+        name = 'dsh-new-demo'
+        for content in ('[]', '"text"', '{"dsh": []}', '{"dsh": {"profile": []}}',
+                        '{"dsh": {"profile": {"bundles": "dsh-new-demo"}}}',
+                        '{"dsh": {"profile": {"bundles": {}}}}',
+                        '{"dsh": {"profile": {"bundles": null}}}',
+                        '{"dependencies": []}', '{"devDependencies": "x"}',
+                        '{"optionalDependencies": true}'):
+            with self.subTest(content=content):
+                (profile / 'package.json').write_text(content)
+                with self.assertRaises(ValueError):
+                    life._is_plugin_absent(name)
+        self.manager.builtin.write_manifest(
+            {'dependencies': {}, 'dsh': {'profile': {'bundles': []}}})
+        self.assertTrue(life._is_plugin_absent(name))
+
+    def test_is_plugin_absent_rejects_linked_parents_and_detects_scoped_packages(self):
+        life = self.manager.lifecycle()
+        profile = self.home / 'profiles/web'
+        profile.mkdir(parents=True, exist_ok=True)
+        self.manager.builtin.write_manifest(
+            {'dependencies': {}, 'dsh': {'profile': {'bundles': []}}})
+        node_modules = profile / 'node_modules'
+        self.assertTrue(life._is_plugin_absent('dsh-new-demo'))
+        node_modules.symlink_to(self.root / 'missing-node-modules')
+        self.assertFalse(life._is_plugin_absent('dsh-new-demo'))
+        node_modules.unlink()
+        node_modules.write_text('')
+        self.assertFalse(life._is_plugin_absent('dsh-new-demo'))
+        node_modules.unlink()
+        node_modules.mkdir()
+        self.assertTrue(life._is_plugin_absent('dsh-new-demo'))
+        scope = node_modules / '@scope'
+        scope.symlink_to(self.root / 'missing-scope')
+        self.assertFalse(life._is_plugin_absent('@scope/demo'))
+        scope.unlink()
+        scope.write_text('')
+        self.assertFalse(life._is_plugin_absent('@scope/demo'))
+        scope.unlink()
+        scope.mkdir()
+        entry = scope / 'demo'
+        entry.symlink_to(self.root / 'missing-demo')
+        self.assertFalse(life._is_plugin_absent('@scope/demo'))
+        self.assertTrue(life._is_plugin_absent('dsh-new-demo'))
+        entry.unlink()
+        self.assertTrue(life._is_plugin_absent('@scope/demo'))
+        entry.mkdir()
+        self.assertFalse(life._is_plugin_absent('@scope/demo'))
+
+    def test_is_plugin_absent_rejects_pnpm_lock_residue_and_corruption(self):
+        life = self.manager.lifecycle()
+        profile = self.home / 'profiles/web'
+        profile.mkdir(parents=True, exist_ok=True)
+        (profile / 'node_modules').mkdir()
+        self.manager.builtin.write_manifest(
+            {'dependencies': {}, 'dsh': {'profile': {'bundles': []}}})
+        lock = profile / 'pnpm-lock.yaml'
+        name = 'dsh-new-demo'
+        for section in ('dependencies', 'devDependencies', 'optionalDependencies'):
+            with self.subTest(section=section):
+                lock.write_text("lockfileVersion: '9.0'\nimporters:\n  .:\n    %s:\n      %s:\n"
+                                "        specifier: 1.0.0\n        version: 1.0.0\n"
+                                % (section, name))
+                self.assertFalse(life._is_plugin_absent(name))
+        lock.write_text("lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n"
+                        "      '@scope/demo':\n        specifier: 1.0.0\n        version: 1.0.0\n")
+        self.assertFalse(life._is_plugin_absent('@scope/demo'))
+        lock.write_text("lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n"
+                        "      other-plugin:\n        specifier: 1.0.0\n        version: 1.0.0\n")
+        self.assertTrue(life._is_plugin_absent(name))
+        for content in ('importers: [', '[]', 'importers: {}\n',
+                        "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: []\n"):
+            with self.subTest(content=content):
+                lock.write_text(content)
+                self.assertFalse(life._is_plugin_absent(name))
+        lock.unlink()
+        lock.symlink_to(self.root / 'missing-lock.yaml')
+        self.assertFalse(life._is_plugin_absent(name))
+        lock.unlink()
+        with self.assertRaises(ValueError):
+            life._is_plugin_absent(name, deadline=time.monotonic() - 1)
+
+    def test_recover_and_reconcile_refuse_abnormal_absent_snapshot_fields(self):
+        life, work = self.new_install_pending_fixture()
+        (self.home / '.plugins.lock').touch()
+        state_path = work / 'backup/state.json'
+        original = json.loads(state_path.read_text())
+        bad = {
+            'archive': (None, [], True, 1),
+            'sha256': (None, [], True, 1),
+            'originalDirectory': (None, [], True, 1, ['/tmp/x']),
+            'version': (None, [], True, 1),
+            'dependencyPresent': (None, [], True, 1, 0, '', 'false'),
+            'dependency': ({}, [], True, 0, '', 'x'),
+            'dependencyGroups': (None, [], True, 1, '', ['dsh-new-demo']),
+        }
+        for field, values in bad.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    state = json.loads(json.dumps(original))
+                    state[field] = value
+                    state_path.write_text(json.dumps(state))
+                    before = self.tree_state(self.home)
+                    with patch.object(life, '_official_recovery_lock', self.recovery_lock_fixture), \
+                            patch.object(life, '_reconcile_processes', return_value=None):
+                        self.assertEqual(0, life.recover_pending())
+                    self.assertEqual('blocked', self.recovery_result()['status'])
+                    self.assertEqual('recovery-required',
+                                     json.loads((work / 'operation.json').read_text())['phase'])
+                    with patch.object(life, '_reconcile_processes', return_value=None):
+                        with self.assertRaises(ValueError):
+                            life.reconcile(work.name)
+                        with self.assertRaises(ValueError):
+                            life.reconcile(work.name, commit=True)
+                    self.assertFalse((self.home / 'profiles/web/package.json.lock').exists())
+                    self.assertEqual(before, self.tree_state(self.home))
+
+    def test_recover_and_reconcile_refuse_pnpm_lock_residue_or_corruption(self):
+        life, work = self.new_install_pending_fixture()
+        (self.home / '.plugins.lock').touch()
+        profile = self.home / 'profiles/web'
+        lock = profile / 'pnpm-lock.yaml'
+        cases = (
+            ('dependency', "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n"
+                           "      dsh-new-demo:\n        specifier: 1.0.0\n        version: 1.0.0\n"),
+            ('devDependency', "lockfileVersion: '9.0'\nimporters:\n  .:\n    devDependencies:\n"
+                              "      dsh-new-demo:\n        specifier: 1.0.0\n        version: 1.0.0\n"),
+            ('corrupt', 'importers: ['),
+            ('structure', 'importers: {}\n'),
+        )
+        for label, content in cases:
+            with self.subTest(case=label):
+                if os.path.lexists(lock):
+                    lock.unlink()
+                lock.write_text(content)
+                before = self.tree_state(self.home)
+                with patch.object(life, '_official_recovery_lock', self.recovery_lock_fixture), \
+                        patch.object(life, '_reconcile_processes', return_value=None):
+                    self.assertEqual(0, life.recover_pending())
+                self.assertEqual('blocked', self.recovery_result()['status'])
+                self.assertEqual('recovery-required',
+                                 json.loads((work / 'operation.json').read_text())['phase'])
+                with patch.object(life, '_reconcile_processes', return_value=None):
+                    with self.assertRaises(ValueError):
+                        life.reconcile(work.name)
+                    with self.assertRaises(ValueError):
+                        life.reconcile(work.name, commit=True)
+                self.assertEqual(before, self.tree_state(self.home))
+        lock.unlink()
+        lock.symlink_to(self.root / 'missing-lock.yaml')
+        before = self.tree_state(self.home)
+        with patch.object(life, '_official_recovery_lock', self.recovery_lock_fixture), \
+                patch.object(life, '_reconcile_processes', return_value=None):
+            self.assertEqual(0, life.recover_pending())
+        self.assertEqual('blocked', self.recovery_result()['status'])
+        self.assertEqual(before, self.tree_state(self.home))
+
+    def test_recover_and_reconcile_refuse_damaged_manifest_types(self):
+        life, work = self.new_install_pending_fixture()
+        (self.home / '.plugins.lock').touch()
+        profile = self.home / 'profiles/web'
+        for content in ('[]', '{"dsh": {"profile": {"bundles": "dsh-new-demo"}}}',
+                        '{"dependencies": []}'):
+            with self.subTest(content=content):
+                (profile / 'package.json').write_text(content)
+                before = self.tree_state(self.home)
+                with patch.object(life, '_official_recovery_lock', self.recovery_lock_fixture), \
+                        patch.object(life, '_reconcile_processes', return_value=None):
+                    self.assertEqual(0, life.recover_pending())
+                self.assertEqual('blocked', self.recovery_result()['status'])
+                self.assertEqual('recovery-required',
+                                 json.loads((work / 'operation.json').read_text())['phase'])
+                with patch.object(life, '_reconcile_processes', return_value=None):
+                    with self.assertRaises(ValueError):
+                        life.reconcile(work.name)
+                    with self.assertRaises(ValueError):
+                        life.reconcile(work.name, commit=True)
+                self.assertEqual(before, self.tree_state(self.home))
+
+    def test_remove_failed_install_raises_other_errors_and_rechecks_zero_exit(self):
+        life = self.manager.lifecycle()
+        profile = self.home / 'profiles/web'
+        profile.mkdir(parents=True, exist_ok=True)
+        (profile / 'node_modules').mkdir()
+        self.manager.builtin.write_manifest(
+            {'dependencies': {}, 'dsh': {'profile': {'bundles': []}}})
+        entry = profile / 'node_modules/dsh-new-demo'
+        entry.mkdir()
+        other_error = subprocess.CompletedProcess(
+            ['dsh'], 1, '', 'ERR_PNPM_FETCH_404 registry failure')
+        def unlink_and_fail(args, **kwargs):
+            entry.rmdir()
+            return other_error
+        with patch.object(self.manager, 'run_official_command', side_effect=unlink_and_fail):
+            with self.assertRaisesRegex(ValueError, '官方清理失败'):
+                life._remove_failed_install('dsh-new-demo')
+        ok = subprocess.CompletedProcess(['dsh'], 0, '', '')
+        entry.mkdir()
+        def leave_entry(args, **kwargs):
+            return ok
+        with patch.object(self.manager, 'run_official_command', side_effect=leave_entry):
+            with self.assertRaisesRegex(ValueError, '回查未通过'):
+                life._remove_failed_install('dsh-new-demo')
+        entry.rmdir()
+        with patch.object(self.manager, 'run_official_command', return_value=ok):
+            life._remove_failed_install('dsh-new-demo')
+        missing_err = subprocess.CompletedProcess(
+            ['dsh'], 1, '', 'ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS Cannot remove dsh-new-demo')
+        (profile / 'package.json').write_text('[]')
+        with patch.object(self.manager, 'run_official_command', return_value=missing_err):
+            with self.assertRaisesRegex(ValueError, '清单格式异常'):
+                life._remove_failed_install('dsh-new-demo')
+
+
+class ArchiveCleanupSafetyTest(PluginTestBase):
+    tree_state = OfficialInstallTransactionTest.tree_state
+
+    def setUp(self):
+        super().setUp()
+        self.life = self.manager.lifecycle()
+        self.profile('web')
+        self.locked_profiles = []
+        self.locks = patch.object(self.life, '_official_recovery_lock', self.official_lock_fixture)
+        self.processes = patch.object(self.life, '_reconcile_processes', return_value=None)
+        self.locks.start()
+        self.processes.start()
+
+    def tearDown(self):
+        self.processes.stop()
+        self.locks.stop()
+        super().tearDown()
+
+    def profile(self, name, **groups):
+        directory = self.home / 'profiles' / name
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'package.json').write_text(json.dumps({
+            'name': 'isolated-' + name, 'private': True,
+            'dependencies': {}, 'dsh': {'profile': {'bundles': []}}, **groups}))
+        return directory
+
+    def archive(self, label):
+        source = self.package(self.root / ('gc-' + label), 'dsh-' + label, '1.0.0')
+        return Path(self.manager.store_plugin_archive(str(source)))
+
+    def terminal(self, key='a', phase='committed'):
+        work = self.home / 'plugin-transactions' / (key * 32)
+        work.mkdir(parents=True)
+        (work / 'operation.json').write_text(json.dumps({'name': 'dsh-demo', 'phase': phase}))
+        return work
+
+    @contextlib.contextmanager
+    def official_lock_fixture(self, profile=None):
+        directory = Path(profile) if profile is not None else self.home / 'profiles/web'
+        lock = directory / 'package.json.lock'
+        self.locked_profiles.append(directory.name)
+        with lock.open('x') as stream:
+            stream.write(str(os.getpid()) + '\n')
+            stream.flush()
+            held = os.fstat(stream.fileno())
+            try:
+                yield held.st_dev, held.st_ino, os.getpid()
+            finally:
+                lock.unlink()
+
+    def protected_state(self):
+        return {name: self.tree_state(self.home / name) for name in (
+            'plugin-archives', 'plugin-transactions', 'plugin-history', 'plugin-retired', 'profiles')}
+
+    def assert_skips_without_deletion(self):
+        before = self.protected_state()
+        outcome = self.life.cleanup_archives(commit=True)
+        self.assertEqual('skipped', outcome['status'], outcome)
+        self.assertEqual([], outcome['deleted'], outcome)
+        self.assertEqual(0, outcome['bytesFreed'], outcome)
+        self.assertEqual(before, self.protected_state())
+        return outcome
+
+    def test_dry_run_then_commit_deletes_only_unreferenced_archives_and_terminal_transactions(self):
+        retained = self.archive('retained')
+        garbage = self.archive('garbage')
+        self.profile('web', dependencies={'dsh-retained': 'file:' + self.manager.container_path(str(retained))})
+        committed = self.terminal('a', 'committed')
+        restored = self.terminal('b', 'restored')
+        retired = self.home / 'plugin-retired' / ('c' * 32)
+        self.package(retired / 'package', 'dsh-retired')
+        before = self.protected_state()
+        preview = self.life.cleanup_archives()
+        self.assertEqual('ok', preview['status'], preview)
+        self.assertEqual([], preview['deleted'])
+        self.assertEqual(0, preview['bytesFreed'])
+        self.assertGreaterEqual(preview['bytesReclaimable'], garbage.stat().st_size)
+        self.assertEqual(before, self.protected_state(), 'dry-run 必须保持所有业务文件')
+        outcome = self.life.cleanup_archives(commit=True)
+        self.assertEqual('ok', outcome['status'], outcome)
+        self.assertTrue(retained.is_file())
+        self.assertFalse(garbage.exists())
+        self.assertFalse(committed.exists())
+        self.assertFalse(restored.exists())
+        self.assertTrue((retired / 'package/index.js').is_file())
+        self.assertGreater(outcome['bytesFreed'], 0)
+        self.assertEqual([], self.command_calls)
+
+    def test_all_profile_dependency_groups_and_lockfile_file_link_references_are_retained(self):
+        retained = [self.archive(label) for label in ('dependency', 'dev', 'optional', 'lock-file', 'lock-link')]
+        web = self.profile('web', dependencies={'dsh-dependency': 'file:' + self.manager.container_path(str(retained[0]))})
+        desktop = self.profile('desktop', devDependencies={
+            'dsh-dev': 'link:' + os.path.relpath(retained[1], self.home / 'profiles/desktop')})
+        unknown = self.profile('future-profile.1', optionalDependencies={
+            'dsh-optional': 'file:' + str(retained[2])})
+        relative = os.path.relpath(retained[3], web)
+        # 真实 pnpm importer、resolution 和 packages key 都可能保存 file/link 路径。
+        (web / 'pnpm-lock.yaml').write_text(
+            "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n"
+            "      dsh-lock-file:\n        specifier: file:" + relative + "\n        version: file:" + relative + "\n"
+            "packages:\n  'dsh-lock-file@file:" + relative + "':\n    resolution: {tarball: 'file:" + relative + "'}\n")
+        (desktop / 'pnpm-lock.yaml').write_text(
+            "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n"
+            "      dsh-lock-link:\n        specifier: 'link:" + self.manager.container_path(str(retained[4])) + "'\n"
+            "        version: 'link:" + self.manager.container_path(str(retained[4])) + "'\n")
+        garbage = self.archive('unreferenced')
+        # profiles/node_modules 是共享依赖目录，里面的包不是 profile。
+        shared = self.home / 'profiles/node_modules'
+        self.package(shared / 'some-library', 'some-library')
+        (shared / 'package.json').write_text('{not a profile manifest')
+        shared_before = self.tree_state(shared)
+        outcome = self.life.cleanup_archives(commit=True)
+        self.assertEqual('ok', outcome['status'], outcome)
+        for archive in retained:
+            self.assertTrue(archive.is_file(), str(archive))
+        self.assertFalse(garbage.exists())
+        self.assertEqual(shared_before, self.tree_state(shared))
+        self.assertEqual({'web', 'desktop', unknown.name}, set(self.locked_profiles))
+        self.assertNotIn('node_modules', self.locked_profiles)
+
+    def test_schema2_history_survives_cleanup_and_still_rolls_back(self):
+        for version in ('1.0.0', '2.0.0'):
+            self.life.install_package('dsh-demo@' + version, 'dsh-demo', version)
+        history = self.life.history_info('dsh-demo')
+        snapshot = Path(history['archive'])
+        original = snapshot.read_bytes()
+        garbage = self.archive('history-orphan')
+        outcome = self.life.cleanup_archives(commit=True)
+        self.assertEqual('ok', outcome['status'], outcome)
+        self.assertEqual(original, snapshot.read_bytes())
+        self.assertFalse(garbage.exists())
+        self.life.rollback('dsh-demo', '1.0.0')
+        actual = Path(self.manager.resolve_profile_plugin_dir('dsh-demo'))
+        self.assertEqual('1.0.0', self.manager.read_json(actual / 'package.json')['version'])
+
+    def test_legacy_history_package_survives_cleanup_and_still_rolls_back(self):
+        self.life.install_package('dsh-demo@2.0.0', 'dsh-demo', '2.0.0')
+        history = Path(self.life.history_path('dsh-demo'))
+        self.package(history / 'package', 'dsh-demo', '1.0.0')
+        (history / 'state.json').write_text(json.dumps({'name': 'dsh-demo', 'version': '1.0.0', 'source': 'legacy'}))
+        original = self.tree_state(history)
+        garbage = self.archive('legacy-orphan')
+        outcome = self.life.cleanup_archives(commit=True)
+        self.assertEqual('ok', outcome['status'], outcome)
+        self.assertEqual(original, self.tree_state(history))
+        self.assertFalse(garbage.exists())
+        self.life.rollback('dsh-demo', '1.0.0')
+        actual = Path(self.manager.resolve_profile_plugin_dir('dsh-demo'))
+        self.assertEqual('1.0.0', self.manager.read_json(actual / 'package.json')['version'])
+
+    def test_pending_or_corrupt_transaction_prevents_even_previously_planned_deletions(self):
+        self.archive('pending-orphan')
+        self.terminal('a')
+        pending = self.terminal('f') / 'operation.json'
+        for payload in ('{"name":"dsh-demo","phase":"uncertain"}', '{', '[]', '{}',
+                        '{"name":"dsh-demo","phase":"future-phase"}'):
+            with self.subTest(payload=payload):
+                pending.write_text(payload)
+                self.assert_skips_without_deletion()
+
+    def test_corrupt_profile_lockfile_or_history_fails_closed_before_deleting(self):
+        self.archive('corrupt-orphan')
+        self.terminal()
+        profile = self.home / 'profiles/web'
+        manifest = profile / 'package.json'
+        original = manifest.read_bytes()
+        for payload in ('{', '[]', '{"dependencies": []}', '{"dependencies":{"dsh-demo":false}}'):
+            with self.subTest(manifest=payload):
+                manifest.write_text(payload)
+                self.assert_skips_without_deletion()
+        manifest.write_bytes(original)
+        lockfile = profile / 'pnpm-lock.yaml'
+        lockfile.write_text('importers: [unterminated')
+        self.assert_skips_without_deletion()
+        lockfile.unlink()
+        history = Path(self.life.history_path('dsh-demo')); history.mkdir()
+        (history / 'state.json').write_text('{')
+        self.assert_skips_without_deletion()
+
+    def test_symlinked_archive_or_transaction_record_is_never_followed_or_partly_deleted(self):
+        orphan = self.archive('symlink-orphan')
+        terminal = self.terminal()
+        outside = self.root / 'outside-archive'; outside.write_bytes(b'outside sentinel')
+        link = orphan.with_name('f' * 64 + '.tgz')
+        os.symlink(outside, link)
+        self.assert_skips_without_deletion()
+        self.assertEqual(b'outside sentinel', outside.read_bytes())
+        link.unlink()
+        record = terminal / 'operation.json'
+        saved = self.root / 'operation-copy.json'; saved.write_bytes(record.read_bytes())
+        record.unlink(); os.symlink(saved, record)
+        self.assert_skips_without_deletion()
+        self.assertTrue(record.is_symlink())
+
+    def test_active_operation_writer_or_official_lock_failure_skips_and_releases_acquired_locks(self):
+        self.archive('busy-orphan')
+        self.terminal()
+        with self.manager.builtin.operation_lock():
+            started = time.monotonic()
+            self.assert_skips_without_deletion()
+            self.assertLess(time.monotonic() - started, 1)
+        with patch.object(self.life, '_reconcile_processes', side_effect=ValueError('仍有 pnpm 活 writer')):
+            self.assert_skips_without_deletion()
+        self.profile('z-last')
+        fixture = self.official_lock_fixture
+        @contextlib.contextmanager
+        def lock_busy(profile=None):
+            if Path(profile).name == 'z-last':
+                raise ValueError('官方锁忙')
+            with fixture(profile) as identity:
+                yield identity
+        with patch.object(self.life, '_official_recovery_lock', lock_busy):
+            self.assert_skips_without_deletion()
+        self.assertFalse(list((self.home / 'profiles').glob('*/package.json.lock')))
+        outcome = self.life.cleanup_archives(commit=True)
+        self.assertEqual('ok', outcome['status'], outcome)
+
+
+class ArchiveCleanupDispatchTest(PluginTestBase):
+    def run_main_result(self, command, payload, cleanup=None):
+        def dispatch():
+            self.manager.result(payload['status'], payload['message'],
+                                **{key: value for key, value in payload.items()
+                                   if key not in ('status', 'message')})
+            return 0
+
+        life = self.manager.lifecycle()
+        with patch.object(self.manager.sys, 'argv', [str(ASSET), command]), \
+                patch.object(self.manager, '_dispatch', side_effect=dispatch), \
+                patch.object(life, 'cleanup_archives', return_value=cleanup) as clean:
+            code = self.manager.main()
+        result = json.loads(self.out.getvalue().split('PLUGIN_RESULT: ')[-1])
+        return code, result, clean
+
+    def test_list_and_recover_without_changes_skip_archive_cleanup(self):
+        for command, payload in (
+                ('list', {'status': 'ok', 'message': '列表已同步', 'items': []}),
+                ('recover', {'status': 'ok', 'message': '', 'recovered': []})):
+            with self.subTest(command=command):
+                self.out.seek(0); self.out.truncate(0)
+                code, result, clean = self.run_main_result(command, payload)
+                self.assertEqual(0, code)
+                self.assertEqual(payload['status'], result['status'])
+                clean.assert_not_called()
+
+    def test_changed_delete_runs_cleanup_but_cleanup_error_preserves_business_result(self):
+        code, result, clean = self.run_main_result(
+            'delete', {'status': 'ok', 'message': '插件已删除', 'removed': ['dsh-demo']},
+            {'status': 'ok', 'candidates': [], 'deletedCount': 0, 'bytesFreed': 0})
+        self.assertEqual(0, code)
+        self.assertEqual('ok', result['status'])
+        self.assertEqual(['dsh-demo'], result['removed'])
+        clean.assert_called_once_with(commit=True)
+
+        self.out.seek(0); self.out.truncate(0)
+        def dispatch_installed():
+            self.manager.result('ok', '插件已安装', installed=['dsh-demo'])
+            return 0
+        life = self.manager.lifecycle()
+        with patch.object(self.manager.sys, 'argv', [str(ASSET), 'install-preview']), \
+                patch.object(self.manager, '_dispatch', side_effect=dispatch_installed), \
+                patch.object(life, 'cleanup_archives', side_effect=OSError('archive busy')) as clean:
+            code = self.manager.main()
+        result = json.loads(self.out.getvalue().split('PLUGIN_RESULT: ')[-1])
+        self.assertEqual(0, code)
+        self.assertEqual('ok', result['status'])
+        self.assertIn('插件已安装', result['message'])
+        self.assertIn('归档清理未完成', result['message'])
+        clean.assert_called_once_with(commit=True)
 
 
 if __name__ == "__main__":
