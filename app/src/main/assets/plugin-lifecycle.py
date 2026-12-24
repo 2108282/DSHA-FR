@@ -267,8 +267,23 @@ class Lifecycle:
         kind = self.g.get('OfficialInstallUncertain')
         return isinstance(kind, type) and isinstance(error, kind)
 
+    def _is_plugin_absent(self, name):
+        doc = self.builtin.read_manifest() or {}
+        if name in self.g['profile_dependencies'](doc):
+            return False
+        if name in doc.get('dsh', {}).get('profile', {}).get('bundles', []):
+            return False
+        if self.g['resolve_profile_plugin_dir'](name):
+            return False
+        entry = os.path.join(self.local(self.builtin.NODE_MODULES), *name.split('/'))
+        if os.path.lexists(entry):
+            return False
+        return True
+
     def _remove_failed_install(self, name):
-        """新安装失败时仅调用官方 remove；不进入会拿同一锁并清历史的 cmd_delete。"""
+        """新安装失败时仅在插件实际写入 profile 后调用官方 remove；未写入则无需清理。"""
+        if self._is_plugin_absent(name):
+            return
         try:
             process = self.g['run_official_command'](
                 ['dsh', 'plugin', '--profile', 'web', 'remove', name],
@@ -280,10 +295,10 @@ class Lifecycle:
             raise kind('官方清理超时，需先回查 profile 状态，禁止自动重做') from error
         if process.returncode:
             detail = ((process.stderr or '') + '\n' + (process.stdout or '')).strip()[-1200:]
+            if 'ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS' in detail and self._is_plugin_absent(name):
+                return
             raise ValueError('新安装失败后的官方清理失败：' + (detail or str(process.returncode)))
-        doc = self.builtin.read_manifest() or {}
-        if name in self.g['profile_dependencies'](doc) \
-                or name in doc.get('dsh', {}).get('profile', {}).get('bundles', []):
+        if not self._is_plugin_absent(name):
             raise ValueError('新安装失败后的官方清理回查未通过：' + name)
 
     def _commit_history(self, name, backup, work):
@@ -445,26 +460,15 @@ class Lifecycle:
                     'disabledMarkerContent', 'originalDirectory', 'existed', 'version'}
         if not self.builtin.valid_name(name) or not isinstance(state, dict) \
                 or state.get('schema') != 2 or state.get('name') != name or not required.issubset(state) \
-                or not state.get('existed'):
+                or not isinstance(state.get('existed'), bool):
             raise ValueError('备份状态不完整或不是已有插件的旧态，需人工处理')
         self._reconcile_processes(owned_lock)
         if os.path.lexists(os.path.join(work, 'previous-history')):
             raise ValueError('事务中存在待归位的历史，需人工处理')
-        directory = self.g['resolve_profile_plugin_dir'](name)
-        original = state.get('originalDirectory')
-        if not isinstance(original, str) or not os.path.isabs(original) or not directory \
-                or os.path.realpath(directory) != os.path.realpath(original):
-            raise ValueError('profile 实际包路径与备份旧路径不一致')
-        pkg = self.g['plugin_package'](directory)
-        if pkg.get('name') != name or str(pkg.get('version', '')) != state.get('version'):
-            raise ValueError('实际插件包名/版本与备份不一致')
         doc = self.builtin.read_manifest() or {}
         groups = {section: doc[section][name] for section in
                   ('dependencies', 'devDependencies', 'optionalDependencies') if name in (doc.get(section) or {})}
         bundles = doc.get('dsh', {}).get('profile', {}).get('bundles', [])
-        if groups != state['dependencyGroups'] or (name in bundles) != state['enabled'] \
-                or bundles.count(name) > 1:
-            raise ValueError('profile 依赖或启用状态与备份不一致')
         sources = self._sources()
         if (name in sources) != state['sourcePresent'] or \
                 (state['sourcePresent'] and sources[name] != state.get('source')):
@@ -479,6 +483,28 @@ class Lifecycle:
             with open(marker, 'rb') as stream:
                 if base64.b64encode(stream.read()).decode('ascii') != state['disabledMarkerContent']:
                     raise ValueError('插件禁用标记内容与备份不一致')
+        if not state['existed']:
+            if state.get('archive', '') != '' or state.get('sha256', '') != '' \
+                    or state.get('originalDirectory') or state.get('version') \
+                    or state['dependencyGroups'] or groups != state['dependencyGroups'] \
+                    or name in bundles or not self._is_plugin_absent(name):
+                raise ValueError('新装失败事务的目标插件仍存在残留或空快照不完整，需人工处理')
+            self._reconcile_processes(owned_lock)
+            self._check_recovery_deadline(deadline)
+            return work, operation, {'name': name, 'version': '', 'filesCompared': 0,
+                    'legacySnapshot': False, 'absentConfirmed': True,
+                    'scope': '确认新装目标未写入 profile、node_modules、来源或禁用标记；不证明无关 profile 字段'}
+        directory = self.g['resolve_profile_plugin_dir'](name)
+        original = state.get('originalDirectory')
+        if not isinstance(original, str) or not os.path.isabs(original) or not directory \
+                or os.path.realpath(directory) != os.path.realpath(original):
+            raise ValueError('profile 实际包路径与备份旧路径不一致')
+        pkg = self.g['plugin_package'](directory)
+        if pkg.get('name') != name or str(pkg.get('version', '')) != state.get('version'):
+            raise ValueError('实际插件包名/版本与备份不一致')
+        if groups != state['dependencyGroups'] or (name in bundles) != state['enabled'] \
+                or bundles.count(name) > 1:
+            raise ValueError('profile 依赖或启用状态与备份不一致')
         count = self._compare_archive(directory, state, deadline)
         self._reconcile_processes(owned_lock)
         self._check_recovery_deadline(deadline)
