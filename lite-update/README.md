@@ -2,7 +2,7 @@
 
 当前容器更新包含 QuickChat Gesture、设备指南、原生局域网登录适配、Mobile Lite 和插件导出修复。
 
-- `/root/dsh-quickchat-gesture/` 更新到 `1.0.3`，修复 DSH 0.4.0 插件页窄屏双栏 Workspace 下的返回手势识别（过滤 `hidden` / `inert` 隐藏节点，按子页层级优先触发返回，并兼容旧版 `moreBack` / `moreHead`）；同时保留 `1.0.2` 的 QuickChat 前后台连接管理。
+- `/root/dsh-quickchat-gesture/` 更新到 `1.0.4`，修复侧边栏全局面板及内置插件页标签内嵌 `dshmarket` 时的返回手势识别（先关闭灯箱 / 确认弹窗 / 主题全屏预览等子层，再通过 `ctx.layout.selectPanel(null)` 退出面板，避免误点 SVG 按钮或 `Back to top` / `返回我的备注` / `backup` 等非导航按钮），保留 `1.0.3` 的 DSH 0.4.0 插件页窄屏双栏适配与旧版兼容，以及 `1.0.2` 的 QuickChat 前后台连接管理。
 
 - `/root/dsha-device-shell-guide/` 更新到 `0.1.22`。常驻安全与路由，`skills/` 下三份说明由官方文件技能按需加载。与 `start.sh` 协同更新：两步均按音量 + 才会安装，单侧确认保留原引导。重新启动后端并新建标准会话验证；不覆盖用户的技能和指令。手机 MCP 按实际客户端能力选择按需或全量加载，见[运行说明](../README.md#设备指南与手机工具按需加载)。备用引导仍按需通过 `NODE_PATH` 加载 `@deepseek-ai/dsh-llm`。
 

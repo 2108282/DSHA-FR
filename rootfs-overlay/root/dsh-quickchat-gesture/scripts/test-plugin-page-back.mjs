@@ -9,6 +9,7 @@ function createMockElement({ tag = 'div', attrs = {}, parent = null, style = {},
   const el = {
     tagName: tag.toUpperCase(),
     parentElement: parent,
+    children: [],
     attrs: { ...attrs },
     style: { display: 'inline-flex', visibility: 'visible', ...style },
     clicked: 0,
@@ -19,6 +20,13 @@ function createMockElement({ tag = 'div', attrs = {}, parent = null, style = {},
     matches(single) {
       const s = single.trim()
       if (!s) return false
+      const hasMatch = s.match(/:has\(([^)]+)\)/)
+      if (hasMatch) {
+        const inner = hasMatch[1].trim()
+        const withoutHas = s.replace(hasMatch[0], '')
+        if (!this.matches(withoutHas)) return false
+        return this.querySelector(inner) !== null
+      }
       const tagMatch = s.match(/^[a-zA-Z0-9-]+/)
       if (tagMatch && this.tagName.toLowerCase() !== tagMatch[0].toLowerCase()) return false
       for (const m of s.matchAll(/\[([^\]=~*^$|]+)(?:([*^$]?=)"([^"]*)")?\]/g)) {
@@ -45,6 +53,29 @@ function createMockElement({ tag = 'div', attrs = {}, parent = null, style = {},
       }
       return null
     },
+    contains(other) {
+      let cur = other
+      while (cur) {
+        if (cur === this) return true
+        cur = cur.parentElement
+      }
+      return false
+    },
+    querySelectorAll(selector) {
+      const parts = selector.split(',').map(s => s.trim()).filter(Boolean)
+      const descendants = []
+      const walk = (node) => {
+        for (const child of node.children) {
+          descendants.push(child)
+          walk(child)
+        }
+      }
+      walk(this)
+      return descendants.filter(node => parts.some(part => matchesSelectorChain(node, part)))
+    },
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? null
+    },
     getClientRects() {
       let cur = this
       while (cur) {
@@ -58,6 +89,7 @@ function createMockElement({ tag = 'div', attrs = {}, parent = null, style = {},
       onClick?.()
     },
   }
+  if (parent) parent.children.push(el)
   return el
 }
 
@@ -88,6 +120,7 @@ function mount(nodes) {
   const window = new EventTarget()
   window.innerWidth = 390
   window.history = { back() {} }
+  const dispatchedEvents = []
   const document = {
     documentElement: createMockElement({ tag: 'html' }),
     querySelectorAll(selector) {
@@ -97,7 +130,9 @@ function mount(nodes) {
     querySelector(selector) {
       return this.querySelectorAll(selector)[0] ?? null
     },
-    dispatchEvent() {},
+    dispatchEvent(event) {
+      dispatchedEvents.push(event)
+    },
   }
   let selectPanelCalls = []
   const ctx = {
@@ -125,6 +160,7 @@ function mount(nodes) {
   return {
     trigger: () => window.triggerMobileBack(),
     selectPanelCalls,
+    dispatchedEvents,
   }
 }
 
@@ -221,4 +257,124 @@ test('hidden plugin panel and ordinary conversation return none', () => {
   assert.equal(mount([hiddenPanel, hiddenBack]).trigger(), 'none')
   assert.equal(hiddenBack.clicked, 0)
   assert.equal(mount([]).trigger(), 'none')
+})
+
+test('sidebar dshmarket exits global panel instead of clicking SVG or non-navigation buttons', () => {
+  const mainPanel = createMockElement({ attrs: { 'data-global-panel': 'true' } })
+  const panelHost = createMockElement({ attrs: { class: 'nUhMVa_panelHost' }, parent: mainPanel })
+  const marketRoot = createMockElement({ attrs: { 'data-dsh-market-root': 'true' }, parent: panelHost })
+  const svgBtn = createMockElement({ tag: 'button', attrs: { class: 'nUhMVa_filterBtn' }, parent: marketRoot })
+  const svgIcon = createMockElement({ tag: 'svg', parent: svgBtn })
+  const backTopBtn = createMockElement({ tag: 'button', attrs: { class: 'nUhMVa_topBtn', 'aria-label': 'Back to top' }, parent: marketRoot })
+  const noteBtn = createMockElement({ tag: 'button', attrs: { 'aria-label': '返回我的备注' }, parent: marketRoot })
+  const backupBtn = createMockElement({ tag: 'button', attrs: { class: 'nUhMVa_backupActions' }, parent: marketRoot })
+
+  const app = mount([mainPanel, panelHost, marketRoot, svgBtn, svgIcon, backTopBtn, noteBtn, backupBtn])
+  assert.equal(app.trigger(), true)
+  assert.deepEqual(app.selectPanelCalls, [null])
+  assert.equal(svgBtn.clicked, 0)
+  assert.equal(backTopBtn.clicked, 0)
+  assert.equal(noteBtn.clicked, 0)
+  assert.equal(backupBtn.clicked, 0)
+})
+
+test('dshmarket tab inside built-in plugin panel exits panel instead of clicking SVG button', () => {
+  const mainPanel = createMockElement({ attrs: { 'data-global-panel': 'true' } })
+  const pluginPanel = createMockElement({ tag: 'section', attrs: { 'data-plugin-panel': '' }, parent: mainPanel })
+  const marketRoot = createMockElement({
+    attrs: { 'data-dsh-market-root': 'true', 'data-dsh-market-plugins-tab': 'true' },
+    parent: pluginPanel,
+  })
+  const svgBtn = createMockElement({ tag: 'button', attrs: { class: 'nUhMVa_refreshBtn' }, parent: marketRoot })
+  const svgIcon = createMockElement({ tag: 'svg', parent: svgBtn })
+
+  const app = mount([mainPanel, pluginPanel, marketRoot, svgBtn, svgIcon])
+  assert.equal(app.trigger(), true)
+  assert.deepEqual(app.selectPanelCalls, [null])
+  assert.equal(svgBtn.clicked, 0)
+})
+
+test('sidebar dshmarket closes portal modal before exiting global panel', () => {
+  const mainPanel = createMockElement({ attrs: { 'data-global-panel': 'true' } })
+  const marketRoot = createMockElement({ attrs: { 'data-dsh-market-root': 'true' }, parent: mainPanel })
+  const portal = createMockElement({ attrs: { 'data-dsh-market-portal': '' } })
+  const dialog = createMockElement({ attrs: { role: 'dialog' }, parent: portal })
+  const closeBtn = createMockElement({ tag: 'button', attrs: { 'aria-label': '关闭' }, parent: dialog })
+
+  const app = mount([mainPanel, marketRoot, portal, dialog, closeBtn])
+  assert.equal(app.trigger(), true)
+  assert.equal(closeBtn.clicked, 1)
+  assert.deepEqual(app.selectPanelCalls, [])
+})
+
+test('sidebar dshmarket closes lightbox before exiting global panel', () => {
+  const mainPanel = createMockElement({ attrs: { 'data-global-panel': 'true' } })
+  const marketRoot = createMockElement({ attrs: { 'data-dsh-market-root': 'true' }, parent: mainPanel })
+  const lightbox = createMockElement({ attrs: { class: 'nUhMVa_lightbox' } })
+  const lightboxClose = createMockElement({ tag: 'button', attrs: { class: 'nUhMVa_lightboxClose', 'aria-label': '关闭预览' }, parent: lightbox })
+
+  const app = mount([mainPanel, marketRoot, lightbox, lightboxClose])
+  assert.equal(app.trigger(), true)
+  assert.equal(lightboxClose.clicked, 1)
+  assert.deepEqual(app.selectPanelCalls, [])
+})
+
+test('sidebar dshmarket exits theme fullscreen before exiting global panel', () => {
+  const mainPanel = createMockElement({ attrs: { 'data-global-panel': 'true' } })
+  const marketRoot = createMockElement({
+    attrs: { 'data-dsh-market-root': 'true', 'data-dsh-market-fullscreen': 'true' },
+    parent: mainPanel,
+  })
+  const exitFullscreenBtn = createMockElement({
+    tag: 'button',
+    attrs: { class: 'nUhMVa_themeFullscreenBtn', 'aria-pressed': 'true' },
+    parent: marketRoot,
+  })
+
+  const app = mount([mainPanel, marketRoot, exitFullscreenBtn])
+  assert.equal(app.trigger(), true)
+  assert.equal(exitFullscreenBtn.clicked, 1)
+  assert.deepEqual(app.selectPanelCalls, [])
+})
+
+test('settings modal containing dshmarket ignores Back to top and closes settings', () => {
+  const settingsModal = createMockElement({ attrs: { 'data-shortcut-modal': 'settings' } })
+  const marketRoot = createMockElement({ attrs: { 'data-dsh-market-root': 'true' }, parent: settingsModal })
+  const backTopBtn = createMockElement({ tag: 'button', attrs: { class: 'nUhMVa_topBtn', 'aria-label': 'Back to top' }, parent: marketRoot })
+  const settingsCloseBtn = createMockElement({ tag: 'button', parent: settingsModal })
+  const closeSvg = createMockElement({ tag: 'svg', parent: settingsCloseBtn })
+
+  const app = mount([settingsModal, marketRoot, backTopBtn, settingsCloseBtn, closeSvg])
+  assert.equal(app.trigger(), true)
+  assert.equal(backTopBtn.clicked, 0)
+  assert.equal(settingsCloseBtn.clicked, 1)
+  assert.ok(app.dispatchedEvents.some(e => e.key === 'Escape'))
+})
+
+test('legacy standalone overlay dshmarket still clicks close button without calling selectPanel', () => {
+  const marketRoot = createMockElement({ attrs: { 'data-dsh-market-root': 'true' } })
+  const firstSvgBtn = createMockElement({ tag: 'button', attrs: { class: 'filterBtn' }, parent: marketRoot })
+  const firstSvg = createMockElement({ tag: 'svg', parent: firstSvgBtn })
+  const closeBtn = createMockElement({ tag: 'button', attrs: { 'aria-label': '关闭' }, parent: marketRoot })
+
+  const app = mount([marketRoot, firstSvgBtn, firstSvg, closeBtn])
+  assert.equal(app.trigger(), true)
+  assert.equal(closeBtn.clicked, 1)
+  assert.equal(firstSvgBtn.clicked, 0)
+  assert.deepEqual(app.selectPanelCalls, [])
+})
+
+test('hidden dshmarket root inside plugin panel does not interfere with 0.4.0 narrow back', () => {
+  const mainPanel = createMockElement({ attrs: { 'data-global-panel': 'true' } })
+  const pluginPanel = createMockElement({ tag: 'section', attrs: { 'data-plugin-panel': '' }, parent: mainPanel })
+  const hiddenMarket = createMockElement({ attrs: { 'data-dsh-market-root': 'true', hidden: '' }, parent: pluginPanel })
+  const workspace = createMockElement({ attrs: { 'data-compact': '' }, parent: pluginPanel })
+  const detailPane = createMockElement({ attrs: { class: 'xh_dMW_detailPane' }, parent: workspace })
+  const mobileBar = createMockElement({ attrs: { class: 'xh_dMW_mobileBar' }, parent: detailPane })
+  const backBtn = createMockElement({ tag: 'button', attrs: { class: 'xh_dMW_back' }, parent: mobileBar })
+
+  const app = mount([mainPanel, pluginPanel, hiddenMarket, workspace, detailPane, mobileBar, backBtn])
+  assert.equal(app.trigger(), true)
+  assert.equal(backBtn.clicked, 1)
+  assert.deepEqual(app.selectPanelCalls, [])
 })

@@ -205,7 +205,7 @@ def inspect_state(root: Path) -> dict:
                      for name in BUILTINS}
     expected_links = {name: "/root/" + entity_path(root, name).relative_to(root / "root").as_posix() for name in BUILTINS}
     gesture = root / "root/dsh-quickchat-gesture"
-    assert json.loads((gesture / "package.json").read_text())["version"] == "1.0.3"
+    assert json.loads((gesture / "package.json").read_text())["version"] == "1.0.4"
     assert (gesture / "lib/client.js").read_bytes() == (WORKTREE / "rootfs-overlay/root/dsh-quickchat-gesture/lib/client.js").read_bytes()
     assert state["smooth_entity"] == {"exists": True, "version": "0.12.2"}, state
     assert state["profile_dependencies"] == expected_deps, state

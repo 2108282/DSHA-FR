@@ -139,6 +139,83 @@ function findFirstVisible(selectors, root = document) {
     return null;
 }
 /**
+ * 排除非导航用途但容易被模糊选择器误命中的按钮
+ * （如插件市场中的 Back to top / 回到顶部 / 返回我的备注 / backup 按钮）
+ */
+function isNonNavigationBackCandidate(el) {
+    const cls = el.getAttribute('class') ?? '';
+    const label = (el.getAttribute('aria-label') ?? el.getAttribute('title') ?? '').trim().toLowerCase();
+    if (label === '回到顶部' || label === 'back to top' || label === '返回顶部' || label === '返回我的备注')
+        return true;
+    if (cls.includes('topBtn'))
+        return true;
+    if (cls.includes('backup') && !cls.includes('backBtn') && !cls.includes('_back'))
+        return true;
+    return false;
+}
+/**
+ * 按选择器优先级顺序查找第一个真实可见的导航返回按钮
+ */
+function findFirstBackButton(selectors, root = document) {
+    for (const selector of selectors) {
+        const nodes = root.querySelectorAll(selector);
+        for (const node of nodes) {
+            if (isElementVisible(node) && !isNonNavigationBackCandidate(node))
+                return node;
+        }
+    }
+    return null;
+}
+/**
+ * 退出当前激活的全局主面板（内置插件管理、侧边栏插件市场等）
+ */
+function exitGlobalPanel(ctx) {
+    if (ctx && typeof ctx.layout?.selectPanel === 'function') {
+        ;
+        ctx.layout.selectPanel(null);
+    }
+    else {
+        const activePanelRow = findFirstVisible(['[class*="panelRow"][aria-current="page"]']);
+        activePanelRow?.click();
+    }
+}
+/**
+ * 关闭插件市场（dshmarket）内部打开的子层（模态弹窗、主题全屏预览）
+ */
+function closeMarketSublayer(marketRoot) {
+    const marketModal = findFirstVisible([
+        '[data-dsh-market-portal] [role="dialog"]',
+        '[data-dsh-market-root] [role="dialog"]',
+        '[class*="confirmModal"]',
+        '[class*="notesModal"]',
+    ]);
+    if (marketModal) {
+        const modalClose = findFirstVisible([
+            'button[aria-label*="关闭"]',
+            'button[aria-label*="Close"]',
+            'button[class*="close"]',
+        ], marketModal);
+        if (modalClose) {
+            modalClose.click();
+        }
+        else {
+            dispatchEscape();
+        }
+        return true;
+    }
+    if (marketRoot.getAttribute('data-dsh-market-fullscreen') === 'true') {
+        const exitFullscreenBtn = findFirstVisible([
+            'button[class*="themeFullscreenBtn"][aria-pressed="true"]',
+            'button[class*="themeFullscreenBtn"]',
+        ], marketRoot);
+        if (exitFullscreenBtn) {
+            exitFullscreenBtn.click();
+            return true;
+        }
+    }
+    return false;
+}
+/**
  * 全面屏手势响应核心：根据当前顶层页面自动触发对应退出动作
  *
  * @param ctx 插件上下文（可选）
@@ -148,12 +225,25 @@ function findFirstVisible(selectors, root = document) {
  */
 function triggerMobileBack(ctx) {
     // =========================================================================
+    // 0. 最顶层图片灯箱（如 dshmarket 通过 createPortal 挂在 body 下的预览层）
+    // =========================================================================
+    const lightboxCloseBtn = findFirstVisible(['button[class*="lightboxClose"]']);
+    if (lightboxCloseBtn) {
+        lightboxCloseBtn.click();
+        return true;
+    }
+    // =========================================================================
     // 1. 检测【设置页 / 模态框】是否处于最上层
     // =========================================================================
     const settingsModal = document.querySelector('[data-shortcut-modal="settings"], [role="dialog"][data-shortcut-modal="settings"], [data-shortcut-modal="shortcuts"]');
-    if (settingsModal && getComputedStyle(settingsModal).display !== 'none') {
+    if (settingsModal && isElementVisible(settingsModal)) {
+        // 若设置页内嵌的插件市场打开了确认弹窗或主题全屏预览，先退出市场子层
+        const embeddedMarketInSettings = findFirstVisible(['[data-dsh-market-root]'], settingsModal);
+        if (embeddedMarketInSettings && closeMarketSublayer(embeddedMarketInSettings)) {
+            return true;
+        }
         // 优先检测设置弹窗内部是否处于二级子页面（如具体插件的配置表单、面包屑返回）
-        const settingsSubBack = findFirstVisible([
+        const settingsSubBack = findFirstBackButton([
             'button[class*="crumb"]',
             'button[class*="back"]',
             'button[aria-label*="返回"]',
@@ -168,7 +258,7 @@ function triggerMobileBack(ctx) {
         return true;
     }
     const genericModal = document.querySelector('[role="dialog"][aria-modal="true"]');
-    if (genericModal && getComputedStyle(genericModal).display !== 'none' && !genericModal.querySelector('[data-dsh-market-root]')) {
+    if (genericModal && isElementVisible(genericModal) && !genericModal.querySelector('[data-dsh-market-root]')) {
         dispatchEscape();
         return true;
     }
@@ -210,28 +300,40 @@ function triggerMobileBack(ctx) {
     // =========================================================================
     // 4. 检测【插件市场 / 插件管理 / 全局主面板】是否处于最上层
     // =========================================================================
-    // 4.1 独立弹层型插件市场 (dsh-market)
-    const marketRoot = document.querySelector('[data-dsh-market-root]');
-    if (marketRoot && getComputedStyle(marketRoot).display !== 'none') {
-        // 检查市场内部是否有打开的模态子弹层 (如评论、更新日志、确认弹窗)
-        const marketModal = document.querySelector('[data-dsh-market-portal] [role="dialog"], [data-dsh-market-root] [role="dialog"], [class*="confirmModal"], [class*="notesModal"], [role="dialog"]:has([class*="groupAddModal"])');
-        if (marketModal && getComputedStyle(marketModal).display !== 'none') {
-            const modalClose = marketModal.querySelector('button[aria-label*="关闭"], button[aria-label*="Close"], button[class*="close"], button:has(svg)');
-            if (modalClose) {
-                modalClose.click();
-            }
-            else {
-                dispatchEscape();
-            }
+    // 4.1 插件市场 (dsh-market)
+    const marketRoot = findFirstVisible(['[data-dsh-market-root]']);
+    if (marketRoot) {
+        // 先关闭市场内部打开的模态子弹层或主题全屏预览
+        if (closeMarketSublayer(marketRoot)) {
             return true;
         }
-        // 检查市场内部是否有二级返回按钮
-        const detailBackBtn = marketRoot.querySelector('button[class*="back"], button[aria-label*="返回"], button[title*="返回"], [class*="detail"] button:has(svg)');
-        if (detailBackBtn && getComputedStyle(detailBackBtn).display !== 'none') {
+        // 侧边栏全局面板 / 内置插件页标签中的插件市场与内置插件管理走同一套面板机制：
+        // 页面头部无关闭按钮，Escape 也无效；必须调用 ctx.layout.selectPanel(null) 退出，
+        // 不能再盲点页面内第一个带 SVG 图标的按钮。
+        const isEmbeddedMarket = typeof marketRoot.closest === 'function'
+            && Boolean(marketRoot.closest('[data-global-panel], [data-plugin-panel]'));
+        if (isEmbeddedMarket) {
+            exitGlobalPanel(ctx);
+            return true;
+        }
+        // 兼容旧版独立弹层形态的插件市场
+        const detailBackBtn = findFirstBackButton([
+            'button[class*="back"]',
+            'button[aria-label*="返回"]',
+            'button[title*="返回"]',
+            '[class*="detail"] button[class*="close"]',
+            '[class*="detail"] button:has(svg)',
+        ], marketRoot);
+        if (detailBackBtn) {
             detailBackBtn.click();
             return true;
         }
-        const marketCloseBtn = marketRoot.querySelector('button:has(svg)');
+        const marketCloseBtn = findFirstVisible([
+            'button[aria-label*="关闭"]',
+            'button[aria-label*="Close"]',
+            'button[class*="close"]',
+            'button:has(svg)',
+        ], marketRoot);
         if (marketCloseBtn) {
             marketCloseBtn.click();
         }
@@ -250,7 +352,7 @@ function triggerMobileBack(ctx) {
         // 按层级优先级顺序查找真实可见的返回按钮，避免：
         // 1) DSH 0.4.0 窄屏隐藏的 detailPane[hidden] 中残留按钮被误点导致列表页无法退出；
         // 2) 单条 querySelector 按 DOM 顺序先命中 mobileBar，跳过 RowDetail / returnCrumb 等更深子页。
-        const subpageBackBtn = findFirstVisible([
+        const subpageBackBtn = findFirstBackButton([
             // 1. 最深层子页 / 详情内面包屑（RowDetail、跨 Tab 来源返回、发现页详情、tabPage 等）
             '[data-plugin-row-detail] button[class*="crumb"]',
             '[data-plugin-row-detail] [class*="detailTop"] > button',
@@ -283,14 +385,7 @@ function triggerMobileBack(ctx) {
             return true;
         }
         // 只有在确认没有二级返回按钮（确实处于插件列表主页）时，才退出整个插件面板返回会话
-        if (ctx && typeof ctx.layout?.selectPanel === 'function') {
-            ;
-            ctx.layout.selectPanel(null);
-        }
-        else {
-            const activePanelRow = document.querySelector('[class*="panelRow"][aria-current="page"]');
-            activePanelRow?.click();
-        }
+        exitGlobalPanel(ctx);
         return true;
     }
     // =========================================================================
