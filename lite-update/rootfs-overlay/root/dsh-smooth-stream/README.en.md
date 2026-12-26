@@ -117,7 +117,7 @@ The [architecture guide](docs/architecture.md) maps these steps to source files.
 
 ## Compatibility and verification
 
-- The [manifest](package.json) includes `0.4.0-alpha.2` under DSH's prerelease-aware check, but not stable `0.4.0`. The locked test dependencies target `0.2.3-alpha.3`; host layout is tested separately.
+- The [manifest](package.json) removes `engines.dsh` and sets all `@deepseek-ai/dsh-*` peer ranges to `*`, so DSH version checks do not block loading. The locked test dependencies target `0.2.3-alpha.3`; host layout is tested separately.
 - Node.js: `^24.22.3 || >=26.13.1`; use the pnpm version declared in the [manifest](package.json).
 - See the [release notes](docs/changes-0.12.5.md) for this candidate's verification results.
 - jsdom structure, selector and lifecycle assertions do not establish real-browser pixel layout or frame-rate gains. The incremental empty-state change still needs visual verification in the actual WebView.
