@@ -1,6 +1,8 @@
 # Lite 热更新载荷
 
-当前容器更新包含 QuickChat Gesture、设备指南、原生局域网登录适配、Mobile Lite 和插件导出修复。
+当前容器更新包含 Smooth Stream、QuickChat Gesture、设备指南、原生局域网登录适配、Mobile Lite 和插件导出修复。
+
+- `/root/dsh-smooth-stream/` 从 `0.12.4` 更新到 `0.12.5`（仅包含干净发行文件，不含 `node_modules`、`dist` 或开发测试文件），适配 DSH `0.4.0-alpha.2` 的新旧 DOM 追加标记与空行间距兼容、监听收敛与长历史折叠回归。升级原地覆盖 `/root/dsh-smooth-stream/`，保留原有 `node_modules/@deepseek-ai/schemastery` 软链、`dsh-smooth-stream-installed` 标记、`dsha-builtin.txt` 及用户配置；若设备此前通过插件管理器在 profile 中另行安装了外部副本，需由用户按需切回内置 `link:/root/dsh-smooth-stream`。
 
 - `/root/dsh-quickchat-gesture/` 更新到 `1.0.4`，修复侧边栏全局面板及内置插件页标签内嵌 `dshmarket` 时的返回手势识别（先关闭灯箱 / 确认弹窗 / 主题全屏预览等子层，再通过 `ctx.layout.selectPanel(null)` 退出面板，避免误点 SVG 按钮或 `Back to top` / `返回我的备注` / `backup` 等非导航按钮），保留 `1.0.3` 的 DSH 0.4.0 插件页窄屏双栏适配与旧版兼容，以及 `1.0.2` 的 QuickChat 前后台连接管理。
 

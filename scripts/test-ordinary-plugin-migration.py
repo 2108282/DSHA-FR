@@ -333,6 +333,11 @@ timeout() { shift; "$@"; }
                 self.assertEqual(archive.read(entry), (REPO / entry).read_bytes(), name)
             for name in ("lib/index.js", "lib/client.js", "lib/types/index.d.ts", "package.json", "cordis.patch.yml", "README.md"):
                 expected.add("rootfs-overlay/root/dsh-quickchat-gesture/" + name)
+            smooth_payload = project / "lite-update/rootfs-overlay/root/dsh-smooth-stream"
+            self.assertTrue((smooth_payload / "package.json").is_file())
+            self.assertFalse((smooth_payload / "node_modules").exists())
+            expected.update(str(p.relative_to(project / "lite-update")) for p in
+                            smooth_payload.rglob("*") if p.is_file() and p.name != ".gitkeep")
             self.assertEqual(expected, files)
             self.assertEqual(7, len([name for name in files if name.startswith("scripts/")]))
             self.assertFalse(any(name.startswith("patches/") or name == "rootfs.tar.gz" for name in files))
@@ -372,6 +377,12 @@ timeout() { shift; "$@"; }
         guide = data / "rootfs/root/dsha-device-shell-guide"
         (guide / "lib").mkdir(parents=True)
         (guide / "lib/index.js").write_text("original full guide")
+        smooth = data / "rootfs/root/dsh-smooth-stream"
+        (smooth / "node_modules/@deepseek-ai").mkdir(parents=True)
+        (smooth / "package.json").write_text('{"name":"dsh-smooth-stream","version":"0.12.4"}')
+        sm_link = smooth / "node_modules/@deepseek-ai/schemastery"
+        sm_link.symlink_to("/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery")
+        (data / "rootfs/root/dsh-smooth-stream-installed").touch()
         output = self.install_lite(package, data, apply_scripts=False, apply_container=True)
         self.assertIn("rootfs-overlay 已应用", output)
         self.assertIn("已跳过基础脚本覆盖", output)
@@ -391,6 +402,14 @@ timeout() { shift; "$@"; }
         for name in ("lib/index.js", "lib/client.js", "lib/types/index.d.ts", "package.json", "cordis.patch.yml", "README.md"):
             self.assertEqual((REPO / "rootfs-overlay" / gesture / name).read_bytes(),
                              (data / "rootfs" / gesture / name).read_bytes(), name)
+        self.assertEqual("0.12.5", json.loads((smooth / "package.json").read_text())["version"])
+        self.assertTrue(sm_link.is_symlink())
+        self.assertEqual("/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery",
+                         os.readlink(sm_link))
+        self.assertTrue((data / "rootfs/root/dsh-smooth-stream-installed").exists())
+        for name in ("lib/index.js", "lib/client.js", "lib/client.js.map", "package.json", "cordis.patch.yml", "LICENSE", "docs/changes-0.12.5.md"):
+            self.assertEqual((REPO / "rootfs-overlay/root/dsh-smooth-stream" / name).read_bytes(),
+                             (smooth / name).read_bytes(), name)
         self.assertEqual("1.0.15", json.loads((mobile / "package.json").read_text())["version"])
         for name in ("lib/index.js", "lib/client.js", "cordis.patch.yml", "patches/command-menu-focus.mjs",
                      "patches/typescript.mjs", "vendor/typescript/typescript.cjs",
