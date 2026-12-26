@@ -32,6 +32,10 @@ const decision = {kind: 'enter', messages: [{}]};
 const result = await step({agent: {session: {}}, step: 1}, () => decision);
 const core = process.env.NODE_PATH ? result.messages[0].content[0].text : prompt.text;
 assert.ok(core.length < 700, 'Only core safety and routing should be resident');
+assert.match(core, /phone MCP 仅具备下列功能/);
+assert.match(core, /dsha-phone：.*授权共享媒体索引/);
+assert.match(core, /dsha-ui：.*观察屏幕.*操作App界面/);
+assert.doesNotMatch(core, /手机业务与 App 只用|清单外.*一律禁止/);
 for (const rule of ['dsha-phone', 'dsha-ui', 'dsha-device', 'mcp__phone__load_tools', 'request_id',
                     'verified=false', 'POLICY_BLOCKED', '/dev/block', 'SELinux', '3080', '3095']) {
   assert.ok(core.includes(rule), rule);

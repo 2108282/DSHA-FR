@@ -4,7 +4,7 @@
 
 - `/root/dsh-quickchat-gesture/` 更新到 `1.0.4`，修复侧边栏全局面板及内置插件页标签内嵌 `dshmarket` 时的返回手势识别（先关闭灯箱 / 确认弹窗 / 主题全屏预览等子层，再通过 `ctx.layout.selectPanel(null)` 退出面板，避免误点 SVG 按钮或 `Back to top` / `返回我的备注` / `backup` 等非导航按钮），保留 `1.0.3` 的 DSH 0.4.0 插件页窄屏双栏适配与旧版兼容，以及 `1.0.2` 的 QuickChat 前后台连接管理。
 
-- `/root/dsha-device-shell-guide/` 更新到 `0.1.22`。常驻安全与路由，`skills/` 下三份说明由官方文件技能按需加载。与 `start.sh` 协同更新：两步均按音量 + 才会安装，单侧确认保留原引导。重新启动后端并新建标准会话验证；不覆盖用户的技能和指令。手机 MCP 按实际客户端能力选择按需或全量加载，见[运行说明](../README.md#设备指南与手机工具按需加载)。备用引导仍按需通过 `NODE_PATH` 加载 `@deepseek-ai/dsh-llm`。
+- `/root/dsha-device-shell-guide/` 更新到 `0.1.23`。常驻提示概括手机 MCP 的原生业务和界面操作能力，保留安全规则；具体工具与操作由 `skills/` 下的技能按需说明。与 `start.sh` 协同更新：两步均按音量 + 才会安装，单侧确认保留原引导。重新启动后端并新建标准会话验证；不覆盖用户的技能和指令。手机 MCP 按实际客户端能力选择按需或全量加载，见[运行说明](../README.md#设备指南与手机工具按需加载)。备用引导仍按需通过 `NODE_PATH` 加载 `@deepseek-ai/dsh-llm`。
 
 - `/root/.dsh/dsha-lan-proxy.js` 保持 wildcard 3081 监听，只转发当前 LAN 接口的请求；不再代持登录、生成 LAN Token 或重放 401/403。配套 `dsha-lan-config.js`、`dsha-lan-runtime.js`、`dsha-lan.patch.yml` 提供动态 LAN 地址与原生来源校验，签名 Cookie 和配对继续由 DSH 管理。
 - `/root/.dsh/dsha-startup-log.js` 与 `dsha-startup.patch.yml` 提供启动阶段事件（插件加载状态与错误日志），由 `start.sh` 转发给 APK 启动页并汇入诊断日志。

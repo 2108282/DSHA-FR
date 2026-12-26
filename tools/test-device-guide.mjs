@@ -17,6 +17,24 @@ assert.ok(from >= 0 && to > from);
 const snippet = startup.slice(from, to);
 const client = '/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-mcp-client';
 
+test('phone skills describe the native tools, intent kinds and UI tools separately', () => {
+  // PhoneToolCatalog.kt lives on the separate magisk-apk branch, not in the CI checkout.
+  const skills = join(repo, 'rootfs-overlay/root/dsha-device-shell-guide/skills');
+  const read = name => readFileSync(join(skills, name, 'SKILL.md'), 'utf8');
+  const entries = text => [...text.matchAll(/^- `([a-z_]+)`：/gm)].map(m => m[1]).sort();
+  const [native, intents] = read('dsha-phone').split('## intent.kind');
+  assert.deepEqual(entries(native), [
+    'apps', 'calendar', 'clipboard', 'contacts', 'intent', 'media', 'messages', 'notify', 'open',
+  ]);
+  assert.deepEqual(entries(intents), [
+    'accounts', 'alarm', 'calendar', 'call', 'dial', 'navigate', 'operation_status', 'settings',
+    'share', 'sms_draft', 'sms_send', 'timer',
+  ]);
+  assert.deepEqual(entries(read('dsha-ui')), [
+    'collect', 'handoff', 'key', 'screen', 'scroll', 'tap', 'tap_xy', 'type',
+  ]);
+});
+
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'dsha-guide-'));
   t.after(() => {

@@ -76,11 +76,11 @@ dsh-magisk 分支仓库根目录
 
 已有 Full 环境的用户可刷入 `dsha_ksu_native_lite.zip` 更新 Mobile Lite 至 `1.0.15`，并将 3081 登录交回 DSH 原生配对与凭据验证。第 1 步确认容器更新，第 2 步确认基础脚本覆盖；原生 LAN 迁移和设备指南分片需要两步均按音量 +。单侧确认时，协同清单中的文件保留原版，其他已确认更新照常应用。两步超时均默认跳过。Lite 不携带 rootfs、共享 overlay 或历史现场补丁。
 
-Full 共享 overlay 预装 Mobile Lite `1.0.15`，开启输入法保护时才加载随插件分发的 TypeScript 解析库。缺少解析库时仍可使用聊天区左右侧滑。Full 和 Lite 均包含 QuickChat Gesture `1.0.4` 和设备指南 `0.1.22`。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐，其中 `plugin-manager.py` 更新为支持 npm pack 官方兼容导出与本终端依赖打包的版本。配套 APK 为 `0.3.0-rc.1-u2`（`versionCode=164`）。
+Full 共享 overlay 预装 Mobile Lite `1.0.15`，开启输入法保护时才加载随插件分发的 TypeScript 解析库。缺少解析库时仍可使用聊天区左右侧滑。Full 和 Lite 均包含 QuickChat Gesture `1.0.4` 和设备指南 `0.1.23`。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）及包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐，其中 `plugin-manager.py` 更新为支持 npm pack 官方兼容导出与本终端依赖打包的版本。配套 APK 为 `0.3.0-rc.1-u2`（`versionCode=164`）。
 
 ### 设备指南与手机工具按需加载
 
-`dsh-device-shell-guide` 只常驻环境、授权、防重和本机保护规则。启动脚本通过官方 `DSH_BUNDLED_SKILL_DIR` 指向 `/root/dsha-device-shell-guide/skills`。使用默认技能根的标准模式先看到 `dsha-phone`（原生业务）、`dsha-ui`（界面操作）和 `dsha-device`（独立设备与导出）的短目录；需要时再加载正文。不会改写用户或项目的技能、`AGENTS.md`、官方预设或会话交接插件。项目和用户的同名技能优先。
+`dsh-device-shell-guide` 的常驻提示概括手机 MCP 的原生业务和界面操作两类能力，保留环境、授权、防重和本机保护规则。启动脚本通过官方 `DSH_BUNDLED_SKILL_DIR` 指向 `/root/dsha-device-shell-guide/skills`。使用默认技能根的标准模式先看到 `dsha-phone`（原生业务）、`dsha-ui`（界面操作）和 `dsha-device`（独立设备与导出）的短目录；需要时再加载正文。前两份技能分别列出 9 个原生工具（含 `intent` 的 12 种操作）和 8 个界面工具。不会改写用户或项目的技能、`AGENTS.md`、官方预设或会话交接插件。项目和用户的同名技能优先。
 
 启动时探测已安装的 MCP 客户端配置。支持时，手机工具先展示目录和 `mcp__phone__load_tools`，首次使用可按原名一次加载多个工具，下一步才可调用，已加载定义留在当前 Agent。探测不支持、失败或超时则保留原来的全量模式。`phone_control_disabled` 仍优先；需要全量模式时可在宿主保留 `/data/adb/dsha/run/phone_tools_eager` 标记并重新启动后端。加载器不是授权机制：自定义预设若依赖 `tools.restrict()` 逐项屏蔽继承工具，请保留全量模式或使用执行守卫。APK 操作确认策略不变。
 
