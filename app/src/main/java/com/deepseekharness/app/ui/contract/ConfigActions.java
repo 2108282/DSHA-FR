@@ -3,6 +3,8 @@ package com.deepseekharness.app.ui.contract;
 public interface ConfigActions {
     void onSaveTaskset(String taskset);
     void onToggleConfirmShell(boolean enabled);
+    void onToggleStorageGlobalMount(boolean enabled);
+    void onReleaseStorageTempMount();
     void onToggleIdleFreeze(boolean enabled);
     void onToggleSensors(boolean enabled);
     void onToggleLocation(boolean enabled);

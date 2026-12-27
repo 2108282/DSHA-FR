@@ -44,12 +44,22 @@ public class ConfigPresenter implements ConfigActions {
     private volatile boolean realRootIsolated = true;
     private volatile boolean realHostPenetrated = false;
     private volatile boolean hasScannedRealMount = false;
+    private volatile String storageState = "BASE";
+    private volatile boolean storageMounted = false;
+    private volatile int storageRemainingSec = 0;
+    private volatile String storageReason = "";
+    private volatile boolean hasScannedStorage = false;
+    private volatile boolean storageBusy = false;
     private boolean freezeLogBusy = false;
     private boolean freezeWhitelistBusy = false;
     private volatile boolean disposed = false;
+    private final Runnable storagePollTask = () -> {
+        if (!disposed) scanRealStorageStatus();
+    };
 
     public void dispose() {
         disposed = true;
+        mainHandler.removeCallbacks(storagePollTask);
     }
 
     public ConfigPresenter(Activity activity, ViewCallback callback) {
@@ -63,7 +73,12 @@ public class ConfigPresenter implements ConfigActions {
         GuardSettings.sync(context, config);
         refreshRootStatus();
         scanRealBlockGuardStatus();
+        scanRealStorageStatus();
         refreshState();
+    }
+
+    public void refreshStorageStatus() {
+        scanRealStorageStatus();
     }
 
     private void refreshRootStatus() {
@@ -87,6 +102,7 @@ public class ConfigPresenter implements ConfigActions {
         String port = config.getPort();
         String taskset = config.getTaskset();
         boolean confirmShell = config.isConfirmShell();
+        boolean storageGlobalMount = config.isStorageGlobalMount();
         boolean isIdleFreeze = config.isIdleFreezeEnabled();
         boolean overlayStream = sp.getBoolean("overlay_stream", false);
         boolean capSensors = sp.getBoolean("cap_sensors", false);
@@ -127,8 +143,14 @@ public class ConfigPresenter implements ConfigActions {
                     + "  全局穿透:" + (realHostPenetrated ? "开" : "关");
         }
 
+        String storageStatusText = buildStorageStatusText(storageGlobalMount);
+        boolean showStorageReleaseButton = !storageGlobalMount
+                && ("TEMPORARY".equals(storageState) || "RELEASING".equals(storageState));
+
         ConfigUiState state = new ConfigUiState(
-                port, taskset, confirmShell, isIdleFreeze, overlayStream, capSensors,
+                port, taskset, confirmShell,
+                storageGlobalMount, storageStatusText, showStorageReleaseButton, storageBusy,
+                isIdleFreeze, overlayStream, capSensors,
                 capLocation,
                 isBlockGuardActive, isBlockGuardGlobal,
                 blockGuardStatusText,
@@ -175,6 +197,138 @@ public class ConfigPresenter implements ConfigActions {
                     : "危险命令确认设置已保存，同步失败，请检查 Root 权限后重试");
         }));
         refreshState();
+    }
+
+    @Override
+    public void onToggleStorageGlobalMount(boolean enabled) {
+        if (storageBusy) return;
+        storageBusy = true;
+        config.setStorageGlobalMount(enabled);
+        refreshState();
+        new Thread(() -> {
+            if (!enabled) {
+                HttpShellService.revokeStorageConversationGrants();
+            }
+            String out = HttpShellService.runStorageGuard(enabled ? "global-on" : "global-off");
+            parseStorageGuardOutput(out);
+            storageBusy = false;
+            mainHandler.post(() -> {
+                if (disposed) return;
+                if ("ERROR".equals(storageState)) {
+                    toast("共享存储状态同步异常：" + (storageReason.isEmpty() ? "请检查 Root 权限" : storageReason));
+                } else if (enabled) {
+                    toast(storageMounted
+                            ? "已开启全局挂载共享存储（/mnt/手机存储）"
+                            : "已开启全局挂载（容器下次启动时生效）");
+                } else if ("RELEASING".equals(storageState)) {
+                    toast("已关闭全局挂载并撤销本对话授权；目录暂被占用，将每 30 秒自动重试解挂");
+                } else {
+                    toast("已关闭全局挂载并撤销本对话免确认授权");
+                }
+                refreshState();
+            });
+        }, "toggle-storage-global").start();
+    }
+
+    @Override
+    public void onReleaseStorageTempMount() {
+        if (storageBusy) return;
+        storageBusy = true;
+        refreshState();
+        new Thread(() -> {
+            String out = HttpShellService.runStorageGuard("release");
+            parseStorageGuardOutput(out);
+            storageBusy = false;
+            mainHandler.post(() -> {
+                if (disposed) return;
+                if ("BASE".equals(storageState)) {
+                    toast("已立即解除共享存储临时挂载");
+                } else if ("RELEASING".equals(storageState)) {
+                    toast("目录暂被占用，已进入等待解挂并将每 30 秒自动重试");
+                } else if ("GLOBAL".equals(storageState)) {
+                    toast("当前处于全局挂载模式，如需解除请先关闭上方全局开关");
+                } else {
+                    toast("解挂状态更新：" + storageState);
+                }
+                refreshState();
+            });
+        }, "release-storage-temp").start();
+    }
+
+    private void scanRealStorageStatus() {
+        new Thread(() -> {
+            String out = HttpShellService.runStorageGuard("status");
+            parseStorageGuardOutput(out);
+            mainHandler.post(this::refreshState);
+        }, "scan-storage-status").start();
+    }
+
+    private void parseStorageGuardOutput(String out) {
+        String st = "BASE";
+        boolean mounted = false;
+        int rem = 0;
+        String reason = "";
+        if (out != null && !out.isEmpty()) {
+            for (String rawLine : out.split("\n")) {
+                String line = rawLine.trim();
+                if (line.startsWith("STATE=")) {
+                    st = line.substring("STATE=".length()).trim();
+                } else if (line.startsWith("MOUNTED=")) {
+                    mounted = "1".equals(line.substring("MOUNTED=".length()).trim());
+                } else if (line.startsWith("REMAINING_SEC=")) {
+                    try {
+                        rem = Integer.parseInt(line.substring("REMAINING_SEC=".length()).trim());
+                    } catch (NumberFormatException ignored) {}
+                } else if (line.startsWith("REASON=")) {
+                    reason = line.substring("REASON=".length()).trim();
+                }
+            }
+        }
+        storageState = st;
+        storageMounted = mounted;
+        storageRemainingSec = Math.max(0, rem);
+        storageReason = reason;
+        hasScannedStorage = true;
+        mainHandler.removeCallbacks(storagePollTask);
+        if (!disposed && ("TEMPORARY".equals(st) || "RELEASING".equals(st))) {
+            mainHandler.postDelayed(storagePollTask, 5000L);
+        }
+    }
+
+    private String buildStorageStatusText(boolean storageGlobalMount) {
+        if (storageBusy) {
+            return "正在更新共享存储挂载状态…";
+        }
+        if (!hasScannedStorage) {
+            return storageGlobalMount
+                    ? "全局挂载已开启，正在检测挂载状态…"
+                    : "基础模式：仅挂载 /sdcard/Download/DSHA，正在检测状态…";
+        }
+        if ("ERROR".equals(storageState)) {
+            return "挂载异常" + (storageReason.isEmpty() ? "" : "（" + storageReason + "）");
+        }
+        if ("GLOBAL".equals(storageState) || storageGlobalMount) {
+            return storageMounted
+                    ? "全局挂载中：完整手机存储已挂载至 /mnt/手机存储"
+                    : "全局挂载已开启（待容器启动后自动挂载）";
+        }
+        if ("TEMPORARY".equals(storageState)) {
+            return "临时挂载中（/mnt/手机存储），剩余 " + formatRemainingSeconds(storageRemainingSec);
+        }
+        if ("RELEASING".equals(storageState)) {
+            return "等待解挂中（目录被占用，每 30 秒自动重试）";
+        }
+        return "基础模式：仅挂载 /sdcard/Download/DSHA，完整存储按需申请（10分钟）";
+    }
+
+    private static String formatRemainingSeconds(int totalSec) {
+        int sec = Math.max(0, totalSec);
+        int min = sec / 60;
+        int rem = sec % 60;
+        if (min > 0) {
+            return min + "分" + (rem < 10 ? "0" : "") + rem + "秒";
+        }
+        return rem + "秒";
     }
 
     @Override

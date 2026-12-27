@@ -10,6 +10,7 @@ import com.deepseekharness.app.CommandApprovalQueue.Request;
 import com.deepseekharness.app.CommandApprovalQueue.Snapshot;
 import com.deepseekharness.app.CommandApprovalQueue.State;
 import com.deepseekharness.app.CommandApprovalQueue.Decision;
+import com.deepseekharness.app.CommandApprovalQueue.Category;
 
 /** Dependency-free regression runner: java CommandApprovalQueueTest. */
 public final class CommandApprovalQueueTest {
@@ -21,15 +22,30 @@ public final class CommandApprovalQueueTest {
 
     private static class TestPolicy implements CommandApprovalQueue.Policy {
         boolean requiresConfirmation = true;
+        boolean hostExecRequiresConfirmation = true;
         boolean blocked;
         boolean grantThrows;
         final AtomicInteger globalGrants = new AtomicInteger();
+        final AtomicInteger hostExecGlobalGrants = new AtomicInteger();
         @Override public boolean isBlocked(String command) { return blocked || command.contains("HARD_BLOCK"); }
-        @Override public boolean needsConfirmation(CommandApprovalQueue.Request request) { return requiresConfirmation; }
+        @Override public boolean needsConfirmation(CommandApprovalQueue.Request request) {
+            if (request.category == Category.STORAGE_MOUNT) return true;
+            if (request.category == Category.HOST_EXEC) return hostExecRequiresConfirmation;
+            return requiresConfirmation;
+        }
         @Override public void grantGlobal() {
             if (grantThrows) throw new IllegalStateException("denied");
             globalGrants.incrementAndGet();
             requiresConfirmation = false;
+        }
+        @Override public void grantGlobal(Category category) {
+            if (category == Category.HOST_EXEC) {
+                if (grantThrows) throw new IllegalStateException("denied");
+                hostExecGlobalGrants.incrementAndGet();
+                hostExecRequiresConfirmation = false;
+                return;
+            }
+            grantGlobal();
         }
     }
 
@@ -52,6 +68,9 @@ public final class CommandApprovalQueueTest {
         terminalDoesNotResurrect();
         maintenanceAndCancellationBoundaries();
         policyFailuresAreIsolated();
+        threeCategoriesAreStrictlyIsolated();
+        privilegedCategoriesRequireConversationSource();
+        storageMountRejectsGlobalAndConsumesOnce();
         System.out.println("CommandApprovalQueue tests passed: " + checks.get());
     }
 
@@ -333,8 +352,105 @@ public final class CommandApprovalQueueTest {
         eq(0, policy.globalGrants.get());
     }
 
+    private static void threeCategoriesAreStrictlyIsolated() {
+        Fixture f = new Fixture();
+        // 1. Conversation grant on DANGER_COMMAND must NOT bypass HOST_EXEC or STORAGE_MOUNT
+        eq(State.QUEUED, f.q.submit(reqCat(A, "rm -rf /tmp/x", "rootA", "rootA", false, Category.DANGER_COMMAND)).state);
+        f.q.next();
+        eq(State.ALLOWED, f.q.decide(A, Decision.ALLOW_CONVERSATION).state);
+        yes(f.q.isConversationGranted(Category.DANGER_COMMAND, "rootA"));
+        yes(!f.q.isConversationGranted(Category.HOST_EXEC, "rootA"));
+        yes(!f.q.isConversationGranted(Category.STORAGE_MOUNT, "rootA"));
+
+        eq(State.QUEUED, f.q.submit(reqCat(B, "nsenter -t 1 -m getprop", "rootA", "rootA", false, Category.HOST_EXEC)).state);
+        eq(State.QUEUED, f.q.submit(reqCat(C, "挂载完整手机共享存储 /mnt/手机存储", "rootA", "rootA", false, Category.STORAGE_MOUNT)).state);
+
+        // 2. Global grant on HOST_EXEC must NOT bypass DANGER_COMMAND or STORAGE_MOUNT
+        eq(B, f.q.next().id);
+        eq(State.ALLOWED, f.q.decide(B, Decision.ALLOW_GLOBAL).state);
+        eq(1, f.policy.hostExecGlobalGrants.get());
+        eq(0, f.policy.globalGrants.get());
+        // STORAGE_MOUNT still queued, and another conversation's DANGER_COMMAND still queued
+        eq(State.QUEUED, f.q.status(C, "rootA", "rootA").state);
+        String D = "request-000000000000000000000004";
+        eq(State.QUEUED, f.q.submit(reqCat(D, "rm -rf /etc/x", "rootB", "rootB", false, Category.DANGER_COMMAND)).state);
+        // Another HOST_EXEC request is allowed via hostExec lease
+        String E = "request-000000000000000000000005";
+        eq(State.ALLOWED, f.q.submit(reqCat(E, "nsenter -t 1 -m pm list", "rootB", "rootB", false, Category.HOST_EXEC)).state);
+
+        // 3. Global grant on DANGER_COMMAND must NOT affect HOST_EXEC or STORAGE_MOUNT
+        Fixture f2 = new Fixture();
+        eq(State.QUEUED, f2.q.submit(reqCat(A, "rm -rf /tmp/x", "rootA", "rootA", false, Category.DANGER_COMMAND)).state);
+        eq(State.QUEUED, f2.q.submit(reqCat(B, "nsenter -t 1 -m id", "rootA", "rootA", false, Category.HOST_EXEC)).state);
+        eq(State.QUEUED, f2.q.submit(reqCat(C, "挂载完整手机共享存储", "rootA", "rootA", false, Category.STORAGE_MOUNT)).state);
+        f2.q.next();
+        eq(State.ALLOWED, f2.q.decide(A, Decision.ALLOW_GLOBAL).state);
+        eq(1, f2.policy.globalGrants.get());
+        eq(0, f2.policy.hostExecGlobalGrants.get());
+        eq(State.QUEUED, f2.q.status(B, "rootA", "rootA").state);
+        eq(State.QUEUED, f2.q.status(C, "rootA", "rootA").state);
+    }
+
+    private static void privilegedCategoriesRequireConversationSource() {
+        Fixture f = new Fixture();
+        // Missing root/session on HOST_EXEC or STORAGE_MOUNT must immediately return FORBIDDEN without queueing
+        eq(State.FORBIDDEN, f.q.submit(new Request(A, "nsenter -t 1 -m id", CommandApprovalSource.UNKNOWN, false, false, Category.HOST_EXEC)).state);
+        eq(State.NOT_FOUND, f.q.status(A, "", "").state);
+        isNull(f.q.next());
+
+        eq(State.FORBIDDEN, f.q.submit(new Request(B, "挂载共享存储", new CommandApprovalSource("rootA", "", "", ""), false, false, Category.STORAGE_MOUNT)).state);
+        eq(State.NOT_FOUND, f.q.status(B, "rootA", "").state);
+        isNull(f.q.next());
+
+        // Malformed ID characters must also be FORBIDDEN for privileged categories
+        eq(State.FORBIDDEN, f.q.submit(reqCat(C, "nsenter -t 1 -m id", "root.bad", "sess-1", false, Category.HOST_EXEC)).state);
+        isNull(f.q.next());
+    }
+
+    private static void storageMountRejectsGlobalAndConsumesOnce() {
+        Fixture f = new Fixture();
+        eq(State.QUEUED, f.q.submit(reqCat(A, "挂载完整手机共享存储 /mnt/手机存储", "rootA", "sessA", false, Category.STORAGE_MOUNT)).state);
+        eq(A, f.q.next().id);
+        // STORAGE_MOUNT must reject ALLOW_GLOBAL and remain SHOWING
+        eq(State.INVALID_REQUEST, f.q.decide(A, Decision.ALLOW_GLOBAL).state);
+        eq(State.SHOWING, f.q.status(A, "rootA", "sessA").state);
+        // Cannot consume before approval
+        yes(!f.q.consumeApprovedStorageRequest(A, "rootA", "sessA"));
+
+        // Approve with ALLOW_CONVERSATION
+        eq(State.ALLOWED, f.q.decide(A, Decision.ALLOW_CONVERSATION).state);
+        yes(f.q.isConversationGranted(Category.STORAGE_MOUNT, "rootA"));
+        // Wrong owner cannot consume
+        yes(!f.q.consumeApprovedStorageRequest(A, "rootB", "sessA"));
+        yes(!f.q.consumeApprovedStorageRequest(A, "rootA", "sessOther"));
+        // Correct owner consumes exactly once (anti-replay)
+        yes(f.q.consumeApprovedStorageRequest(A, "rootA", "sessA"));
+        yes(!f.q.consumeApprovedStorageRequest(A, "rootA", "sessA"));
+
+        // Subsequent STORAGE_MOUNT in same conversation auto-allows without popup, and consumes once
+        eq(State.ALLOWED, f.q.submit(reqCat(B, "再次申请挂载共享存储", "rootA", "childA", false, Category.STORAGE_MOUNT)).state);
+        yes(f.q.consumeApprovedStorageRequest(B, "rootA", "childA"));
+        yes(!f.q.consumeApprovedStorageRequest(B, "rootA", "childA"));
+
+        // Approved DANGER_COMMAND request cannot be consumed as STORAGE_MOUNT
+        String D = "request-000000000000000000000004";
+        eq(State.QUEUED, f.q.submit(reqCat(D, "rm -rf /tmp/x", "rootA", "sessA", false, Category.DANGER_COMMAND)).state);
+        f.q.next();
+        eq(State.ALLOWED, f.q.decide(D, Decision.ALLOW_ONCE).state);
+        yes(!f.q.consumeApprovedStorageRequest(D, "rootA", "sessA"));
+
+        // Revoking STORAGE_MOUNT conversation grants forces new mount requests back to QUEUED
+        f.q.revokeConversationGrants(Category.STORAGE_MOUNT);
+        yes(!f.q.isConversationGranted(Category.STORAGE_MOUNT, "rootA"));
+        eq(State.QUEUED, f.q.submit(reqCat(C, "撤销后再次挂载", "rootA", "sessA", false, Category.STORAGE_MOUNT)).state);
+    }
+
     private static Request req(String id, String command, String root, String session, boolean force) {
         return new Request(id, command, new CommandApprovalSource(root, session, "title", "agent"), force, false);
+    }
+
+    private static Request reqCat(String id, String command, String root, String session, boolean force, Category cat) {
+        return new Request(id, command, new CommandApprovalSource(root, session, "title", "agent"), force, false, cat);
     }
 
     private static void eq(Object expected, Object actual) {

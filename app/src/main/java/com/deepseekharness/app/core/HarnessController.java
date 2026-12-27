@@ -538,10 +538,12 @@ public class HarnessController {
 
             String tasksetVal = config.getTaskset();
             boolean isGlobal = config.isBlockGuardGlobal();
+            boolean isStorageGlobal = config.isStorageGlobalMount();
             try {
                 String tsCmd = "mkdir -p /data/adb/dsha/run 2>/dev/null; "
                         + "echo '" + tasksetVal + "' > /data/adb/dsha/run/taskset 2>/dev/null; "
-                        + "echo '" + (isGlobal ? "1" : "0") + "' > /data/adb/dsha/run/block_guard_global 2>/dev/null";
+                        + "echo '" + (isGlobal ? "1" : "0") + "' > /data/adb/dsha/run/block_guard_global 2>/dev/null; "
+                        + "echo '" + (isStorageGlobal ? "1" : "0") + "' > /data/adb/dsha/run/storage_global_enabled 2>/dev/null";
                 Runtime.getRuntime().exec(new String[]{"su", "-c", tsCmd}).waitFor();
             } catch (Throwable ignored) {}
 

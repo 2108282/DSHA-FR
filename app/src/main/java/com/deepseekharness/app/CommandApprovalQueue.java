@@ -1,9 +1,11 @@
 package com.deepseekharness.app;
 
 import java.nio.charset.StandardCharsets;
+import java.util.EnumMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.LongSupplier;
@@ -11,6 +13,27 @@ import java.util.regex.Pattern;
 
 /** Thread-safe in-memory FIFO command approval state machine. */
 public final class CommandApprovalQueue {
+    public enum Category {
+        DANGER_COMMAND, HOST_EXEC, STORAGE_MOUNT;
+
+        public static Category parse(String raw) {
+            if (raw == null || raw.trim().isEmpty()) return DANGER_COMMAND;
+            String normalized = raw.trim().toLowerCase(Locale.ROOT);
+            if ("danger_command".equals(normalized)) return DANGER_COMMAND;
+            if ("host_exec".equals(normalized)) return HOST_EXEC;
+            if ("storage_mount".equals(normalized)) return STORAGE_MOUNT;
+            return null;
+        }
+
+        public boolean isPrivileged() {
+            return this == HOST_EXEC || this == STORAGE_MOUNT;
+        }
+
+        public boolean allowsGlobalLease() {
+            return this != STORAGE_MOUNT;
+        }
+    }
+
     public enum State {
         QUEUED, SHOWING, ALLOWED, DENIED, CANCELLED, QUEUE_TIMEOUT, CONFIRM_TIMEOUT,
         POLICY_BLOCKED, QUEUE_FULL, INVALID_REQUEST, CONFLICT, NOT_FOUND, FORBIDDEN,
@@ -23,6 +46,7 @@ public final class CommandApprovalQueue {
         boolean isBlocked(String command);
         boolean needsConfirmation(Request request);
         void grantGlobal();
+        default void grantGlobal(Category category) { grantGlobal(); }
     }
 
     public static final class Request {
@@ -31,14 +55,21 @@ public final class CommandApprovalQueue {
         public final CommandApprovalSource source;
         public final boolean force;
         public final boolean guarded;
+        public final Category category;
 
         public Request(String id, String command, CommandApprovalSource source,
                        boolean force, boolean guarded) {
+            this(id, command, source, force, guarded, Category.DANGER_COMMAND);
+        }
+
+        public Request(String id, String command, CommandApprovalSource source,
+                       boolean force, boolean guarded, Category category) {
             this.id = id;
             this.command = command;
             this.source = source == null ? CommandApprovalSource.UNKNOWN : source;
             this.force = force;
             this.guarded = guarded;
+            this.category = category == null ? Category.DANGER_COMMAND : category;
         }
     }
 
@@ -71,6 +102,7 @@ public final class CommandApprovalQueue {
         final long queuedAt;
         long shownAt;
         long terminalAt;
+        boolean consumed;
 
         Entry(Request request, State state, long now) {
             this.request = request;
@@ -88,7 +120,7 @@ public final class CommandApprovalQueue {
     private final long terminalRetentionMs;
     private final int maxStoredResults;
     private final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>();
-    private final Set<String> conversationGrants = new LinkedHashSet<>();
+    private final EnumMap<Category, Set<String>> conversationGrants = new EnumMap<>(Category.class);
     private String activeId;
     private boolean closed;
 
@@ -113,12 +145,18 @@ public final class CommandApprovalQueue {
         this.displayMs = displayMs;
         this.terminalRetentionMs = terminalRetentionMs;
         this.maxStoredResults = maxStoredResults;
+        for (Category category : Category.values()) {
+            conversationGrants.put(category, new LinkedHashSet<>());
+        }
     }
 
     public synchronized Snapshot submit(Request request) {
         long now = now();
         maintain(now);
         if (request == null || !isValid(request)) return snapshot(request, State.INVALID_REQUEST, -1);
+        if (request.category.isPrivileged() && !request.source.hasConversation()) {
+            return snapshot(request, State.FORBIDDEN, -1);
+        }
         Entry existing = entries.get(request.id);
         if (existing != null) {
             return sameIdentity(existing.request, request)
@@ -127,7 +165,7 @@ public final class CommandApprovalQueue {
         if (closed) return snapshot(request, State.STOPPED, -1);
         State policyState = assess(request);
         if (policyState == State.FAILED || policyState == State.POLICY_BLOCKED
-                || policyState == State.ALLOWED) {
+                || policyState == State.ALLOWED || policyState == State.FORBIDDEN) {
             return insertTerminal(request, policyState, now);
         }
         if (isPendingFull() || entries.size() >= maxStoredResults) {
@@ -173,7 +211,8 @@ public final class CommandApprovalQueue {
                 terminal(entry, State.ALLOWED, now);
                 continue;
             }
-            if (evaluated == State.POLICY_BLOCKED || evaluated == State.FAILED) {
+            if (evaluated == State.POLICY_BLOCKED || evaluated == State.FAILED
+                    || evaluated == State.FORBIDDEN) {
                 terminal(entry, evaluated, now);
                 continue;
             }
@@ -206,10 +245,13 @@ public final class CommandApprovalQueue {
         if (decision == Decision.ALLOW_CONVERSATION) {
             String root = validConversationRoot(entry.request.source);
             if (root == null) return snapshot(entry.request, State.INVALID_REQUEST, -1);
-            conversationGrants.add(root);
+            conversationGrants.get(entry.request.category).add(root);
         } else if (decision == Decision.ALLOW_GLOBAL) {
+            if (!entry.request.category.allowsGlobalLease()) {
+                return snapshot(entry.request, State.INVALID_REQUEST, -1);
+            }
             try {
-                policy.grantGlobal();
+                policy.grantGlobal(entry.request.category);
             } catch (Throwable ignored) {
                 terminal(entry, State.FAILED, now);
                 return snapshot(entry);
@@ -249,7 +291,7 @@ public final class CommandApprovalQueue {
     public synchronized void shutdown() {
         long now = now();
         for (Entry entry : entries.values()) if (isPendingState(entry.state)) terminal(entry, State.STOPPED, now);
-        conversationGrants.clear();
+        for (Set<String> set : conversationGrants.values()) set.clear();
         activeId = null;
         closed = true;
     }
@@ -258,7 +300,33 @@ public final class CommandApprovalQueue {
     public synchronized void tick() { maintain(now()); }
 
     public synchronized boolean isConversationGranted(String rootId) {
-        return validConversationId(rootId) && conversationGrants.contains(rootId);
+        return isConversationGranted(Category.DANGER_COMMAND, rootId);
+    }
+
+    public synchronized boolean isConversationGranted(Category category, String rootId) {
+        if (category == null || !validConversationId(rootId)) return false;
+        Set<String> grants = conversationGrants.get(category);
+        return grants != null && grants.contains(rootId);
+    }
+
+    public synchronized void revokeConversationGrants(Category category) {
+        if (category == null) return;
+        Set<String> grants = conversationGrants.get(category);
+        if (grants != null) grants.clear();
+    }
+
+    /** Verifies an approved STORAGE_MOUNT request belongs to owner and consumes it once. */
+    public synchronized boolean consumeApprovedStorageRequest(String id, String rootId, String sessionId) {
+        long now = now();
+        maintain(now);
+        if (id == null || id.isEmpty()) return false;
+        if (!validConversationId(rootId) || !validConversationId(sessionId)) return false;
+        Entry entry = entries.get(id);
+        if (entry == null || entry.request.category != Category.STORAGE_MOUNT) return false;
+        if (entry.state != State.ALLOWED || entry.consumed) return false;
+        if (!ownerMatches(entry.request, rootId, sessionId)) return false;
+        entry.consumed = true;
+        return true;
     }
 
     public synchronized Snapshot peekActive() {
@@ -287,16 +355,21 @@ public final class CommandApprovalQueue {
             }
             State evaluated = assess(entry.request);
             if (evaluated == State.ALLOWED) terminal(entry, State.ALLOWED, now);
-            else if (evaluated == State.POLICY_BLOCKED || evaluated == State.FAILED) terminal(entry, evaluated, now);
+            else if (evaluated == State.POLICY_BLOCKED || evaluated == State.FAILED
+                    || evaluated == State.FORBIDDEN) terminal(entry, evaluated, now);
         }
     }
 
     private State assess(Request request) {
+        if (request.category.isPrivileged() && !request.source.hasConversation()) {
+            return State.FORBIDDEN;
+        }
         State blocked = checkBlocked(request);
         if (blocked != null) return blocked;
         if (request.force) return State.QUEUED;
         String root = validConversationRoot(request.source);
-        if (root != null && conversationGrants.contains(root)) return State.ALLOWED;
+        Set<String> grants = conversationGrants.get(request.category);
+        if (root != null && grants != null && grants.contains(root)) return State.ALLOWED;
         try {
             return policy.needsConfirmation(request) ? State.QUEUED : State.ALLOWED;
         } catch (Throwable ignored) {
@@ -305,6 +378,7 @@ public final class CommandApprovalQueue {
     }
 
     private State checkBlocked(Request request) {
+        if (request.category == Category.STORAGE_MOUNT) return null;
         try {
             return policy.isBlocked(request.command) ? State.POLICY_BLOCKED : null;
         } catch (Throwable ignored) {
@@ -366,6 +440,7 @@ public final class CommandApprovalQueue {
 
     private static boolean sameIdentity(Request first, Request second) {
         return first.command.equals(second.command)
+                && first.category == second.category
                 && root(first).equals(root(second))
                 && session(first).equals(session(second))
                 && first.force == second.force && first.guarded == second.guarded;

@@ -4,6 +4,10 @@ public class ConfigUiState {
     public final String port;
     public final String taskset;
     public final boolean isConfirmShell;
+    public final boolean isStorageGlobalMount;
+    public final String storageStatusText;
+    public final boolean showStorageReleaseButton;
+    public final boolean storageBusy;
     public final boolean isIdleFreeze;
     public final boolean isOverlayStream;
     public final boolean isCapSensors;
@@ -17,7 +21,10 @@ public class ConfigUiState {
     public final int freezeStateCode;
     public final String freezeStatusText;
 
-    public ConfigUiState(String port, String taskset, boolean isConfirmShell, boolean isIdleFreeze,
+    public ConfigUiState(String port, String taskset, boolean isConfirmShell,
+                         boolean isStorageGlobalMount, String storageStatusText,
+                         boolean showStorageReleaseButton, boolean storageBusy,
+                         boolean isIdleFreeze,
                          boolean isOverlayStream, boolean isCapSensors, boolean isCapLocation,
                          boolean isBlockGuardActive, boolean isBlockGuardGlobal,
                          String blockGuardStatusText,
@@ -27,6 +34,10 @@ public class ConfigUiState {
         this.port = port;
         this.taskset = taskset;
         this.isConfirmShell = isConfirmShell;
+        this.isStorageGlobalMount = isStorageGlobalMount;
+        this.storageStatusText = storageStatusText;
+        this.showStorageReleaseButton = showStorageReleaseButton;
+        this.storageBusy = storageBusy;
         this.isIdleFreeze = isIdleFreeze;
         this.isOverlayStream = isOverlayStream;
         this.isCapSensors = isCapSensors;

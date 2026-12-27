@@ -91,6 +91,27 @@ object DangerConfirmOverlay {
         timeoutSeconds: Long = 300L,
         onDecision: OnDecisionListener
     ): Boolean {
+        return show(
+            context,
+            cmd,
+            source,
+            epoch,
+            timeoutSeconds,
+            CommandApprovalQueue.Category.DANGER_COMMAND,
+            onDecision
+        )
+    }
+
+    @JvmStatic
+    fun show(
+        context: Context,
+        cmd: String,
+        source: CommandApprovalSource,
+        epoch: Long,
+        timeoutSeconds: Long,
+        category: CommandApprovalQueue.Category,
+        onDecision: OnDecisionListener
+    ): Boolean {
         val request = Any()
         synchronized(stateLock) {
             dismissLocked()
@@ -104,7 +125,7 @@ object DangerConfirmOverlay {
         val task = Runnable {
             try {
                 if (isCurrentRequest(request)) {
-                    success.set(showInternal(appContext, cmd, source, epoch, timeoutSeconds, request, onDecision))
+                    success.set(showInternal(appContext, cmd, source, epoch, timeoutSeconds, category, request, onDecision))
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "showInternal uncaught error", t)
@@ -143,6 +164,7 @@ object DangerConfirmOverlay {
         source: CommandApprovalSource,
         epoch: Long,
         timeoutSeconds: Long,
+        category: CommandApprovalQueue.Category,
         request: Any,
         onDecision: OnDecisionListener
     ): Boolean {
@@ -265,8 +287,13 @@ object DangerConfirmOverlay {
             gravity = Gravity.CENTER_VERTICAL
         }
 
+        val titleText = when (category) {
+            CommandApprovalQueue.Category.HOST_EXEC -> "🛡️ 宿主操作确认"
+            CommandApprovalQueue.Category.STORAGE_MOUNT -> "📂 共享存储挂载确认"
+            CommandApprovalQueue.Category.DANGER_COMMAND -> "⚠️ 危险命令确认"
+        }
         val titleView = TextView(context).apply {
-            text = "⚠️ 危险命令确认"
+            text = titleText
             textSize = 15f
             setTextColor(titleColor)
             typeface = Typeface.DEFAULT_BOLD
@@ -283,8 +310,13 @@ object DangerConfirmOverlay {
         card.addView(header)
 
         // --- 副提示文案 ---
+        val hintText = when (category) {
+            CommandApprovalQueue.Category.HOST_EXEC -> "智能体请求通过容器穿透执行 Android 宿主命令（独立于危险命令开关）："
+            CommandApprovalQueue.Category.STORAGE_MOUNT -> "智能体申请挂载完整手机共享存储（/mnt/手机存储），单次有效 10 分钟，到期自动解挂："
+            CommandApprovalQueue.Category.DANGER_COMMAND -> "智能体请求执行破坏性命令，请选择授权粒度："
+        }
         val hintView = TextView(context).apply {
-            text = "智能体请求执行破坏性命令，请选择授权粒度："
+            text = hintText
             textSize = 12f
             setTextColor(textSecondaryColor)
             setLineSpacing(0f, 1.2f)
@@ -372,9 +404,24 @@ object DangerConfirmOverlay {
         // 统一全套半透明毛玻璃胶囊质感（背景半透明 + 统一描边）
         val btnStroke = Color.parseColor("#33FFFFFF") // 统一半透明描边
 
+        val allowOnceLabel = when (category) {
+            CommandApprovalQueue.Category.HOST_EXEC -> "允许本次宿主操作"
+            CommandApprovalQueue.Category.STORAGE_MOUNT -> "临时授权（本次10分钟）"
+            CommandApprovalQueue.Category.DANGER_COMMAND -> "允许一次"
+        }
+        val conversationLabel = when (category) {
+            CommandApprovalQueue.Category.HOST_EXEC -> "本对话放行宿主操作（含子代理）"
+            CommandApprovalQueue.Category.STORAGE_MOUNT -> "对话授权（本对话可申请，每次10分钟）"
+            CommandApprovalQueue.Category.DANGER_COMMAND -> "本对话放行（含子代理）"
+        }
+        val globalLabel = when (category) {
+            CommandApprovalQueue.Category.HOST_EXEC -> "10 分钟宿主操作授权（独立）"
+            CommandApprovalQueue.Category.STORAGE_MOUNT -> null
+            CommandApprovalQueue.Category.DANGER_COMMAND -> "10 分钟临时授权（全局）"
+        }
         val btnAllowOnce = createOptionButton(
             context = context,
-            label = "允许一次",
+            label = allowOnceLabel,
             bgColor = Color.parseColor("#1A10B981"), // 半透明绿
             textColor = if (isDarkMode) Color.parseColor("#34D399") else Color.parseColor("#059669"),
             rippleColor = Color.argb(0x30, 0xFF, 0xFF, 0xFF),
@@ -383,22 +430,22 @@ object DangerConfirmOverlay {
         )
         val btnConversation = if (source.hasConversation()) createOptionButton(
             context = context,
-            label = "本对话放行（含子代理）",
+            label = conversationLabel,
             bgColor = Color.parseColor("#1A000000"),
             textColor = textColor,
             rippleColor = rippleColor,
             strokeColor = btnStroke,
             onClick = { decide(ShellDecision.ALLOW_CONVERSATION) }
         ) else null
-        val btn10Min = createOptionButton(
+        val btn10Min = if (globalLabel != null) createOptionButton(
             context = context,
-            label = "10 分钟临时授权（全局）",
+            label = globalLabel,
             bgColor = Color.parseColor("#1A000000"), // 半透明黑
             textColor = textColor,
             rippleColor = rippleColor,
             strokeColor = btnStroke,
             onClick = { decide(ShellDecision.ALLOW_10MIN) }
-        )
+        ) else null
         val btnDeny = createOptionButton(
             context = context,
             label = "拒绝",
@@ -416,7 +463,7 @@ object DangerConfirmOverlay {
 
         container.addView(btnAllowOnce, paramsBtn)
         if (btnConversation != null) container.addView(btnConversation, paramsBtn)
-        container.addView(btn10Min, paramsBtn)
+        if (btn10Min != null) container.addView(btn10Min, paramsBtn)
         container.addView(btnDeny, paramsLastBtn)
         
         card.addView(container, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))

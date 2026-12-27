@@ -159,6 +159,13 @@ public final class HttpShellService {
                     @Override public void grantGlobal() {
                         grantAuthLease(UI_GRANT_MS);
                     }
+                    @Override public void grantGlobal(CommandApprovalQueue.Category category) {
+                        if (category == CommandApprovalQueue.Category.HOST_EXEC) {
+                            grantHostExecLease(UI_GRANT_MS);
+                        } else if (category == CommandApprovalQueue.Category.DANGER_COMMAND) {
+                            grantAuthLease(UI_GRANT_MS);
+                        }
+                    }
                 },
                 CommandApprovalQueue.DEFAULT_MAX_PENDING,
                 CommandApprovalQueue.DEFAULT_QUEUE_WAIT_MS, CONFIRM_TIMEOUT_S * 1000L,
@@ -580,6 +587,12 @@ public final class HttpShellService {
                     || endpoint.equals("/confirm/cancel")) {
                 result = "";
                 responseJson = commandApprovalProtocol(endpoint, path);
+            } else if (endpoint.equals("/app/storage/status")) {
+                result = appStorageStatus();
+            } else if (endpoint.equals("/app/storage/execute")) {
+                result = appStorageExecute(path);
+            } else if (endpoint.equals("/app/storage/release")) {
+                result = appStorageRelease(path);
             } else if (retiredPhoneAction(path) != null) {
                 // Compatibility tombstones never execute a phone action or a shell fallback.
                 result = retiredPhoneAction(path);
@@ -755,7 +768,10 @@ public final class HttpShellService {
 
     // 命令确认租约：/confirm 与原生确认浮层仍共用，手机动作已迁至 MCP。
     private static volatile long uiGrantUntil = 0L;
+    /** 容器内 nsenter / 宿主操作独立 10 分钟租约（单调时钟，完全独立于危险命令开关与普通租约）。 */
+    private static volatile long hostExecGrantUntil = 0L;
     private static final long UI_GRANT_MS = 10 * 60 * 1000L;
+    public static final String STORAGE_GUARD_SCRIPT = "/data/adb/dsha/scripts/storage-guard.sh";
     private static volatile boolean authLeaseRevoked;
     private static final java.util.concurrent.atomic.AtomicLong authLeaseGeneration = new java.util.concurrent.atomic.AtomicLong();
     private static final Object authLeaseIo = new Object();
@@ -792,6 +808,7 @@ public final class HttpShellService {
         long generation = authLeaseGeneration.incrementAndGet();
         authLeaseRevoked = true;
         uiGrantUntil = 0L;
+        hostExecGrantUntil = 0L;
         new Thread(() -> {
             synchronized (authLeaseIo) {
                 if (authLeaseGeneration.get() != generation) return;
@@ -828,6 +845,129 @@ public final class HttpShellService {
             }
         }
         return false;
+    }
+
+    /** 授予容器宿主操作独立 10 分钟租约（绝不影响危险命令或共享存储挂载）。 */
+    public static void grantHostExecLease(long durationMs) {
+        hostExecGrantUntil = android.os.SystemClock.elapsedRealtime() + Math.max(0L, durationMs);
+    }
+
+    /** 清除容器宿主操作 10 分钟租约。 */
+    public static void revokeHostExecLease() {
+        hostExecGrantUntil = 0L;
+    }
+
+    /** 检查容器宿主操作独立 10 分钟租约是否有效。 */
+    public static boolean isHostExecLeaseActive() {
+        return android.os.SystemClock.elapsedRealtime() < hostExecGrantUntil;
+    }
+
+    /** 用户关闭全局共享存储挂载开关时，同步清除本进程内已记住的对话级挂载免确认资格。 */
+    public static void revokeStorageConversationGrants() {
+        HttpShellService svc = instance;
+        if (svc != null) {
+            svc.commandApprovals.revokeConversationGrants(CommandApprovalQueue.Category.STORAGE_MOUNT);
+        }
+    }
+
+    private static String sanitizeStorageToken(String value) {
+        if (value == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < value.length() && sb.length() < 128; i++) {
+            char ch = value.charAt(i);
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+                    || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == ':' || ch == '-') {
+                sb.append(ch);
+            }
+        }
+        return sb.toString();
+    }
+
+    /** 在宿主侧调用统一挂载管理器 storage-guard.sh（供 3095 桥与配置页共用）。 */
+    public static String runStorageGuard(String... args) {
+        StringBuilder cmd = new StringBuilder("sh ").append(STORAGE_GUARD_SCRIPT);
+        if (args != null) {
+            for (String arg : args) {
+                if (arg == null || arg.isEmpty()) continue;
+                String safe = sanitizeStorageToken(arg);
+                if (!safe.isEmpty()) {
+                    cmd.append(' ').append(safe);
+                }
+            }
+        }
+        String shellCmd = cmd.toString();
+        try {
+            // 必须优先使用 su -mm 进入全局主挂载命名空间，与 start.sh 保持同一命名空间，
+            // 否则 bind mount 仅在 App 私有挂载命名空间生效，chroot 容器内不可见。
+            Process p;
+            try {
+                ProcessBuilder pb = new ProcessBuilder("su", "-mm", "-c", shellCmd);
+                pb.redirectErrorStream(true);
+                p = pb.start();
+            } catch (Throwable ignored) {
+                ProcessBuilder fallback = new ProcessBuilder("su", "-c", shellCmd);
+                fallback.redirectErrorStream(true);
+                p = fallback.start();
+            }
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            java.io.InputStream in = p.getInputStream();
+            Thread reader = new Thread(() -> {
+                byte[] buf = new byte[4096];
+                try {
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        bos.write(buf, 0, n);
+                        if (bos.size() > 64 * 1024) break;
+                    }
+                } catch (Throwable ignored) {}
+            }, "storage-guard-reader");
+            reader.start();
+            boolean finished = p.waitFor(15, TimeUnit.SECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                reader.join(500);
+                return "STATE=ERROR\nMOUNTED=0\nREASON=storage_guard_timeout";
+            }
+            reader.join(2000);
+            String out = bos.toString("UTF-8").trim();
+            if (out.isEmpty()) {
+                return "STATE=ERROR\nMOUNTED=0\nREASON=empty_output_exit_" + p.exitValue();
+            }
+            return out;
+        } catch (Throwable e) {
+            return "STATE=ERROR\nMOUNTED=0\nREASON=" + safeError(e);
+        }
+    }
+
+    /** GET /app/storage/status ：查询宿主侧共享存储真实挂载状态。 */
+    private String appStorageStatus() {
+        return runStorageGuard("status");
+    }
+
+    /** GET /app/storage/execute?request_id=&root_session_id=&session_id= ：
+     *  校验已批准且未消费的 STORAGE_MOUNT 审批记录后，执行单次 10 分钟临时挂载。 */
+    private String appStorageExecute(String path) {
+        String query = queryOf(path);
+        String requestId = getParam(query, "request_id", "");
+        String rootId = getParam(query, "root_session_id", "");
+        String sessionId = getParam(query, "session_id", "");
+        if (!commandApprovals.consumeApprovedStorageRequest(requestId, rootId, sessionId)) {
+            return "[FORBIDDEN: 缺少有效且未消费的共享存储审批记录]";
+        }
+        String safeBatch = sanitizeStorageToken(requestId);
+        String safeRoot = sanitizeStorageToken(rootId);
+        return runStorageGuard("mount-temp", "--batch", safeBatch, "--root-session", safeRoot);
+    }
+
+    /** GET /app/storage/release?root_session_id=&session_id= ：
+     *  校验有效会话后提前解除当前临时挂载（绝不改动用户手动全局开关）。 */
+    private String appStorageRelease(String path) {
+        String query = queryOf(path);
+        CommandApprovalSource source = commandSource(query);
+        if (!source.hasConversation()) {
+            return "[FORBIDDEN: 缺少有效会话标识]";
+        }
+        return runStorageGuard("release");
     }
 
     /**
@@ -930,7 +1070,13 @@ public final class HttpShellService {
             + "/app/device                     机型/系统/电量/网络/屏幕/存储/内存\n"
             + "/app/readfile?path=/sdcard/…    读外部文件\n"
             + "/app/export?path=/root/report.md  导出产物到 Download/DSHA\n"
-            + "/sdcard 已挂载，Download / DCIM 等公共目录可通过文件工具访问\n"
+            + "\n"
+            + "== 共享存储按需挂载（默认仅挂 /sdcard/Download/DSHA）==\n"
+            + "默认仅挂载 /sdcard/Download/DSHA（软链 /root/内部存储），完整存储使用独立挂载点 /mnt/手机存储（别名 /mnt/sdcard）\n"
+            + "容器内优先使用命令：dsha-storage status | mount [原因] | release\n"
+            + "/app/storage/status                      查询真实挂载状态与剩余秒数\n"
+            + "/app/storage/execute?request_id=…        消费已批准的 storage_mount 审批并执行单次 10 分钟临时挂载\n"
+            + "/app/storage/release                     提前解除当前临时挂载（不影响用户手动全局开关）\n"
             + "\n"
             + "== 与用户交互及任务运行时 ==\n"
             + "/app/ask?options=继续|取消 + q=…  弹窗阻塞等回答（最多三个选项）\n"
@@ -938,7 +1084,7 @@ public final class HttpShellService {
             + "/app/toast + text=…               App 内提示\n"
             + "/app/vibrate?ms=300               震动\n"
             + "/app/task/*、/app/overlay、/app/freeze/state 为既有插件/运行时调用保留\n"
-            + "/confirm/submit、/confirm/status、/confirm/cancel 为命令审批协议 2；命令由原调用方执行\n"
+            + "/confirm/submit、/confirm/status、/confirm/cancel 为命令审批协议 2（category=danger_command|host_exec|storage_mount 三类完全隔离，特权分类须带有效会话标识）；命令由原调用方执行\n"
             + "/health 检查桥连通性；不再提供旧 /confirm 或 /exec 执行入口\n"
             + "\n"
             + "== 传感器与位置（默认关闭，需用户在配置页勾选）==\n"
@@ -1579,6 +1725,14 @@ public final class HttpShellService {
     /** Resolve the current switch/lease at submission AND again when leaving the queue.
      *  The queue separately applies conversation grants, and always checks hard blocks first. */
     private boolean needsCommandConfirmation(CommandApprovalQueue.Request request) {
+        if (request.category == CommandApprovalQueue.Category.STORAGE_MOUNT) {
+            // 共享存储挂载完全独立：不受危险命令开关、普通10分钟租约或宿主10分钟租约影响
+            return true;
+        }
+        if (request.category == CommandApprovalQueue.Category.HOST_EXEC) {
+            // 容器内 nsenter 与宿主包装器完全独立于危险命令开关与普通租约，仅受独立宿主10分钟租约影响
+            return request.force || !isHostExecLeaseActive();
+        }
         return request.force || (confirmEnabled()
                 && (request.guarded || DangerShellGuard.isDangerous(request.command))
                 && !isLeaseActive());
@@ -1602,8 +1756,13 @@ public final class HttpShellService {
             if (!mode.equals("0") && !mode.equals("1") && !mode.equals("2")) {
                 return approvalErrorJson("INVALID_REQUEST");
             }
+            CommandApprovalQueue.Category category = CommandApprovalQueue.Category.parse(
+                    getParam(query, "category", ""));
+            if (category == null) {
+                return approvalErrorJson("INVALID_REQUEST");
+            }
             snapshot = commandApprovals.submit(new CommandApprovalQueue.Request(id,
-                    getParam(query, "cmd", ""), source, mode.equals("1"), mode.equals("2")));
+                    getParam(query, "cmd", ""), source, mode.equals("1"), mode.equals("2"), category));
         } else if (endpoint.equals("/confirm/cancel")) {
             snapshot = commandApprovals.cancel(id, source.getRootSessionId(), source.getSessionId());
         } else {
@@ -1676,9 +1835,9 @@ public final class HttpShellService {
                     showApprovalWaitingNotification(core.title, core.reason, epoch);
                 } else {
                     boolean shown = DangerConfirmOverlay.show(ctx, safeDisplay(next.command), next.source,
-                            epoch, CONFIRM_TIMEOUT_S, (decision, ep) -> resolveConfirm(decision, ep));
+                            epoch, CONFIRM_TIMEOUT_S, next.category, (decision, ep) -> resolveConfirm(decision, ep));
                     if (!shown) {
-                        showConfirmNotification(next.command, epoch);
+                        showConfirmNotification(next, epoch);
                         if (!notificationsEnabled()) {
                             android.util.Log.w("DSHA", "确认浮层和通知均不可用，当前请求将在确认时限后过期");
                         }
@@ -1740,6 +1899,7 @@ public final class HttpShellService {
             if (decision == null || visible == null || visible.epoch != epoch || coreDecisionWriting) return false;
             if (visible.core && decision != ShellDecision.ALLOW_ONCE && decision != ShellDecision.DENY) return false;
             if (decision == ShellDecision.ALLOW_CONVERSATION && !visible.request.source.hasConversation()) return false;
+            if (decision == ShellDecision.ALLOW_10MIN && !visible.request.category.allowsGlobalLease()) return false;
             CommandApprovalQueue.Snapshot before = commandApprovals.status(visible.request.id,
                     visible.request.source.getRootSessionId(), visible.request.source.getSessionId());
             if (before.state != CommandApprovalQueue.State.SHOWING || !approvalRequests.claim(epoch)) {
@@ -2463,10 +2623,32 @@ public final class HttpShellService {
         cancelRunning(ctx);
     }
 
-    private void showConfirmNotification(String cmd, long epoch) {
+    private void showConfirmNotification(CommandApprovalQueue.Request request, long epoch) {
+        String cmd = request.command;
+        CommandApprovalQueue.Category category = request.category;
         isApprovalWaiting = true;
         sCurrentApprovalEpoch = epoch;
-        sCurrentApprovalInfo = parseAuthPrompt(cmd, "⚠️ 危险命令确认", new String[]{"允许一次", "拒绝"});
+        String defaultTitle;
+        String allowLabel;
+        String overlayPrefix;
+        String overlayHint;
+        if (category == CommandApprovalQueue.Category.HOST_EXEC) {
+            defaultTitle = "🛡️ 宿主操作确认";
+            allowLabel = "允许本次";
+            overlayPrefix = "🛡 宿主操作：";
+            overlayHint = "容器请求执行 Android 宿主命令，是否允许？";
+        } else if (category == CommandApprovalQueue.Category.STORAGE_MOUNT) {
+            defaultTitle = "📂 共享存储挂载确认";
+            allowLabel = "临时授权(10分钟)";
+            overlayPrefix = "📂 挂载共享存储：";
+            overlayHint = "申请挂载完整手机共享存储（本次10分钟），是否允许？";
+        } else {
+            defaultTitle = "⚠️ 危险命令确认";
+            allowLabel = "允许一次";
+            overlayPrefix = "⚠ 请求执行：";
+            overlayHint = "守门人：这条命令要执行吗？";
+        }
+        sCurrentApprovalInfo = parseAuthPrompt(cmd, defaultTitle, new String[]{allowLabel, "拒绝"});
         AuthPromptInfo info = sCurrentApprovalInfo;
         createConfirmChannel();
 
@@ -2482,6 +2664,10 @@ public final class HttpShellService {
                 .setData(Uri.parse("dsha://approval/" + epoch))
                 .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                 .putExtra(ConfirmReceiver.EXTRA_EPOCH, epoch);
+        Intent allowConvI = new Intent(ctx, ConfirmReceiver.class).setAction(ConfirmReceiver.ACTION_ALLOW_CONVERSATION)
+                .setData(Uri.parse("dsha://approval/" + epoch))
+                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                .putExtra(ConfirmReceiver.EXTRA_EPOCH, epoch);
         Intent denyI = new Intent(ctx, ConfirmReceiver.class).setAction(ConfirmReceiver.ACTION_DENY)
                 .setData(Uri.parse("dsha://approval/" + epoch))
                 .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
@@ -2490,6 +2676,8 @@ public final class HttpShellService {
         PendingIntent allowPi = PendingIntent.getBroadcast(ctx, 31, allowI,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         PendingIntent allow10MinPi = PendingIntent.getBroadcast(ctx, 33, allow10MinI,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent allowConvPi = PendingIntent.getBroadcast(ctx, 34, allowConvI,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         PendingIntent denyPi = PendingIntent.getBroadcast(ctx, 32, denyI,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
@@ -2500,14 +2688,23 @@ public final class HttpShellService {
                 .setContentText(info.detail)
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(info.detail))
                 .setContentIntent(contentPi)
-                .addAction(0, "允许一次", allowPi)
-                .addAction(0, "10分钟授权", allow10MinPi)
+                .addAction(0, allowLabel, allowPi);
+        if (category == CommandApprovalQueue.Category.STORAGE_MOUNT) {
+            if (request.source.hasConversation()) {
+                cb.addAction(0, "对话授权", allowConvPi);
+            }
+        } else if (category == CommandApprovalQueue.Category.HOST_EXEC) {
+            cb.addAction(0, "10分钟宿主授权", allow10MinPi);
+        } else {
+            cb.addAction(0, "10分钟授权", allow10MinPi);
+        }
+        cb
                 .addAction(0, "拒绝", denyPi)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setOngoing(true)
                 .setAutoCancel(false);
 
-        attachFocusCapsule(ctx, cb, info.title, info.detail, info.statusLabel, "允许一次", info.capsuleText, allowPi, "拒绝", denyPi, true);
+        attachFocusCapsule(ctx, cb, info.title, info.detail, info.statusLabel, allowLabel, info.capsuleText, allowPi, "拒绝", denyPi, true);
 
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -2521,7 +2718,7 @@ public final class HttpShellService {
         com.deepseekharness.app.ui.QuickChatSheetActivity.showNativeApprovalBanner(info, epoch);
 
         // 桌面悬浮条同步就地展开审批按钮（与通知栏、抽屉构成完整联动）
-        OverlayController.askConfirm(ctx, safeDisplay(cmd),
+        OverlayController.askConfirm(ctx, overlayPrefix, overlayHint, safeDisplay(cmd),
                 () -> {
                     ConfirmReceiver.triggerVibrate(ctx, 50);
                     resolveConfirm(true, epoch);

@@ -560,4 +560,18 @@ public class ConfigStore {
     public void setBlockGuardGlobal(boolean global) {
         prefs.edit().putBoolean("block_guard_global", global).apply();
     }
+
+    // ================= 共享存储按需挂载 =================
+
+    /**
+     * 全局挂载完整手机共享存储（默认关闭）。
+     * 关闭时仅挂载 /sdcard/Download/DSHA，完整存储通过独立挂载点 /mnt/手机存储 按需临时挂载 10 分钟。
+     */
+    public boolean isStorageGlobalMount() {
+        return prefs.getBoolean("storage_global_mount", false);
+    }
+
+    public void setStorageGlobalMount(boolean enabled) {
+        prefs.edit().putBoolean("storage_global_mount", enabled).apply();
+    }
 }

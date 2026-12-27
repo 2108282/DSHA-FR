@@ -32,6 +32,7 @@ import java.io.File;
 public class ConfirmReceiver extends BroadcastReceiver {
 
     public static final String ACTION_ALLOW = "com.deepseekharness.app.CONFIRM_ALLOW";
+    public static final String ACTION_ALLOW_CONVERSATION = "com.deepseekharness.app.CONFIRM_ALLOW_CONVERSATION";
     public static final String ACTION_ALLOW_10MIN = "com.deepseekharness.app.CONFIRM_ALLOW_10MIN";
     public static final String ACTION_DENY = "com.deepseekharness.app.CONFIRM_DENY";
     public static final String ACTION_ASK_ANSWER = "com.deepseekharness.app.ASK_ANSWER";
@@ -80,6 +81,8 @@ public class ConfirmReceiver extends BroadcastReceiver {
                 svc.resolveAsk(intent.getStringExtra(EXTRA_ANSWER), epoch);
             } else if (ACTION_ALLOW.equals(act)) {
                 if (svc.resolveConfirm(ShellDecision.ALLOW_ONCE, epoch)) triggerVibrate(context, 50);
+            } else if (ACTION_ALLOW_CONVERSATION.equals(act)) {
+                if (svc.resolveConfirm(ShellDecision.ALLOW_CONVERSATION, epoch)) triggerVibrate(context, 50);
             } else if (ACTION_ALLOW_10MIN.equals(act)) {
                 if (svc.resolveConfirm(ShellDecision.ALLOW_10MIN, epoch)) triggerVibrate(context, 50);
             } else if (ACTION_DENY.equals(act)) {
@@ -89,7 +92,8 @@ public class ConfirmReceiver extends BroadcastReceiver {
             // No live service means the notification's epoch cannot be verified. Drop it;
             // a stale allow must never be written for a later approval request.
             NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null && (ACTION_ALLOW.equals(act) || ACTION_ALLOW_10MIN.equals(act) || ACTION_DENY.equals(act))) {
+            if (nm != null && (ACTION_ALLOW.equals(act) || ACTION_ALLOW_CONVERSATION.equals(act)
+                    || ACTION_ALLOW_10MIN.equals(act) || ACTION_DENY.equals(act))) {
                 nm.cancel(Constants.NOTIF_SHELL_CONFIRM);
             }
         }

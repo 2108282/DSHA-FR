@@ -363,9 +363,16 @@ public final class OverlayController {
      * <p>确认期间不自动淡出，也不让流式内容覆盖：用户正要点的东西不能被顶掉。
      */
     static void askConfirm(Context ctx, String cmd, Runnable onAllow, Runnable onDeny) {
+        askConfirm(ctx, "⚠ 请求执行：", "守门人：这条命令要执行吗？", cmd, onAllow, onDeny);
+    }
+
+    static void askConfirm(Context ctx, String titlePrefix, String hintText,
+                           String cmd, Runnable onAllow, Runnable onDeny) {
         if (ctx == null || !enabled(ctx) || !permitted(ctx) || !confirmOnOverlay(ctx)) return;
         confirming = true;
-        final String text = "⚠ 请求执行：" + collapse(cmd);
+        final String prefix = (titlePrefix == null || titlePrefix.isEmpty()) ? "⚠ 请求执行：" : titlePrefix;
+        final String hint = (hintText == null || hintText.isEmpty()) ? "守门人：这条命令要执行吗？" : hintText;
+        final String text = prefix + collapse(cmd);
         mainHandler().post(() -> {
             try {
                 ensureView(ctx);
@@ -378,7 +385,10 @@ public final class OverlayController {
                 // 恰好在最前面
                 label.setText(OverlayLines.firstLines(text, cmdLines, OverlayLines.DEFAULT_WIDTH));
                 confirmRow.setVisibility(View.VISIBLE);
-                if (confirmHint != null) confirmHint.setVisibility(View.VISIBLE);
+                if (confirmHint != null) {
+                    confirmHint.setText(hint);
+                    confirmHint.setVisibility(View.VISIBLE);
+                }
                 root.setVisibility(View.VISIBLE);
                 if (hideTask != null) mainHandler().removeCallbacks(hideTask);   // 等用户，不淡出
 

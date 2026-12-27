@@ -33,6 +33,11 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
     private Button tasksetSaveBtn;
 
     private DshaToggle confirmShellToggle;
+    private DshaToggle storageGlobalToggle;
+    private TextView storageStatusText;
+    private View storageTempBar;
+    private Button btnStorageRelease;
+    private androidx.appcompat.app.AlertDialog storageConfirmDialog;
     private DshaToggle idleFreezeToggle;
     private DshaToggle sensorsToggle;
     private DshaToggle locationToggle;
@@ -98,6 +103,31 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
             });
             View row = view.findViewById(R.id.config_row_confirm_shell);
             if (row != null) row.setOnClickListener(v -> confirmShellToggle.toggle());
+        }
+
+        storageGlobalToggle = view.findViewById(R.id.config_toggle_storage_global);
+        storageStatusText = view.findViewById(R.id.config_storage_status);
+        storageTempBar = view.findViewById(R.id.config_storage_temp_bar);
+        btnStorageRelease = view.findViewById(R.id.config_btn_storage_release);
+        if (storageGlobalToggle != null) {
+            storageGlobalToggle.setOnCheckedChangeListener((toggle, isChecked) -> {
+                if (isBinding) return;
+                if (isChecked) {
+                    isBinding = true;
+                    storageGlobalToggle.setChecked(false, false, false);
+                    isBinding = false;
+                    confirmEnableStorageGlobalMount();
+                } else {
+                    actions.onToggleStorageGlobalMount(false);
+                }
+            });
+            View row = view.findViewById(R.id.config_row_storage_global);
+            if (row != null) row.setOnClickListener(v -> storageGlobalToggle.toggle());
+        }
+        if (btnStorageRelease != null) {
+            btnStorageRelease.setOnClickListener(v -> {
+                if (actions != null) actions.onReleaseStorageTempMount();
+            });
         }
 
         idleFreezeToggle = view.findViewById(R.id.config_toggle_idle_freeze);
@@ -201,6 +231,7 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         }
         if (presenter != null) {
             presenter.refreshState();
+            presenter.refreshStorageStatus();
         }
     }
 
@@ -208,6 +239,7 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
     public void onDestroyView() {
         syncActivityTitle(false);
         if (confirmShellToggle != null) confirmShellToggle.setOnCheckedChangeListener(null);
+        if (storageGlobalToggle != null) storageGlobalToggle.setOnCheckedChangeListener(null);
         if (idleFreezeToggle != null) idleFreezeToggle.setOnCheckedChangeListener(null);
         if (sensorsToggle != null) sensorsToggle.setOnCheckedChangeListener(null);
         if (locationToggle != null) locationToggle.setOnCheckedChangeListener(null);
@@ -217,6 +249,8 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         freezeLogDialog = null;
         if (freezeActionDialog != null) freezeActionDialog.dismiss();
         freezeActionDialog = null;
+        if (storageConfirmDialog != null) storageConfirmDialog.dismiss();
+        storageConfirmDialog = null;
         freezeLogRoot = null;
         freezeLogContent = null;
         freezeLogDelete = null;
@@ -227,6 +261,10 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         tasksetInput = null;
         tasksetSaveBtn = null;
         confirmShellToggle = null;
+        storageGlobalToggle = null;
+        storageStatusText = null;
+        storageTempBar = null;
+        btnStorageRelease = null;
         idleFreezeToggle = null;
         sensorsToggle = null;
         locationToggle = null;
@@ -263,6 +301,9 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         if (confirmShellToggle != null && confirmShellToggle.isChecked() != state.isConfirmShell) {
             confirmShellToggle.setChecked(state.isConfirmShell, false, false);
         }
+        if (storageGlobalToggle != null && storageGlobalToggle.isChecked() != state.isStorageGlobalMount) {
+            storageGlobalToggle.setChecked(state.isStorageGlobalMount, false, false);
+        }
         if (idleFreezeToggle != null && idleFreezeToggle.isChecked() != state.isIdleFreeze) {
             idleFreezeToggle.setChecked(state.isIdleFreeze, false, false);
         }
@@ -279,6 +320,19 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
             blockGuardGlobalToggle.setChecked(state.isBlockGuardGlobal, false, false);
         }
         isBinding = false;
+
+        if (storageGlobalToggle != null) {
+            storageGlobalToggle.setEnabled(!state.storageBusy);
+        }
+        if (storageStatusText != null && state.storageStatusText != null) {
+            storageStatusText.setText(state.storageStatusText);
+        }
+        if (storageTempBar != null) {
+            storageTempBar.setVisibility(state.showStorageReleaseButton ? View.VISIBLE : View.GONE);
+        }
+        if (btnStorageRelease != null) {
+            btnStorageRelease.setEnabled(!state.storageBusy);
+        }
 
         if (allFilesStatusText != null) allFilesStatusText.setText(state.allFilesStatusText);
         if (blockGuardStatusText != null && state.blockGuardStatusText != null) {
@@ -371,6 +425,30 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         });
         root.findViewById(R.id.btnActionCancel).setOnClickListener(v -> dialog.dismiss());
         dialog.setOnDismissListener(ignored -> { if (freezeActionDialog == dialog) freezeActionDialog = null; });
+        MonetEngine.applyToViewTree(root, MonetEngine.resolveCurrentPalette(requireContext()));
+        dialog.show();
+    }
+
+    private void confirmEnableStorageGlobalMount() {
+        if (!isAdded() || actions == null || storageConfirmDialog != null) return;
+        View root = getLayoutInflater().inflate(R.layout.dialog_confirm_action, null);
+        ((TextView) root.findViewById(R.id.dialogActionTitle)).setText("开启全局挂载共享存储？");
+        ((TextView) root.findViewById(R.id.dialogActionMessage)).setText(
+                "开启后，容器将持续挂载完整手机共享存储（/mnt/手机存储），不再按次申请 10 分钟临时授权。\n\n"
+                        + "智能体在容器内可直接读写手机相册、下载与文档等公共目录，仅建议在明确信任当前任务环境时开启。");
+        Button confirm = root.findViewById(R.id.btnActionConfirm);
+        confirm.setText("确认开启");
+        ((Button) root.findViewById(R.id.btnActionCancel)).setText("取消");
+        androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(requireContext()).setView(root).create();
+        storageConfirmDialog = dialog;
+        confirm.setOnClickListener(v -> {
+            dialog.dismiss();
+            if (actions != null) actions.onToggleStorageGlobalMount(true);
+        });
+        root.findViewById(R.id.btnActionCancel).setOnClickListener(v -> dialog.dismiss());
+        dialog.setOnDismissListener(ignored -> {
+            if (storageConfirmDialog == dialog) storageConfirmDialog = null;
+        });
         MonetEngine.applyToViewTree(root, MonetEngine.resolveCurrentPalette(requireContext()));
         dialog.show();
     }
