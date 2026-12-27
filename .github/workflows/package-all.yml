@@ -11,6 +11,7 @@ on:
       - "0.*"
       - "!*lite*"
       - "!*Lite*"
+      - "!*-L*"
   workflow_dispatch:
     inputs:
       publish_release:

@@ -7,6 +7,7 @@ on:
     tags:
       - "*lite*"
       - "*Lite*"
+      - "*-L*"
   workflow_dispatch:
     inputs:
       publish_release:
@@ -14,9 +15,9 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: "自定义发布 Release Tag (例如 0.3.0-rc.1-u1-lite；APK 版本独立读取源码)"
+        description: "自定义发布 Release Tag (例如 0.4.0-rc.1-L1；APK 版本独立读取源码)"
         required: false
-        default: "0.3.0-rc.1-u1-lite"
+        default: "0.4.0-rc.1-L1"
       prerelease:
         description: "是否标记为预发布 (Pre-release)"
         type: boolean
@@ -128,8 +129,8 @@ jobs:
         run: |
           set -euo pipefail
           APK_SRC=$(ls apk_source/app/build/outputs/apk/standard/release/*.apk | head -1)
-          cp -f "$APK_SRC" "dist/DSHA-FR ${APK_VERSION}.apk"
-          echo "✓ 产物 1 已就绪 (前端 APK): dist/DSHA-FR ${APK_VERSION}.apk ($(ls -lh "dist/DSHA-FR ${APK_VERSION}.apk" | awk '{print $5}'))"
+          cp -f "$APK_SRC" "dist/DSHA-FR.${APK_VERSION}.apk"
+          echo "✓ 产物 1 已就绪 (前端 APK): dist/DSHA-FR.${APK_VERSION}.apk ($(ls -lh "dist/DSHA-FR.${APK_VERSION}.apk" | awk '{print $5}'))"
 
       # ============================================================
       # 4. 严格按照 dsh-magisk 分支规范仅构建核心 Lite 极速热更新模块
@@ -140,7 +141,7 @@ jobs:
           cd module_source
           chmod +x scripts/*.sh tools/*.sh magisk-module/*.sh magisk-module/scripts/*.sh 2>/dev/null || true
           
-          echo "==> 按照 dsh-magisk 分支规范打包 Lite 轻量更新包（含七个基础脚本，确认后覆盖；本轮无历史补丁或容器热更载荷）..."
+          echo "==> 按照 dsh-magisk 分支规范打包 Lite 轻量更新包（含八个基础脚本与显式容器热更载荷）..."
           ./scripts/build-module.sh --lite
           
           cp -f dist/dsha_ksu_native_lite.zip "$GITHUB_WORKSPACE/dist/dsha_ksu_native_lite.zip"
@@ -151,6 +152,31 @@ jobs:
           set -euo pipefail
           echo "✓ 产物 2 已就绪 (核心 Lite 包): dist/dsha_ksu_native_lite.zip ($(ls -lh dist/dsha_ksu_native_lite.zip | awk '{print $5}'))"
 
+      - name: 验证交付包结构与 APK 签名
+        run: |
+          set -euo pipefail
+          APK="dist/DSHA-FR.${APK_VERSION}.apk"
+          LITE="dist/dsha_ksu_native_lite.zip"
+          for artifact in "$APK" "$LITE"; do
+            test -s "$artifact"
+          done
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::Android SDK build-tools 中未找到 apksigner。"
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose "$APK"
+
+          unzip -tq "$LITE"
+          entries=$(unzip -Z1 "$LITE")
+          for required in module.prop customize.sh; do
+            if ! grep -Fxq "$required" <<< "$entries"; then
+              echo "::error::${LITE} 缺少必要条目 ${required}。"
+              exit 1
+            fi
+          done
+
       # ============================================================
       # 5. 生成 2 大交付物 SHA-256 校验和清单
       # ============================================================
@@ -158,7 +184,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum "DSHA-FR ${APK_VERSION}.apk" | tee "DSHA-FR ${APK_VERSION}.apk.sha256"
+          sha256sum "DSHA-FR.${APK_VERSION}.apk" | tee "DSHA-FR.${APK_VERSION}.apk.sha256"
           sha256sum dsha_ksu_native_lite.zip | tee dsha_ksu_native_lite.zip.sha256
           echo "=========================================================="
           echo "              轻量级核心产物打包汇总清单 (APK + Lite)     "
@@ -189,7 +215,7 @@ jobs:
           elif [ -n "${{ inputs.release_tag }}" ]; then
             TAG_NAME="${{ inputs.release_tag }}"
           else
-            TAG_NAME="0.3.0-rc.1-u1-lite"
+            TAG_NAME="0.4.0-rc.1-L1"
           fi
           echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
 
@@ -204,21 +230,21 @@ jobs:
           body: |
             ## DSHA Native for Root 轻量级联合更新发布 (Lite Release)
 
-            本版本交付前端控制客户端（`magisk-apk`）与 Lite 轻量更新包（`dsh-magisk`）。
-            模块版本为 `0.3.0-rc.1-u1`（versionCode 167）；Release Tag 的 `-lite` 仅用于流水线分流，不代表 APK 版本。
-            本轮 Lite 保留全部七个基础控制脚本，已清空历史补丁与容器热更载荷，不包含 rootfs 或 Full 共享 overlay。
+            本版本交付前端控制客户端（`magisk-apk`）与 Lite 轻量更新包（`dsh-magisk`），Full 完整包保持不变。
+            - Lite 模块版本：`0.4.0-rc.1-u1`（versionCode 169）
+            - 前端 APK 版本：`${{ env.APK_VERSION }}`（versionCode 165）
+            - Release 标识：`${{ steps.release_tag.outputs.tag }}`
 
             ### 产物清单：
-            1. **`DSHA-FR ${{ env.APK_VERSION }}.apk`** (前端 APK)
+            1. **`DSHA-FR.${{ env.APK_VERSION }}.apk`** (前端 APK)
                - **构建源分支**：`magisk-apk`
-               - **版本说明**：文件名读取源码 `app/build.gradle` 的实际 `versionName`，本轮更新为 `0.3.0-rc.1-u1`（versionCode 163）。
+               - **核心更新**：三类审批权限完全隔离（`danger_command` / `host_exec` / `storage_mount`）、特权无会话默认拒绝、3095 桥 `/app/storage/status|execute|release` 端点，以及配置页「全局挂载共享存储」Skia 开关与临时挂载倒计时/立即解除。
             2. **`dsha_ksu_native_lite.zip`** (Lite 轻量更新包)
                - **构建源分支**：`dsh-magisk`
                - **更新说明**：
-                 - 保留安装器、模块元数据、生命周期入口及 `magisk-module/scripts/` 全部七个基础脚本；仅在用户确认后覆盖 `/data/adb/dsha/scripts/`，拒绝或超时跳过。
-                 - 基础脚本不是 `lite-update/scripts/` 中的可选载荷；后续容器热更仅从 `lite-update/rootfs-overlay/` 显式加入，当前为空，不改写已有 rootfs。
-                 - 不会将旧环境升级为完整的新底包；需要完整环境时请使用 Full 模块。
-                 - 本次 Full 共享 overlay 已按 `0.3.0-alpha.1-rootfs` 发布底包同步移动端 1.0.14、设备指南 0.1.19、三个插件管理工具（plugin-lifecycle.py、plugin-manager.py、register-builtin-plugins.py）及包含 smooth-stream 的六项 builtin 清单，修复旧 overlay 合成时的组件回退。
+                 - 新增统一宿主挂载管理器 `scripts/storage-guard.sh`（共 8 个基础控制脚本），默认仅挂载 `/sdcard/Download/DSHA`，完整存储通过独立挂载点 `/mnt/手机存储`（别名 `/mnt/sdcard`）按需临时挂载 10 分钟，支持到期普通解挂、占用 30 秒自动重试与冻结前回收。
+                 - 容器内 `nsenter` 及 8 个宿主命令包装器统一纳入独立 `host_exec` 审批；新增 `dsha-storage` CLI 与 `dsha-device-shell-guide` `0.1.24` 协同更新载荷。
+                 - 刷入时按音量键两步确认（基础脚本 + 容器热更载荷），不包含 rootfs；需要完整底包时请使用 Full 模块。
           files: |
             dist/*
           fail_on_unmatched_files: true
