@@ -24,7 +24,11 @@ if [ "$MODE" = "--lite" ] || [ "$MODE" = "lite" ]; then
     trap cleanup_lite EXIT INT TERM
 
     cp -rf "$MODULE_DIR/META-INF" "$STAGE_LITE/"
-    cp -f "$MODULE_DIR/module.prop" "$STAGE_LITE/"
+    if [ -f "$ROOT_DIR/lite-update/module.prop" ]; then
+        cp -f "$ROOT_DIR/lite-update/module.prop" "$STAGE_LITE/module.prop"
+    else
+        cp -f "$MODULE_DIR/module.prop" "$STAGE_LITE/module.prop"
+    fi
     cp -f "$MODULE_DIR/service.sh" "$STAGE_LITE/"
     cp -f "$MODULE_DIR/action.sh" "$STAGE_LITE/"
     cp -f "$MODULE_DIR/uninstall.sh" "$STAGE_LITE/"

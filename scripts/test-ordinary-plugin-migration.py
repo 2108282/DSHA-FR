@@ -342,8 +342,11 @@ timeout() { shift; "$@"; }
             self.assertEqual(8, len([name for name in files if name.startswith("scripts/")]))
             self.assertFalse(any(name.startswith("patches/") or name == "rootfs.tar.gz" for name in files))
             metadata = archive.read("module.prop").decode().splitlines()
-            self.assertIn("version=0.3.0-rc.1-u2", metadata)
-            self.assertIn("versionCode=168", metadata)
+            self.assertIn("version=0.4.0-rc.1-u1", metadata)
+            self.assertIn("versionCode=169", metadata)
+            full_metadata = (project / "magisk-module/module.prop").read_text().splitlines()
+            self.assertIn("version=0.3.0-rc.1-u2", full_metadata)
+            self.assertIn("versionCode=168", full_metadata)
         data = self.root / "data"
         (data / "rootfs/usr").mkdir(parents=True)
         sentinel = data / "existing-user-file"
