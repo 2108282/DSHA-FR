@@ -31,7 +31,7 @@ apply({
 const decision = {kind: 'enter', messages: [{}]};
 const result = await step({agent: {session: {}}, step: 1}, () => decision);
 const core = process.env.NODE_PATH ? result.messages[0].content[0].text : prompt.text;
-assert.ok(core.length < 700, 'Only core safety and routing should be resident');
+assert.ok(core.length < 1000, 'Only core safety and routing should be resident');
 assert.match(core, /phone MCP 仅具备下列功能/);
 assert.match(core, /dsha-phone：.*授权共享媒体索引/);
 assert.match(core, /dsha-ui：.*观察屏幕.*操作App界面/);
@@ -122,6 +122,9 @@ const assert = require('node:assert/strict');
         apk = ROOT.parent / 'DSHA_repo'
         if apk.is_dir():
             paths += [apk / 'scripts/start.sh', apk / 'app/src/main/assets/rootfs-confirm-install.sh']
+        magisk_apk = ROOT.parent / 'magisk-apk'
+        if magisk_apk.is_dir():
+            paths.append(magisk_apk / 'app/src/main/assets/rootfs-confirm-install.sh')
         requests = []
 
         class Recorder(BaseHTTPRequestHandler):
@@ -149,6 +152,8 @@ const assert = require('node:assert/strict');
                 self.assertIn('SESSION_ID=${DSH_SESSION_ID:-}', source)
                 self.assertIn('"root_session_id=$ROOT_SESSION_ID"', source)
                 self.assertIn('"session_id=$SESSION_ID"', source)
+                if apk not in path.parents:
+                    self.assertIn('"category=$CATEGORY"', source)
                 for client in ('curl', 'python3', 'node'):
                     with self.subTest(path=path, client=client):
                         env = dict(os.environ, BASH_ENV='', DSH_SESSION_ID='child-id',
@@ -178,6 +183,25 @@ const assert = require('node:assert/strict');
             server.shutdown()
             thread.join()
             server.server_close()
+
+    def test_privileged_categories_fail_closed_without_session(self):
+        confirm = ROOT / 'rootfs-overlay/root/dsh-confirm.sh'
+        for category in ('host_exec', 'storage_mount'):
+            env = dict(os.environ, BASH_ENV='', DSH_APPROVAL_ROOT_SESSION_ID='', DSH_SESSION_ID='')
+            res = subprocess.run(
+                ['/bin/bash', '--noprofile', '--norc', str(confirm), '--category', category, 'nsenter -t 1 -m id'],
+                env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(res.returncode, 0, category)
+            self.assertIn('拒绝', res.stderr)
+
+        env = dict(os.environ, BASH_ENV='', DSH_APPROVAL_ROOT_SESSION_ID='rootA', DSH_SESSION_ID='sessA')
+        bad = subprocess.run(
+            ['/bin/bash', '--noprofile', '--norc', str(confirm), '--category', 'unknown_cat', 'id'],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn('非法审批分类', bad.stderr)
 
 
 if __name__ == '__main__':

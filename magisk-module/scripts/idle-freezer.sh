@@ -479,8 +479,9 @@ do_daemon() {
 
         local IDLE_SEC=$((NOW - LAST_WRITE))
 
-        # 只要达到对应闲置阈值（息屏 5 分钟 / 亮屏 30 分钟），坚决执行冻结！不做任何多余拦截！
+                # 只要达到对应闲置阈值（息屏 5 分钟 / 亮屏 30 分钟），坚决执行冻结！不做任何多余拦截！
         if [ $IDLE_SEC -ge $idle_threshold ]; then
+            prepare_storage_for_freeze
             freeze_process_tree "$MAIN_PID"
             echo "FROZEN" > "$STATE_FILE"
             echo "FROZEN" > "$DSH_DIR/freezer.state" 2>/dev/null || true
@@ -512,6 +513,18 @@ do_daemon() {
     done
 }
 
+prepare_storage_for_freeze() {
+    local sg="/data/adb/dsha/scripts/storage-guard.sh"
+    [ -f "$sg" ] || sg="$(cd "$(dirname "$0")" && pwd)/storage-guard.sh"
+    [ -f "$sg" ] || return 0
+    local out action
+    out=$(sh "$sg" freeze-prep 2>/dev/null || true)
+    action=$(printf '%s\n' "$out" | sed -n 's/^ACTION=//p' | head -n 1)
+    if [ -n "$action" ]; then
+        log_msg "STORAGE" "冻结前共享存储处理: $action"
+    fi
+}
+
 do_freeze_now() {
     local TRIGGER="${1:-手动测试}"
     if [ ! -f "$PID_FILE" ]; then
@@ -523,6 +536,7 @@ do_freeze_now() {
         echo "ERR: Process $MAIN_PID is not alive"
         exit 1
     fi
+    prepare_storage_for_freeze
     freeze_process_tree "$MAIN_PID"
     echo "FROZEN" > "$STATE_FILE"
     echo "FROZEN" > "$DSH_DIR/freezer.state" 2>/dev/null || true

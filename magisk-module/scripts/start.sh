@@ -237,12 +237,15 @@ rm -f "/data/data/com.dsha.fr/files/.block_guard_disabled" 2>/dev/null || true
 mount_if_needed "$ROOTFS/proc" -t proc proc
 mount_if_needed "$ROOTFS/sys" -t sysfs sysfs
 
-# 挂载存储卡 (启用安全探活与超时熔断，杜绝 ENOTCONN 与卡死)
-if [ -d "/storage/emulated/0" ]; then
-    mount_storage_safe "$ROOTFS/sdcard" /storage/emulated/0
-    mount_storage_safe "$ROOTFS/storage/emulated/0" /storage/emulated/0
-elif [ -d "/sdcard" ]; then
-    mount_storage_safe "$ROOTFS/sdcard" /sdcard
+# 挂载基础共享存储（由 storage-guard.sh 统一托管：默认仅挂 Download/DSHA，全局开关开启时再挂 /mnt/手机存储）
+STORAGE_GUARD="/data/adb/dsha/scripts/storage-guard.sh"
+[ -f "$STORAGE_GUARD" ] || STORAGE_GUARD="$(cd "$(dirname "$0")" && pwd)/storage-guard.sh"
+if [ -f "$STORAGE_GUARD" ]; then
+    sh "$STORAGE_GUARD" init-base >/dev/null 2>&1 || true
+else
+    mkdir -p "$ROOTFS/sdcard/Download/DSHA/工作区" "$ROOTFS/root" "$ROOTFS/mnt/手机存储" 2>/dev/null || true
+    ln -sfn /sdcard/Download/DSHA "$ROOTFS/root/内部存储" 2>/dev/null || true
+    ln -sfn /mnt/手机存储 "$ROOTFS/mnt/sdcard" 2>/dev/null || true
 fi
 
 # 挂载宿主字体目录至容器内，供给 DSH LibreOfficeKit WASM 引擎完整系统字库
@@ -250,12 +253,6 @@ if [ -d "/system/fonts" ]; then
     mkdir -p "$ROOTFS/usr/share/fonts/android" 2>/dev/null || true
     mount_if_needed "$ROOTFS/usr/share/fonts/android" -o bind /system/fonts
 fi
-
-# 确保手机 Download/DSHA/工作区 存在，并在容器 root 下建立「内部存储」软链接直通
-mkdir -p "$ROOTFS/sdcard/Download/DSHA/工作区" 2>/dev/null || true
-mkdir -p "$ROOTFS/root" 2>/dev/null || true
-rm -f "$ROOTFS/root/内部存储" 2>/dev/null || true
-ln -sf /sdcard/Download/DSHA "$ROOTFS/root/内部存储" 2>/dev/null || true
 
 emit_step mounts "挂载容器文件系统" ok
 
@@ -320,20 +317,47 @@ is_safe_cleanup() {
 }
 
 FORCE=0
-case "${1:-}" in --force) FORCE=1; shift ;; --guard) FORCE=2; shift ;; esac
+CATEGORY="danger_command"
+CUSTOM_REQUEST_ID=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) FORCE=1; shift ;;
+    --guard) FORCE=2; shift ;;
+    --category) [ $# -ge 2 ] || { echo "已拒绝: --category 缺少参数" >&2; exit 1; }; CATEGORY="$2"; shift 2 ;;
+    --host-exec) CATEGORY="host_exec"; shift ;;
+    --storage-mount) CATEGORY="storage_mount"; shift ;;
+    --request-id) [ $# -ge 2 ] || { echo "已拒绝: --request-id 缺少参数" >&2; exit 1; }; CUSTOM_REQUEST_ID="$2"; shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+case "$CATEGORY" in
+  danger_command|host_exec|storage_mount) ;;
+  *) echo "已拒绝: 非法审批分类 ($CATEGORY)" >&2; exit 1 ;;
+esac
 CMD="$*"
-# force=1 bypasses this local cleanup shortcut and is always validated by the service.
-if [ "$FORCE" != 1 ] && is_safe_cleanup "$CMD"; then exit 0; fi
+# force=1 or privileged categories bypass this local cleanup shortcut and are always validated by the service.
+if [ "$CATEGORY" = "danger_command" ] && [ "$FORCE" != 1 ] && is_safe_cleanup "$CMD"; then exit 0; fi
 
 TOKEN=$(cat /root/.dsh/.bridge_token 2>/dev/null)
 if [ -z "$TOKEN" ]; then echo "已拒绝: $CMD（缺少手机确认鉴权令牌）" >&2; exit 1; fi
 # UUID is immutable throughout this confirmation, including idempotent submit retries.
-REQUEST_ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr 'A-F' 'a-f')
-case "$REQUEST_ID" in *-*) ;; *) REQUEST_ID="$(date +%s%N)-$$-${RANDOM}${RANDOM}" ;; esac
+if [ -n "$CUSTOM_REQUEST_ID" ]; then
+  REQUEST_ID="$CUSTOM_REQUEST_ID"
+else
+  REQUEST_ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr 'A-F' 'a-f')
+  case "$REQUEST_ID" in *-*) ;; *) REQUEST_ID="$(date +%s%N)-$$-${RANDOM}${RANDOM}" ;; esac
+fi
 ROOT_SESSION_ID=${DSH_APPROVAL_ROOT_SESSION_ID:-}
 SESSION_ID=${DSH_SESSION_ID:-}
 CONVERSATION_TITLE=${DSH_APPROVAL_CONVERSATION_TITLE:-}
 AGENT_TITLE=${DSH_APPROVAL_AGENT_TITLE:-}
+if [ "$CATEGORY" != "danger_command" ]; then
+  if [ -z "$ROOT_SESSION_ID" ] || [ -z "$SESSION_ID" ]; then
+    echo "已拒绝: $CMD（特权请求缺少有效会话标识，已默认拒绝）" >&2
+    exit 1
+  fi
+fi
 
 # Each call is a short HTTP transaction. All implementations URL encode every field.
 approval_http() {
@@ -391,7 +415,7 @@ approval_cancel() {
 }
 trap 'approval_cancel; exit 1' INT TERM HUP
 
-SUBMIT_FIELDS=("request_id=$REQUEST_ID" "cmd=$CMD" "force=$FORCE" "root_session_id=$ROOT_SESSION_ID" "session_id=$SESSION_ID" "conversation_title=$CONVERSATION_TITLE" "agent_title=$AGENT_TITLE")
+SUBMIT_FIELDS=("request_id=$REQUEST_ID" "cmd=$CMD" "force=$FORCE" "category=$CATEGORY" "root_session_id=$ROOT_SESSION_ID" "session_id=$SESSION_ID" "conversation_title=$CONVERSATION_TITLE" "agent_title=$AGENT_TITLE")
 ACCEPTED=0
 RESULT=
 # Same ID and byte-for-byte payload on retries; never switch ports or mint a replacement ID.
@@ -561,6 +585,9 @@ adb() {
   if __dsha_adb_danger "$@"; then /root/dsh-confirm.sh "adb $*" || return 1; fi
   # The PATH wrapper performs the same check; call the real binary only once.
   if [ -x /root/.dsh-real/adb ]; then /root/.dsh-real/adb "$@"; else command adb "$@"; fi
+}
+nsenter() {
+  /root/dsh-bin/nsenter "$@"
 }
 # Lex only redirection operands, never eval the command. Quoted text containing '>'
 # is data. >, >| and &> overwrite; >> appends and >& duplicates descriptors.
@@ -732,9 +759,11 @@ for p in "${PATHS[@]}"; do
   ABS_P="${ABS_P%/}"
   [ -z "$ABS_P" ] && ABS_P="/"
 
-  # 检测是否为根目录、系统根或海量 FUSE 用户数据目录
+  # 检测是否为根目录、系统根或海量 FUSE 用户数据目录（含动态共享存储挂载点与别名）
   if [ "$ABS_P" = "/" ] || \
      [ "$ABS_P" = "/sdcard" ] || \
+     [ "$ABS_P" = "/mnt/手机存储" ] || \
+     [ "$ABS_P" = "/mnt/sdcard" ] || \
      [ "$ABS_P" = "/storage" ] || \
      [ "$ABS_P" = "/storage/emulated" ] || \
      [ "$ABS_P" = "/storage/emulated/0" ] || \
@@ -753,8 +782,8 @@ source /root/dsh-guard-policy.sh
 if [ "$IS_DANGEROUS" = 1 ] && __dsha_guard_active; then
   cat >&2 << 'EOF'
 [POLICY_BLOCKED] 移动端功耗与性能安全拦截：
-检测到试图对 Android 根目录或 /sdcard 全盘执行无限制递归 find 扫描！
-原因：手机端 /sdcard 挂载于 FUSE 用户态文件系统，扫描数百 GB 海量文件会导致 CPU 持续满载、发热严重并引起整机系统卡死。
+检测到试图对 Android 根目录、/sdcard 或 /mnt/手机存储（含 /mnt/sdcard）全盘执行无限制递归 find 扫描！
+原因：手机端共享存储挂载于 FUSE 用户态文件系统，扫描数百 GB 海量文件会导致 CPU 持续满载、发热严重并引起整机系统卡死。
 
 解决方案（请选择以下安全方式）：
   1. 优先使用 DSH 内置原生工具：glob（找文件）或 grep（搜内容，带 include 过滤）；
@@ -819,14 +848,158 @@ exec "$REAL" "$@"
 ADB_WRAPPER_EOF
 chmod 755 "$DSH_BIN/adb"
 
-# 宿主 Android 命令穿透直通包装（利用 nsenter 映射宿主 /system/bin 命令）
+# 容器内 nsenter 独立审批守卫（仅作用于 Chroot 容器内，绝不改动宿主 nsenter 或宿主 Root 权限）
+mkdir -p "$ROOTFS/root/.dsh-real" 2>/dev/null || true
+if [ -f "$ROOTFS/usr/bin/nsenter" ] && ! grep -q "DSHA-NSENTER-GUARD" "$ROOTFS/usr/bin/nsenter" 2>/dev/null; then
+    cp -af "$ROOTFS/usr/bin/nsenter" "$ROOTFS/root/.dsh-real/nsenter" 2>/dev/null || true
+    chmod 755 "$ROOTFS/root/.dsh-real/nsenter" 2>/dev/null || true
+fi
+cat << 'NSENTER_WRAPPER_EOF' > "$DSH_BIN/nsenter"
+#!/bin/bash
+# DSHA-NSENTER-GUARD: 容器内 nsenter 独立审批包装器（独立于普通危险命令开关）
+REAL="/root/.dsh-real/nsenter"
+if [ ! -x "$REAL" ]; then
+  if [ -x /usr/bin/nsenter ] && ! grep -q "DSHA-NSENTER-GUARD" /usr/bin/nsenter 2>/dev/null; then
+    REAL="/usr/bin/nsenter"
+  else
+    echo "找不到容器真实 nsenter 二进制" >&2
+    exit 127
+  fi
+fi
+if [ "${DSH_SHELL:-0}" = 1 ]; then
+  /root/dsh-confirm.sh --category host_exec "nsenter $*" || exit 1
+fi
+exec "$REAL" "$@"
+NSENTER_WRAPPER_EOF
+chmod 755 "$DSH_BIN/nsenter"
+if [ -x "$ROOTFS/root/.dsh-real/nsenter" ]; then
+    cp -f "$DSH_BIN/nsenter" "$ROOTFS/usr/bin/nsenter" 2>/dev/null || true
+    chmod 755 "$ROOTFS/usr/bin/nsenter" 2>/dev/null || true
+fi
+
+# 宿主 Android 命令穿透包装（统一走容器宿主操作 host_exec 独立审批，绝不绕过 nsenter 审批）
 for HCMD in am pm cmd input screencap dumpsys getprop logcat; do
 cat << HCMD_EOF > "$DSH_BIN/$HCMD"
 #!/bin/bash
-exec /usr/bin/nsenter -t 1 -m /system/bin/$HCMD "\$@"
+REAL_NSENTER="/root/.dsh-real/nsenter"
+if [ ! -x "\$REAL_NSENTER" ]; then
+  REAL_NSENTER="/usr/bin/nsenter"
+fi
+if [ "\${DSH_SHELL:-0}" = 1 ]; then
+  /root/dsh-confirm.sh --category host_exec "$HCMD \$*" || exit 1
+fi
+exec "\$REAL_NSENTER" -t 1 -m /system/bin/$HCMD "\$@"
 HCMD_EOF
 chmod 755 "$DSH_BIN/$HCMD"
 done
+
+# 容器内共享存储按需挂载助手：状态查询 / 独立审批申请 / 临时解挂（经 3095 桥 + storage-guard.sh）
+cat << 'STORAGE_CLI_EOF' > "$DSH_BIN/dsha-storage"
+#!/bin/bash
+# 用法：
+#   dsha-storage status              查询当前共享存储真实挂载状态与剩余时间
+#   dsha-storage mount [说明原因]    按需申请完整手机共享存储（/mnt/手机存储，单次10分钟）
+#   dsha-storage release             提前解除当前临时挂载（不影响用户手动全局开关）
+set -u
+
+TOKEN=$(cat /root/.dsh/.bridge_token 2>/dev/null || true)
+if [ -z "$TOKEN" ]; then
+  echo "缺少 3095 桥鉴权令牌 (/root/.dsh/.bridge_token)" >&2
+  exit 1
+fi
+
+bridge_get() {
+  local endpoint="$1"; shift
+  if command -v curl >/dev/null 2>&1; then
+    local args=() pair
+    while [ $# -gt 0 ]; do pair="$1"; args+=(--data-urlencode "$pair"); shift; done
+    curl -sS --max-time 15 -G "http://127.0.0.1:3095$endpoint" "${args[@]}" -H "X-Token: $TOKEN" 2>/dev/null
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import sys, urllib.parse, urllib.request
+endpoint, token = sys.argv[1], sys.argv[2]
+params = dict(item.split("=", 1) for item in sys.argv[3:])
+qs = ("?" + urllib.parse.urlencode(params)) if params else ""
+req = urllib.request.Request("http://127.0.0.1:3095" + endpoint + qs, headers={"X-Token": token})
+with urllib.request.urlopen(req, timeout=15) as r:
+    sys.stdout.write(r.read().decode("utf-8", "replace"))
+' "$endpoint" "$TOKEN" "$@" 2>/dev/null
+  else
+    node -e '
+const http = require("http"); const [endpoint, token, ...items] = process.argv.slice(1);
+const params = new URLSearchParams(); for (const item of items) { const i=item.indexOf("="); params.append(item.slice(0,i), item.slice(i+1)); }
+const qs = params.toString() ? "?" + params.toString() : "";
+const req=http.request({hostname:"127.0.0.1",port:3095,path:endpoint+qs,headers:{"X-Token":token},timeout:15000},res=>{let b="";res.on("data",x=>b+=x);res.on("end",()=>process.stdout.write(b));});
+req.on("error",()=>{}); req.end();
+' "$endpoint" "$TOKEN" "$@" 2>/dev/null
+  fi
+}
+
+extract_result() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d.get("result",""))' 2>/dev/null
+  else
+    node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(0,"utf8")); console.log(d.result||"");' 2>/dev/null
+  fi
+}
+
+ACTION="${1:-status}"
+shift 2>/dev/null || true
+
+case "$ACTION" in
+  status)
+    RESP=$(bridge_get /app/storage/status)
+    [ -n "$RESP" ] || { echo "无法连接 3095 设备桥" >&2; exit 1; }
+    printf '%s' "$RESP" | extract_result
+    ;;
+  mount)
+    ROOT_SESSION_ID=${DSH_APPROVAL_ROOT_SESSION_ID:-}
+    SESSION_ID=${DSH_SESSION_ID:-}
+    if [ -z "$ROOT_SESSION_ID" ] || [ -z "$SESSION_ID" ]; then
+      echo "已拒绝: 共享存储挂载申请缺少有效会话标识（DSH_APPROVAL_ROOT_SESSION_ID / DSH_SESSION_ID）" >&2
+      exit 1
+    fi
+    STATUS_TEXT=$(bridge_get /app/storage/status | extract_result)
+    if printf '%s\n' "$STATUS_TEXT" | grep -q '^STATE=GLOBAL$' && printf '%s\n' "$STATUS_TEXT" | grep -q '^MOUNTED=1$'; then
+      printf '%s\n' "$STATUS_TEXT"
+      exit 0
+    fi
+    REASON="$*"
+    REQUEST_ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr 'A-F' 'a-f')
+    case "$REQUEST_ID" in *-*) ;; *) REQUEST_ID="$(date +%s%N)-$$-${RANDOM}${RANDOM}" ;; esac
+    DESC="挂载完整手机共享存储 /mnt/手机存储"
+    [ -n "$REASON" ] && DESC="$DESC（原因：$REASON）"
+    /root/dsh-confirm.sh --category storage_mount --request-id "$REQUEST_ID" "$DESC" || exit 1
+    EXEC_RESP=$(bridge_get /app/storage/execute \
+      "request_id=$REQUEST_ID" \
+      "root_session_id=$ROOT_SESSION_ID" \
+      "session_id=$SESSION_ID")
+    [ -n "$EXEC_RESP" ] || { echo "共享存储挂载执行失败：3095 桥无响应" >&2; exit 1; }
+    EXEC_TEXT=$(printf '%s' "$EXEC_RESP" | extract_result)
+    printf '%s\n' "$EXEC_TEXT"
+    if printf '%s\n' "$EXEC_TEXT" | grep -q '^MOUNTED=1$'; then
+      exit 0
+    fi
+    exit 1
+    ;;
+  release)
+    ROOT_SESSION_ID=${DSH_APPROVAL_ROOT_SESSION_ID:-}
+    SESSION_ID=${DSH_SESSION_ID:-}
+    if [ -z "$ROOT_SESSION_ID" ] || [ -z "$SESSION_ID" ]; then
+      echo "已拒绝: 缺少有效会话标识" >&2
+      exit 1
+    fi
+    RESP=$(bridge_get /app/storage/release "root_session_id=$ROOT_SESSION_ID" "session_id=$SESSION_ID")
+    [ -n "$RESP" ] || { echo "无法连接 3095 设备桥" >&2; exit 1; }
+    printf '%s' "$RESP" | extract_result
+    ;;
+  *)
+    echo "Usage: $0 {status|mount [reason]|release}" >&2
+    exit 1
+    ;;
+esac
+STORAGE_CLI_EOF
+chmod 755 "$DSH_BIN/dsha-storage"
 
 # pnpm 安全包装器（多工作区白名单放行，非工作区禁止 build / run build）
 cat << 'PNPM_EOF' > "$DSH_BIN/pnpm"

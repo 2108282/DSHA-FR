@@ -206,6 +206,9 @@ mkdir -p "$ROOTFS_DIR/root/.dsh"
 mkdir -p "$ROOTFS_DIR/root/.agents/skills" 2>/dev/null || true
 chmod 777 "$ROOTFS_DIR/root/.dsh" 2>/dev/null || true
 mkdir -p "$ROOTFS_DIR/sdcard/Download/DSHA/工作区" 2>/dev/null || true
+mkdir -p "$ROOTFS_DIR/storage/emulated/0/Download/DSHA" 2>/dev/null || true
+mkdir -p "$ROOTFS_DIR/mnt/手机存储" 2>/dev/null || true
+ln -sfn /mnt/手机存储 "$ROOTFS_DIR/mnt/sdcard" 2>/dev/null || true
 rm -f "$ROOTFS_DIR/root/内部存储" 2>/dev/null || true
 ln -sf /sdcard/Download/DSHA "$ROOTFS_DIR/root/内部存储" 2>/dev/null || true
 

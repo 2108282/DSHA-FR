@@ -339,7 +339,7 @@ timeout() { shift; "$@"; }
             expected.update(str(p.relative_to(project / "lite-update")) for p in
                             smooth_payload.rglob("*") if p.is_file() and p.name != ".gitkeep")
             self.assertEqual(expected, files)
-            self.assertEqual(7, len([name for name in files if name.startswith("scripts/")]))
+            self.assertEqual(8, len([name for name in files if name.startswith("scripts/")]))
             self.assertFalse(any(name.startswith("patches/") or name == "rootfs.tar.gz" for name in files))
             metadata = archive.read("module.prop").decode().splitlines()
             self.assertIn("version=0.3.0-rc.1-u2", metadata)
@@ -474,13 +474,13 @@ timeout() { shift; "$@"; }
         data = self.root / "data"
         (data / "rootfs/usr").mkdir(parents=True)
         (data / "scripts").mkdir()
-        for name in ("start.sh", "stop.sh", "status.sh", "lan-proxy.sh"):
+        for name in ("start.sh", "stop.sh", "status.sh", "term.sh", "idle-freezer.sh", "storage-guard.sh", "lan-proxy.sh"):
             (data / "scripts" / name).write_text("old paired protocol")
         output = self.install_lite(package, data, apply_scripts=True, apply_container=False)
         self.assertIn("跨层协同更新需要两步都确认", output)
-        for name in ("start.sh", "stop.sh", "status.sh", "lan-proxy.sh"):
+        for name in ("start.sh", "stop.sh", "status.sh", "term.sh", "idle-freezer.sh", "storage-guard.sh", "lan-proxy.sh"):
             self.assertEqual("old paired protocol", (data / "scripts" / name).read_text())
-        for name in ("term.sh", "idle-freezer.sh", "block-guard.sh"):
+        for name in ("block-guard.sh",):
             self.assertEqual((project / "magisk-module/scripts" / name).read_bytes(), (data / "scripts" / name).read_bytes())
 
     def test_lite_confirm_updates_all_base_scripts_without_container_patch(self):

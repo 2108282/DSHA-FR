@@ -55,9 +55,20 @@ clean_umount "/dev/block"
 rm -f "$RUN_DIR/block_guard_state" 2>/dev/null || true
 rm -f "/data/data/com.dsha.fr/files/.block_guard_disabled" 2>/dev/null || true
 
-# 3. 仅在显式传入 --umount 时卸载内核挂载点（普通停止服务绝不卸载挂载，保证其他操作与环境稳定）
+STORAGE_GUARD="/data/adb/dsha/scripts/storage-guard.sh"
+[ -f "$STORAGE_GUARD" ] || STORAGE_GUARD="$(cd "$(dirname "$0")" && pwd)/storage-guard.sh"
+
+# 3. 共享存储回收与可选完整卸载：
+# - 普通停止：仅回收临时完整共享存储挂载，保留用户全局开关挂载及基础挂载点；
+# - 显式传入 --umount：卸载全部共享存储与内核挂载点。
 if [ "$1" = "--umount" ]; then
+    if [ -f "$STORAGE_GUARD" ]; then
+        sh "$STORAGE_GUARD" umount-all >/dev/null 2>&1 || true
+    fi
     clean_umount "$ROOTFS/usr/share/fonts/android"
+    clean_umount "$ROOTFS/mnt/手机存储"
+    clean_umount "$ROOTFS/storage/emulated/0/Download/DSHA"
+    clean_umount "$ROOTFS/sdcard/Download/DSHA"
     clean_umount "$ROOTFS/storage/emulated/0"
     clean_umount "$ROOTFS/sdcard"
     clean_umount "$ROOTFS/dev/block"
@@ -66,6 +77,10 @@ if [ "$1" = "--umount" ]; then
     clean_umount "$ROOTFS/dev"
     clean_umount "$ROOTFS/proc"
     clean_umount "$ROOTFS/sys"
+else
+    if [ -f "$STORAGE_GUARD" ]; then
+        sh "$STORAGE_GUARD" freeze-prep >/dev/null 2>&1 || true
+    fi
 fi
 
 # 动态同步 KernelSU / Magisk 模块描述状态

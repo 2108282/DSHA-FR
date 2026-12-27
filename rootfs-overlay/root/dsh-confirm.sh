@@ -31,20 +31,47 @@ is_safe_cleanup() {
 }
 
 FORCE=0
-case "${1:-}" in --force) FORCE=1; shift ;; --guard) FORCE=2; shift ;; esac
+CATEGORY="danger_command"
+CUSTOM_REQUEST_ID=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) FORCE=1; shift ;;
+    --guard) FORCE=2; shift ;;
+    --category) [ $# -ge 2 ] || { echo "已拒绝: --category 缺少参数" >&2; exit 1; }; CATEGORY="$2"; shift 2 ;;
+    --host-exec) CATEGORY="host_exec"; shift ;;
+    --storage-mount) CATEGORY="storage_mount"; shift ;;
+    --request-id) [ $# -ge 2 ] || { echo "已拒绝: --request-id 缺少参数" >&2; exit 1; }; CUSTOM_REQUEST_ID="$2"; shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+case "$CATEGORY" in
+  danger_command|host_exec|storage_mount) ;;
+  *) echo "已拒绝: 非法审批分类 ($CATEGORY)" >&2; exit 1 ;;
+esac
 CMD="$*"
-# force=1 bypasses this local cleanup shortcut and is always validated by the service.
-if [ "$FORCE" != 1 ] && is_safe_cleanup "$CMD"; then exit 0; fi
+# force=1 or privileged categories bypass this local cleanup shortcut and are always validated by the service.
+if [ "$CATEGORY" = "danger_command" ] && [ "$FORCE" != 1 ] && is_safe_cleanup "$CMD"; then exit 0; fi
 
 TOKEN=$(cat /root/.dsh/.bridge_token 2>/dev/null)
 if [ -z "$TOKEN" ]; then echo "已拒绝: $CMD（缺少手机确认鉴权令牌）" >&2; exit 1; fi
 # UUID is immutable throughout this confirmation, including idempotent submit retries.
-REQUEST_ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr 'A-F' 'a-f')
-case "$REQUEST_ID" in *-*) ;; *) REQUEST_ID="$(date +%s%N)-$$-${RANDOM}${RANDOM}" ;; esac
+if [ -n "$CUSTOM_REQUEST_ID" ]; then
+  REQUEST_ID="$CUSTOM_REQUEST_ID"
+else
+  REQUEST_ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr 'A-F' 'a-f')
+  case "$REQUEST_ID" in *-*) ;; *) REQUEST_ID="$(date +%s%N)-$$-${RANDOM}${RANDOM}" ;; esac
+fi
 ROOT_SESSION_ID=${DSH_APPROVAL_ROOT_SESSION_ID:-}
 SESSION_ID=${DSH_SESSION_ID:-}
 CONVERSATION_TITLE=${DSH_APPROVAL_CONVERSATION_TITLE:-}
 AGENT_TITLE=${DSH_APPROVAL_AGENT_TITLE:-}
+if [ "$CATEGORY" != "danger_command" ]; then
+  if [ -z "$ROOT_SESSION_ID" ] || [ -z "$SESSION_ID" ]; then
+    echo "已拒绝: $CMD（特权请求缺少有效会话标识，已默认拒绝）" >&2
+    exit 1
+  fi
+fi
 
 # Each call is a short HTTP transaction. All implementations URL encode every field.
 approval_http() {
@@ -102,7 +129,7 @@ approval_cancel() {
 }
 trap 'approval_cancel; exit 1' INT TERM HUP
 
-SUBMIT_FIELDS=("request_id=$REQUEST_ID" "cmd=$CMD" "force=$FORCE" "root_session_id=$ROOT_SESSION_ID" "session_id=$SESSION_ID" "conversation_title=$CONVERSATION_TITLE" "agent_title=$AGENT_TITLE")
+SUBMIT_FIELDS=("request_id=$REQUEST_ID" "cmd=$CMD" "force=$FORCE" "category=$CATEGORY" "root_session_id=$ROOT_SESSION_ID" "session_id=$SESSION_ID" "conversation_title=$CONVERSATION_TITLE" "agent_title=$AGENT_TITLE")
 ACCEPTED=0
 RESULT=
 # Same ID and byte-for-byte payload on retries; never switch ports or mint a replacement ID.

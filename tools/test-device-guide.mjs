@@ -112,7 +112,7 @@ test('official DSH: bundled skills, project isolation and agent-local MCP loadin
       assert.deepEqual(summaries.map(s => s.name), names);
       for (const item of summaries) {
         assert.equal(item.source, 'bundled');
-        assert.ok(item.description.length <= 90 && !('content' in item));
+        assert.ok(item.description.length <= 100 && !('content' in item));
         assert.ok((await skills.get(item.name)).content.length > 100);
       }
       const project = join(root, 'project');

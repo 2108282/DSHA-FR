@@ -11,4 +11,7 @@ rootfs-overlay/root/dsha-device-shell-guide/skills/dsha-device/SKILL.md
 scripts/start.sh
 scripts/stop.sh
 scripts/status.sh
+scripts/term.sh
+scripts/idle-freezer.sh
+scripts/storage-guard.sh
 scripts/lan-proxy.sh

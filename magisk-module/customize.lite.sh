@@ -137,7 +137,7 @@ if [ "$APPLY_ROOTFS" = "1" ]; then
 fi
 if [ "$APPLY_SCRIPTS" = "1" ]; then
     mkdir -p "$SCRIPTS_DIR"
-    for base_script in start.sh stop.sh status.sh term.sh lan-proxy.sh idle-freezer.sh block-guard.sh; do
+    for base_script in start.sh stop.sh status.sh term.sh lan-proxy.sh idle-freezer.sh block-guard.sh storage-guard.sh; do
         if skip_coordinated "scripts/$base_script"; then
             ui_print "  保留协同文件: $base_script"
             continue

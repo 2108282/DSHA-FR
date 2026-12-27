@@ -30,6 +30,9 @@ adb() {
   # The PATH wrapper performs the same check; call the real binary only once.
   if [ -x /root/.dsh-real/adb ]; then /root/.dsh-real/adb "$@"; else command adb "$@"; fi
 }
+nsenter() {
+  /root/dsh-bin/nsenter "$@"
+}
 # Lex only redirection operands, never eval the command. Quoted text containing '>'
 # is data. >, >| and &> overwrite; >> appends and >& duplicates descriptors.
 # Simple $var/${var} operands are resolved with indirect expansion, never eval.

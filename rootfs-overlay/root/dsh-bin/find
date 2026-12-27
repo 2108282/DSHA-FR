@@ -46,9 +46,11 @@ for p in "${PATHS[@]}"; do
   ABS_P="${ABS_P%/}"
   [ -z "$ABS_P" ] && ABS_P="/"
 
-  # 检测是否为根目录、系统根或海量 FUSE 用户数据目录
+  # 检测是否为根目录、系统根或海量 FUSE 用户数据目录（含动态共享存储挂载点与别名）
   if [ "$ABS_P" = "/" ] || \
      [ "$ABS_P" = "/sdcard" ] || \
+     [ "$ABS_P" = "/mnt/手机存储" ] || \
+     [ "$ABS_P" = "/mnt/sdcard" ] || \
      [ "$ABS_P" = "/storage" ] || \
      [ "$ABS_P" = "/storage/emulated" ] || \
      [ "$ABS_P" = "/storage/emulated/0" ] || \
@@ -67,8 +69,8 @@ source /root/dsh-guard-policy.sh
 if [ "$IS_DANGEROUS" = 1 ] && __dsha_guard_active; then
   cat >&2 << 'EOF'
 [POLICY_BLOCKED] 移动端功耗与性能安全拦截：
-检测到试图对 Android 根目录或 /sdcard 全盘执行无限制递归 find 扫描！
-原因：手机端 /sdcard 挂载于 FUSE 用户态文件系统，扫描数百 GB 海量文件会导致 CPU 持续满载、发热严重并引起整机系统卡死。
+检测到试图对 Android 根目录、/sdcard 或 /mnt/手机存储（含 /mnt/sdcard）全盘执行无限制递归 find 扫描！
+原因：手机端共享存储挂载于 FUSE 用户态文件系统，扫描数百 GB 海量文件会导致 CPU 持续满载、发热严重并引起整机系统卡死。
 
 解决方案（请选择以下安全方式）：
   1. 优先使用 DSH 内置原生工具：glob（找文件）或 grep（搜内容，带 include 过滤）；
