@@ -552,16 +552,18 @@ leave_control() {
 }
 
 start_daemon() {
-    local n=0 child
+    local n=0 child retries=${1:-15}
     is_daemon_alive && return 0
     [ -f "$ENABLED_FILE" ] && same_main && [ "$PROC_STATE" != T ] || return 1
     sh "$SCRIPT_PATH" daemon 9>&- </dev/null >/dev/null 2>&1 &
     child=$!
     # 只有子进程装好事件处理器后才会发布 PID；不把后台启动返回当作接管成功。
-    while [ "$n" -lt 15 ]; do
-        is_daemon_alive && [ "$DAEMON_PID" = "$child" ] && return 0
+    while :; do
+        [ -f "$FREEZER_PID_FILE" ] && is_daemon_alive && [ "$DAEMON_PID" = "$child" ] && return 0
+        [ "$n" -lt "$retries" ] || break
         sleep 0.05; n=$((n + 1))
     done
+    log_msg ERROR '等待冻结守护就绪超时 | code=daemon_timeout'
     return 1
 }
 
@@ -623,10 +625,12 @@ do_wake() {
     same_main || return 1
     if [ "$PROC_STATE" = T ] || [ -f "$CHILDREN" ] || [ -f "$STATE_FILE" ]; then
         thaw_process_tree "$MAIN_PID" || return 1
+        # 旧版也补建空清单：接管失败后重试不得再扫描并恢复用户后来暂停的作业。
+        [ -d "$GUARD" ] || mkdir -p "$GUARD" || return 1
+        : > "$CHILDREN" || return 1
         thawed=1
     fi
     wait_main running || return 1
-    clear_frozen
     publish "$RESUMED" "$MAIN_PID $MAIN_TICKS $(date +%s)" || return 1
     # 已运行也必须通知 Host 校准深睡后的时钟；旧版没有 Host 时不破坏显式唤醒。
     if [ "$mode" = scheduled ]; then
@@ -635,12 +639,15 @@ do_wake() {
         request_resume || true
     fi
     if [ -f "$ENABLED_FILE" ]; then
-        start_daemon && is_daemon_alive || return 1
+        # 唤醒允许守护冷启动等待 40 × 50ms；不延长短时屏幕广播的等待。
+        start_daemon 40 && is_daemon_alive || return 1
         kill -USR1 "$DAEMON_PID" 2>/dev/null || return 1
     elif [ "$mode" = scheduled ]; then
         return 1
     fi
     wait_main running || return 1
+    # 先确认守护接管和主进程实例，再提交解冻；失败时下次 wake 不能走运行中快路径。
+    clear_frozen || return 1
     if [ "$thawed" = 1 ]; then
         log_msg WAKE "核心已解冻 | code=wake | PID=$MAIN_PID | source=$mode"
         notify_core_state 1 '解冻恢复'

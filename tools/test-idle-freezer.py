@@ -79,8 +79,12 @@ release_wakelock() { record release; }
 acquire_wakelock() { record hold "$1"; [ "${FAIL_LOCK:-0}" != 1 ]; }
 notify_core_state() { record notify "$@"; }
 prepare_storage_for_freeze() { record storage; }
-start_daemon() { record start; [ "${FAIL_DAEMON:-0}" != 1 ]; }
-is_daemon_alive() { DAEMON_PID=88888; [ "${FAIL_DAEMON:-0}" != 1 ]; }
+if [ "$CHECK_DAEMON_START" = 1 ]; then
+    sh() { :; }  # Keep the real PID handshake, but never launch a daemon.
+else
+    start_daemon() { record start; [ "${FAIL_DAEMON:-0}" != 1 ]; }
+    is_daemon_alive() { DAEMON_PID=88888; [ "${FAIL_DAEMON:-0}" != 1 ]; }
+fi
 is_screen_on() { [ "${SCREEN_OFF:-0}" != 1 ]; }
 pgrep() {
     [ "$2" = 55555 ] || { [ -n "$NESTED" ] && { echo "$NESTED"; return 0; }; return 1; }

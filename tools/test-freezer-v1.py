@@ -277,6 +277,84 @@ class FreezerProtocol(FreezerFixture):
         self.assertEqual(self.stdout, 'OK: wake\nOK: wake\n')
         self.assertEqual(self.events.read_text(), '')
 
+    def test_manual_wake_waits_for_its_own_delayed_daemon(self):
+        self.run_shell('do_freeze_now')
+        self.process(88888, 'sh', 'S', f'sh {self.root}/fake-script daemon')
+        self.run_shell('''
+            polls=0
+            sleep() {
+                [ "$1" = 0.05 ] || exit 1
+                polls=$((polls + 1))
+                case "$polls" in
+                    1) echo 88888 > "$FREEZER_PID_FILE" ;;  # A stale daemon is not our child.
+                    24) ln -s 88888 "$RUN_DIR/proc/$!" && echo "$!" > "$FREEZER_PID_FILE" ;;
+                esac
+            }
+            do_wake wake && [ "$polls" = 24 ]
+        ''', CHECK_DAEMON_START='1')
+        self.assertEqual(self.stdout, 'OK: wake\n')
+        pid = (self.root / 'freezer.pid').read_text().strip()
+        self.assertIn(f'-USR1 {pid}', self.events.read_text().splitlines())
+        self.assertFalse((self.root / 'freezer.state').exists())
+        self.assertFalse((self.guard / 'children').exists())
+
+    def test_daemon_timeout_keeps_wake_retryable_after_thaw(self):
+        self.process(74001, 'bash', 'S', 'bash')
+        self.run_shell('do_freeze_now', WORKERS='74001')
+        self.run_shell('''
+            polls=0
+            sleep() { polls=$((polls + 1)); [ "$polls" -le 40 ] || exit 1; }
+            ! do_wake wake && [ "$polls" = 40 ]
+        ''', CHECK_DAEMON_START='1')
+        self.assertEqual(self.stdout, '')
+        self.assertIn('code=daemon_timeout', self.log.read_text())
+        self.assertIn(') S ', (self.proc / '55555/stat').read_text())
+        self.assertTrue((self.root / 'freezer.state').exists())
+        self.assertEqual((self.guard / 'children').read_text(), '')
+        self.assertNotIn('notify 1', self.events.read_text())
+        # A user pause after the original thaw must survive the retry.
+        child = self.proc / '74001/stat'
+        child.write_text(child.read_text().replace(') S ', ') T '))
+        # The daemon appeared late: retry must finish the handoff, not take the fast path.
+        self.run_shell('do_wake wake')
+        self.assertEqual(self.stdout, 'OK: wake\n')
+        self.assertIn(') T ', child.read_text())
+        actions = self.events.read_text().splitlines()
+        self.assertEqual(actions.count('-CONT 55555'), 1)
+        self.assertEqual(actions.count('-CONT 74001'), 1)
+        self.assertEqual(actions.count('-USR1 88888'), 1)
+        self.assertEqual(actions.count('notify 1 解冻恢复'), 1)
+        self.assertFalse((self.root / 'freezer.state').exists())
+        self.assertFalse((self.guard / 'children').exists())
+
+    def test_wake_does_not_commit_before_signal_and_main_recheck(self):
+        self.run_shell('do_freeze_now')
+        # Simulate a daemon exiting before USR1, then a changed main instance on retry.
+        self.run_shell('start_daemon() { kill() { return 1; }; }; ! do_wake wake')
+        self.assertEqual(self.stdout, '')
+        self.assertTrue((self.root / 'freezer.state').exists())
+        self.run_shell('start_daemon() { echo 55556 > "$PID_FILE"; }; ! do_wake wake')
+        self.assertEqual(self.stdout, '')
+        self.assertTrue((self.root / 'freezer.state').exists())
+        self.assertTrue((self.guard / 'children').exists())
+        self.assertNotIn('notify 1', self.events.read_text())
+
+    def test_legacy_wake_retries_without_rescanning_paused_jobs(self):
+        self.set_frozen()
+        (self.guard / 'state').unlink()
+        self.guard.rmdir()  # Pre-v1 freeze: only freezer.state is present.
+        self.process(74001, 'bash', 'T', 'bash')
+        self.run_shell('! do_wake wake', WORKERS='74001', FAIL_DAEMON='1')
+        self.assertEqual(self.stdout, '')
+        self.assertIn(') S ', (self.proc / '74001/stat').read_text())
+        self.process(74002, 'bash', 'T', 'bash')  # Paused by the user after thaw.
+        self.run_shell('do_wake wake', WORKERS='74001 74002')
+        self.assertEqual(self.stdout, 'OK: wake\n')
+        self.assertIn(') T ', (self.proc / '74002/stat').read_text())
+        self.assertNotIn('-CONT 74002', self.events.read_text())
+        self.assertFalse((self.root / 'freezer.state').exists())
+        self.assertFalse((self.guard / 'children').exists())
+
     def test_real_stopped_and_failed_resume_are_not_success(self):
         self.set_frozen()
         self.run_shell('! do_wake wake', FAIL_CONT='1')
