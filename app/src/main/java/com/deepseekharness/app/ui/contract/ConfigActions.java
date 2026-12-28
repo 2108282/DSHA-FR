@@ -20,4 +20,6 @@ public interface ConfigActions {
     void onDeleteFreezeLog();
     void onOpenFreezeLogLocation();
     void onOpenFreezeWhitelistLocation();
+    void onOpenExactAlarmSettings();
+    void onGrantExactAlarmWithRoot();
 }

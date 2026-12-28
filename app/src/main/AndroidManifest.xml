@@ -36,6 +36,10 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- 用户可撤销；缺权限时禁止为有计划的核心签发可冻结回执。 -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- 侧载自用包（非 Play 商店）：Android 13+ 安装即默认授予精确闹钟权限，同时保留 SCHEDULE_EXACT_ALARM 兼容 Android 12 与手动管理。 -->
+    <uses-permission
+        android:name="android.permission.USE_EXACT_ALARM"
+        tools:ignore="ExactAlarm" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />

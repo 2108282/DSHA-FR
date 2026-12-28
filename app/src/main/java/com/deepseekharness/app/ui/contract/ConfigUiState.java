@@ -20,6 +20,8 @@ public class ConfigUiState {
     public final String rootStatusText;
     public final int freezeStateCode;
     public final String freezeStatusText;
+    public final boolean exactAlarmGranted;
+    public final String exactAlarmStatusText;
 
     public ConfigUiState(String port, String taskset, boolean isConfirmShell,
                          boolean isStorageGlobalMount, String storageStatusText,
@@ -30,7 +32,8 @@ public class ConfigUiState {
                          String blockGuardStatusText,
                          String allFilesStatusText,
                          String a11yStatusText, String rootStatusText,
-                         int freezeStateCode, String freezeStatusText) {
+                         int freezeStateCode, String freezeStatusText,
+                         boolean exactAlarmGranted, String exactAlarmStatusText) {
         this.port = port;
         this.taskset = taskset;
         this.isConfirmShell = isConfirmShell;
@@ -50,5 +53,7 @@ public class ConfigUiState {
         this.rootStatusText = rootStatusText;
         this.freezeStateCode = freezeStateCode;
         this.freezeStatusText = freezeStatusText;
+        this.exactAlarmGranted = exactAlarmGranted;
+        this.exactAlarmStatusText = exactAlarmStatusText;
     }
 }

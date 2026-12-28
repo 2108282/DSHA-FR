@@ -28,6 +28,10 @@ public class MainActivity extends AppCompatActivity {
 
     public static volatile MainActivity current;
     private boolean requestingLocalNetwork;
+    private boolean pendingNotificationPrompt;
+    private boolean launchedPendingLink;
+    private boolean exactAlarmRootBusy;
+    private androidx.appcompat.app.AlertDialog exactAlarmDialog;
     private boolean topLevelSwipeEnabled = true;
     private int tabTransitionDirection = 0;
     private final androidx.activity.result.ActivityResultLauncher<String> localNetworkPermission =
@@ -89,9 +93,12 @@ public class MainActivity extends AppCompatActivity {
         }
 
         // Android 13+ (API 33+) 动态申请通知权限，避免重装后系统默认禁用导致通知与胶囊彻底哑火
+        boolean requestingNotifications = false;
         if (Build.VERSION.SDK_INT >= 33) {
             if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
                     != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestingNotifications = true;
+                pendingNotificationPrompt = true;
                 requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 101);
             }
         }
@@ -113,6 +120,7 @@ public class MainActivity extends AppCompatActivity {
             getSharedPreferences("dsha-install-link", MODE_PRIVATE).edit().remove("pending").apply();
             try {
                 com.deepseekharness.app.util.PluginInstallLink.parse(pendingLink);
+                launchedPendingLink = true;
                 startActivity(new Intent(this, PluginInstallActivity.class).setData(android.net.Uri.parse(pendingLink)));
             } catch (IllegalArgumentException ignored) { }
         }
@@ -234,6 +242,103 @@ public class MainActivity extends AppCompatActivity {
                 title.setText(R.string.nav_launch);
             }
         }
+
+        if (!launchedPendingLink && !requestingNotifications) {
+            getWindow().getDecorView().post(this::maybePromptExactAlarmOnStartup);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 101) {
+            pendingNotificationPrompt = false;
+            if (!launchedPendingLink) {
+                getWindow().getDecorView().post(this::maybePromptExactAlarmOnStartup);
+            }
+        }
+    }
+
+    private void markExactAlarmStartupPrompted() {
+        getSharedPreferences(com.deepseekharness.app.util.Constants.PREFS, MODE_PRIVATE)
+                .edit()
+                .putBoolean(com.deepseekharness.app.core.ExactAlarmPolicy.PREF_STARTUP_PROMPTED, true)
+                .apply();
+    }
+
+    private void maybePromptExactAlarmOnStartup() {
+        if (isFinishing() || isDestroyed() || pendingNotificationPrompt
+                || launchedPendingLink || exactAlarmDialog != null) return;
+        if (!getLifecycle().getCurrentState().isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return;
+        ConfigStore config = new ConfigStore(this);
+        android.content.SharedPreferences prefs = getSharedPreferences(com.deepseekharness.app.util.Constants.PREFS, MODE_PRIVATE);
+        boolean granted = com.deepseekharness.app.core.ExactAlarmPermission.isGranted(this);
+        if (granted) {
+            if (!prefs.getBoolean(com.deepseekharness.app.core.ExactAlarmPolicy.PREF_STARTUP_PROMPTED, false)) {
+                markExactAlarmStartupPrompted();
+            }
+            return;
+        }
+        boolean alreadyPrompted = prefs.getBoolean(com.deepseekharness.app.core.ExactAlarmPolicy.PREF_STARTUP_PROMPTED, false);
+        if (!com.deepseekharness.app.core.ExactAlarmPolicy.shouldPromptOnStartup(config.isWelcomed(), false, alreadyPrompted)) {
+            return;
+        }
+
+        View root = getLayoutInflater().inflate(R.layout.dialog_exact_alarm_permission, null);
+        android.widget.Button btnSettings = root.findViewById(R.id.exact_alarm_dialog_settings);
+        android.widget.Button btnRoot = root.findViewById(R.id.exact_alarm_dialog_root);
+        android.widget.Button btnLater = root.findViewById(R.id.exact_alarm_dialog_later);
+        androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(this).setView(root).create();
+        exactAlarmDialog = dialog;
+
+        btnSettings.setOnClickListener(v -> {
+            com.deepseekharness.app.core.ExactAlarmPermission.OpenResult openRes =
+                    com.deepseekharness.app.core.ExactAlarmPermission.openSettings(MainActivity.this);
+            String hint = com.deepseekharness.app.core.ExactAlarmPermission.openSettingsHint(openRes);
+            if (!hint.isEmpty()) {
+                com.deepseekharness.app.util.ToastHelper.show(MainActivity.this, hint, android.widget.Toast.LENGTH_LONG);
+            }
+        });
+        btnRoot.setOnClickListener(v -> {
+            if (exactAlarmRootBusy) return;
+            exactAlarmRootBusy = true;
+            dialog.setCancelable(false);
+            dialog.setCanceledOnTouchOutside(false);
+            btnSettings.setEnabled(false);
+            btnRoot.setEnabled(false);
+            btnLater.setEnabled(false);
+            btnRoot.setText("授权中…");
+            new Thread(() -> {
+                com.deepseekharness.app.core.ExactAlarmPermission.GrantResult result =
+                        com.deepseekharness.app.core.ExactAlarmPermission.grantWithRoot(getApplicationContext());
+                runOnUiThread(() -> {
+                    exactAlarmRootBusy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    com.deepseekharness.app.util.ToastHelper.show(MainActivity.this, result.message, android.widget.Toast.LENGTH_LONG);
+                    if (result.granted) {
+                        markExactAlarmStartupPrompted();
+                        dialog.dismiss();
+                    } else {
+                        dialog.setCancelable(true);
+                        dialog.setCanceledOnTouchOutside(true);
+                        btnSettings.setEnabled(true);
+                        btnRoot.setEnabled(true);
+                        btnLater.setEnabled(true);
+                        btnRoot.setText("Root 兜底授权");
+                    }
+                });
+            }, "startup-exact-alarm-root").start();
+        });
+        btnLater.setOnClickListener(v -> {
+            markExactAlarmStartupPrompted();
+            dialog.dismiss();
+        });
+        dialog.setOnCancelListener(ignored -> markExactAlarmStartupPrompted());
+        dialog.setOnDismissListener(ignored -> {
+            if (exactAlarmDialog == dialog) exactAlarmDialog = null;
+        });
+        MonetEngine.applyToViewTree(root, MonetEngine.resolveCurrentPalette(this));
+        dialog.show();
     }
 
     private void switchTab(int id) {
@@ -333,6 +438,13 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (exactAlarmDialog != null && exactAlarmDialog.isShowing()
+                && com.deepseekharness.app.core.ExactAlarmPermission.isGranted(this)) {
+            markExactAlarmStartupPrompted();
+            com.deepseekharness.app.FreezeAlarmReceiver.restoreAfterPermissionChange(this);
+            exactAlarmDialog.dismiss();
+            exactAlarmDialog = null;
+        }
         com.deepseekharness.app.HarnessService.checkAndSyncService(this);
         if (!isFinishing() && findViewById(R.id.bottom_nav) != null
                 && new ConfigStore(this).isLanMode()
@@ -343,6 +455,10 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        if (exactAlarmDialog != null) {
+            exactAlarmDialog.dismiss();
+            exactAlarmDialog = null;
+        }
         if (current == this) current = null;
         if (isFinishing()) {
             // 仅在 Activity 真正关闭退出时收掉 PTY 会话（防在容器里留孤儿 bash）

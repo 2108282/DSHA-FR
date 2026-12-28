@@ -17,6 +17,7 @@ import androidx.annotation.Nullable;
 import androidx.fragment.app.Fragment;
 
 import com.deepseekharness.app.R;
+import com.deepseekharness.app.core.ExactAlarmPolicy;
 import com.deepseekharness.app.core.FreezeLogTimeline;
 import com.deepseekharness.app.ui.contract.ConfigActions;
 import com.deepseekharness.app.ui.contract.ConfigPresenter;
@@ -59,9 +60,14 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
     private TextView freezeStatusText;
     private Button btnTestFreeze;
     private Button btnTestWake;
-    private Button btnViewFreezeLog;
+    private View exactAlarmDotView;
+    private TextView exactAlarmBadgeText;
+    private TextView exactAlarmStatusText;
+    private Button btnExactAlarmSettings;
+    private Button btnExactAlarmRoot;
+    private View btnViewFreezeLog;
     private androidx.appcompat.app.AlertDialog freezeLogDialog;
-    private Button btnFreezeWhitelist;
+    private View btnFreezeWhitelist;
     private androidx.appcompat.app.AlertDialog freezeActionDialog;
     private View freezeLogRoot;
     private Button freezeLogDelete;
@@ -198,6 +204,11 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         freezeStatusText = view.findViewById(R.id.config_freeze_status);
         btnTestFreeze = view.findViewById(R.id.config_btn_test_freeze);
         btnTestWake = view.findViewById(R.id.config_btn_test_wake);
+        exactAlarmDotView = view.findViewById(R.id.config_exact_alarm_dot);
+        exactAlarmBadgeText = view.findViewById(R.id.config_exact_alarm_badge);
+        exactAlarmStatusText = view.findViewById(R.id.config_exact_alarm_status);
+        btnExactAlarmSettings = view.findViewById(R.id.config_btn_exact_alarm_settings);
+        btnExactAlarmRoot = view.findViewById(R.id.config_btn_exact_alarm_root);
         btnViewFreezeLog = view.findViewById(R.id.config_btn_view_freeze_log);
         btnFreezeWhitelist = view.findViewById(R.id.config_btn_freeze_whitelist);
 
@@ -207,6 +218,8 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
 
         if (btnTestFreeze != null) btnTestFreeze.setOnClickListener(v -> actions.onTestFreeze());
         if (btnTestWake != null) btnTestWake.setOnClickListener(v -> actions.onTestWake());
+        if (btnExactAlarmSettings != null) btnExactAlarmSettings.setOnClickListener(v -> actions.onOpenExactAlarmSettings());
+        if (btnExactAlarmRoot != null) btnExactAlarmRoot.setOnClickListener(v -> actions.onGrantExactAlarmWithRoot());
         if (btnViewFreezeLog != null) btnViewFreezeLog.setOnClickListener(v -> actions.onViewFreezeLog());
         if (btnFreezeWhitelist != null) btnFreezeWhitelist.setOnClickListener(v -> actions.onOpenFreezeWhitelistLocation());
 
@@ -278,6 +291,11 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         freezeStatusText = null;
         btnTestFreeze = null;
         btnTestWake = null;
+        exactAlarmDotView = null;
+        exactAlarmBadgeText = null;
+        exactAlarmStatusText = null;
+        btnExactAlarmSettings = null;
+        btnExactAlarmRoot = null;
         btnViewFreezeLog = null;
         super.onDestroyView();
     }
@@ -357,6 +375,32 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
                 freezeDotView.setBackgroundResource(R.drawable.dot_inactive);
             }
         }
+
+        if (exactAlarmDotView != null) {
+            exactAlarmDotView.setBackgroundResource(state.exactAlarmGranted ? R.drawable.dot_active : R.drawable.dot_warn);
+        }
+        if (exactAlarmBadgeText != null) {
+            exactAlarmBadgeText.setText(ExactAlarmPolicy.badgeText(state.exactAlarmGranted));
+            int badgeBgColor = requireContext().getColor(state.exactAlarmGranted
+                    ? R.color.m3_success_container : R.color.m3_warning_container);
+            int badgeTextColor = requireContext().getColor(state.exactAlarmGranted
+                    ? R.color.m3_on_success_container : R.color.m3_on_warning_container);
+            android.graphics.drawable.GradientDrawable pill = new android.graphics.drawable.GradientDrawable();
+            pill.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+            pill.setCornerRadius(999f * getResources().getDisplayMetrics().density);
+            pill.setColor(badgeBgColor);
+            exactAlarmBadgeText.setBackground(pill);
+            exactAlarmBadgeText.setTextColor(badgeTextColor);
+        }
+        if (exactAlarmStatusText != null && state.exactAlarmStatusText != null) {
+            exactAlarmStatusText.setText(state.exactAlarmStatusText);
+        }
+        if (btnExactAlarmSettings != null) {
+            btnExactAlarmSettings.setText(ExactAlarmPolicy.settingsButtonText(state.exactAlarmGranted));
+        }
+        if (btnExactAlarmRoot != null) {
+            btnExactAlarmRoot.setVisibility(state.exactAlarmGranted ? View.GONE : View.VISIBLE);
+        }
     }
 
     @Override
@@ -366,8 +410,20 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
     }
 
     @Override
+    public void onExactAlarmBusy(boolean busy) {
+        if (btnExactAlarmSettings != null) btnExactAlarmSettings.setEnabled(!busy);
+        if (btnExactAlarmRoot != null) {
+            btnExactAlarmRoot.setEnabled(!busy);
+            btnExactAlarmRoot.setText(busy ? "授权中…" : "Root 兜底授权");
+        }
+    }
+
+    @Override
     public void onFreezeLogBusy(boolean busy) {
-        if (btnViewFreezeLog != null) btnViewFreezeLog.setEnabled(!busy);
+        if (btnViewFreezeLog != null) {
+            btnViewFreezeLog.setEnabled(!busy);
+            btnViewFreezeLog.setAlpha(busy ? 0.55f : 1f);
+        }
         if (freezeLogDelete != null) freezeLogDelete.setEnabled(!busy);
         if (freezeLogLocation != null) freezeLogLocation.setEnabled(!busy);
     }
@@ -476,7 +532,10 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
 
     @Override
     public void onFreezeWhitelistBusy(boolean busy) {
-        if (btnFreezeWhitelist != null) btnFreezeWhitelist.setEnabled(!busy);
+        if (btnFreezeWhitelist != null) {
+            btnFreezeWhitelist.setEnabled(!busy);
+            btnFreezeWhitelist.setAlpha(busy ? 0.55f : 1f);
+        }
     }
 
     @Override

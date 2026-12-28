@@ -117,6 +117,25 @@ public final class FreezeAlarmReceiver extends BroadcastReceiver {
     public static void disable(Context context) { setStopped(context, true); }
     public static void enable(Context context) { setStopped(context, false); }
 
+    /** 权限变化后（例如 Root 兜底授权完成）主动恢复已有定时唤醒计划，避免部分 ROM 延迟广播。 */
+    public static void restoreAfterPermissionChange(Context context) {
+        if (context == null) return;
+        new Thread(() -> {
+            try {
+                AndroidDevice device = new AndroidDevice(context.getApplicationContext());
+                FreezeAlarmPlan.Entry candidate;
+                synchronized (LOCK) {
+                    FreezeAlarmPlan plan = device.load();
+                    candidate = recovered ? plan.restore(true) : plan.recover(true);
+                    recovered = true;
+                }
+                if (candidate != null) dispatch(device, candidate);
+            } catch (IOException | RuntimeException e) {
+                Log.w("DSHA", "[PLAN] 权限变化后恢复静默唤醒失败");
+            }
+        }, "dsha-freeze-perm-restore").start();
+    }
+
     private static void setStopped(Context context, boolean stopped) {
         synchronized (LOCK) {
             try {

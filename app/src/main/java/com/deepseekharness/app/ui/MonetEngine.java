@@ -206,7 +206,9 @@ public final class MonetEngine {
         if (id == R.id.launch_start || id == R.id.btnActionConfirm || id == R.id.btnDialogConfirm
                 || id == R.id.sshDialogConfirm
                 || id == R.id.btnBackupConfirm || id == R.id.welcome_btn
-                || id == R.id.config_taskset_save || id == R.id.cred_copy_bridge_token
+                || id == R.id.config_taskset_save || id == R.id.config_btn_test_freeze
+                || id == R.id.config_btn_exact_alarm_root || id == R.id.exact_alarm_dialog_settings
+                || id == R.id.cred_copy_bridge_token
                 || id == R.id.cred_copy_auth_url || id == R.id.cred_copy_lan_addr || id == R.id.update_copy_cmd) {
             return true;
         }

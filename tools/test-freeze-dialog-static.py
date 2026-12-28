@@ -46,24 +46,35 @@ def main():
         assert button.get(ANDROID + 'layout_height') == 'wrap_content'
         assert button.get(ANDROID + 'minHeight') == '48dp'
 
-    # 配置页冻结区按钮：文案简洁、自适应高度、无硬编码 46dp。
+    # 配置页冻结区：20dp 发光状态点、主次分明的测试按钮、定时唤醒权限面板与轻量分组列表行。
     config = ET.parse(ROOT / 'res/layout/fragment_config.xml')
     config_nodes = {n.get(ANDROID + 'id'): n for n in config.iter()}
     assert '@+id/config_btn_clear_freeze_log' not in config_nodes
     assert '@+id/config_btn_freeze_whitelist' in config_nodes
+    assert config_nodes['@+id/config_freeze_dot'].get(ANDROID + 'layout_width') == '20dp'
+    assert config_nodes['@+id/config_freeze_dot'].get(ANDROID + 'layout_height') == '20dp'
+    assert config_nodes['@+id/config_exact_alarm_dot'].get(ANDROID + 'layout_width') == '20dp'
+    assert config_nodes['@+id/config_exact_alarm_dot'].get(ANDROID + 'layout_height') == '20dp'
     assert config_nodes['@+id/config_btn_test_freeze'].get(ANDROID + 'text') == '测试冻结'
     assert config_nodes['@+id/config_btn_test_wake'].get(ANDROID + 'text') == '测试解冻'
     for btn_id in (
         'config_btn_test_freeze',
         'config_btn_test_wake',
-        'config_btn_view_freeze_log',
-        'config_btn_freeze_whitelist',
+        'config_btn_exact_alarm_settings',
+        'config_btn_exact_alarm_root',
     ):
         btn = config_nodes['@+id/' + btn_id]
+        assert btn.tag == 'Button', btn_id
         assert btn.get(ANDROID + 'layout_height') == 'wrap_content', btn_id
-        assert btn.get(ANDROID + 'minHeight') == '48dp', btn_id
+        assert btn.get(ANDROID + 'minHeight') == '40dp', btn_id
         assert 'SIGSTOP' not in (btn.get(ANDROID + 'text') or '')
         assert 'SIGCONT' not in (btn.get(ANDROID + 'text') or '')
+    for row_id in ('config_btn_view_freeze_log', 'config_btn_freeze_whitelist'):
+        row = config_nodes['@+id/' + row_id]
+        assert row.tag == 'LinearLayout', row_id
+        assert row.get(ANDROID + 'clickable') == 'true', row_id
+        assert row.get(ANDROID + 'layout_height') == 'wrap_content', row_id
+        assert row.get(ANDROID + 'minHeight') == '52dp', row_id
 
     fragment = (ROOT / 'java/com/deepseekharness/app/ui/ConfigFragment.java').read_text()
     presenter = (ROOT / 'java/com/deepseekharness/app/ui/contract/ConfigPresenter.java').read_text()

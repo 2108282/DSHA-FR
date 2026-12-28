@@ -15,6 +15,8 @@ import android.widget.Toast;
 
 import com.deepseekharness.app.HttpShellService;
 import com.deepseekharness.app.core.ConfigStore;
+import com.deepseekharness.app.core.ExactAlarmPermission;
+import com.deepseekharness.app.core.ExactAlarmPolicy;
 import com.deepseekharness.app.core.GuardSettings;
 import com.deepseekharness.app.core.FreezeLogRepository;
 import com.deepseekharness.app.core.FreezeLogTimeline;
@@ -36,6 +38,7 @@ public class ConfigPresenter implements ConfigActions {
         void onOpenFreezeLocation(String path);
         default void onOpenFreezeLocation(String path, boolean exists) { onOpenFreezeLocation(path); }
         void onFreezeWhitelistBusy(boolean busy);
+        default void onExactAlarmBusy(boolean busy) { }
     }
 
     private final Activity activity;
@@ -56,6 +59,7 @@ public class ConfigPresenter implements ConfigActions {
     private boolean freezeLogBusy = false;
     private boolean freezeTestBusy = false;
     private boolean freezeWhitelistBusy = false;
+    private boolean exactAlarmBusy = false;
     private volatile boolean disposed = false;
     private final Runnable storagePollTask = () -> {
         if (!disposed) scanRealStorageStatus();
@@ -150,6 +154,8 @@ public class ConfigPresenter implements ConfigActions {
         String storageStatusText = buildStorageStatusText(storageGlobalMount);
         boolean showStorageReleaseButton = !storageGlobalMount
                 && ("TEMPORARY".equals(storageState) || "RELEASING".equals(storageState));
+        boolean exactAlarmGranted = ExactAlarmPermission.isGranted(context);
+        String exactAlarmStatusText = ExactAlarmPolicy.statusSummary(exactAlarmGranted);
 
         ConfigUiState state = new ConfigUiState(
                 port, taskset, confirmShell,
@@ -159,7 +165,8 @@ public class ConfigPresenter implements ConfigActions {
                 isBlockGuardActive, isBlockGuardGlobal,
                 blockGuardStatusText,
                 allFilesStatus, a11yStatus, currentRootStatus,
-                freezeCode, freezeStatusText
+                freezeCode, freezeStatusText,
+                exactAlarmGranted, exactAlarmStatusText
         );
         mainHandler.post(() -> {
             if (!disposed && !activity.isFinishing() && !activity.isDestroyed()) callback.onRender(state);
@@ -338,13 +345,7 @@ public class ConfigPresenter implements ConfigActions {
     @Override
     public void onToggleIdleFreeze(boolean enabled) {
         HarnessController.get(context).applyIdleFreeze(enabled);
-        boolean exact = false;
-        if (enabled) {
-            try {
-                android.app.AlarmManager alarms = context.getSystemService(android.app.AlarmManager.class);
-                exact = alarms != null && alarms.canScheduleExactAlarms();
-            } catch (RuntimeException ignored) { /* 无法确认权限时不承诺按计划唤醒。 */ }
-        }
+        boolean exact = enabled && ExactAlarmPermission.isGranted(context);
         if (!enabled) toast("已关闭休眠模式");
         else if (!exact) toast("已开启休眠。未获“闹钟和提醒”权限时，有自动化计划就保持运行");
         else toast("已开启休眠模式，息屏闲置 5 分钟、亮屏闲置 30 分钟后检查");
@@ -649,7 +650,36 @@ public class ConfigPresenter implements ConfigActions {
         }, "open-freeze-whitelist").start();
     }
 
+    @Override
+    public void onOpenExactAlarmSettings() {
+        if (disposed) return;
+        ExactAlarmPermission.OpenResult result = ExactAlarmPermission.openSettings(activity);
+        String hint = ExactAlarmPermission.openSettingsHint(result);
+        if (!hint.isEmpty()) toastLong(hint);
+    }
+
+    @Override
+    public void onGrantExactAlarmWithRoot() {
+        if (disposed || exactAlarmBusy) return;
+        exactAlarmBusy = true;
+        callback.onExactAlarmBusy(true);
+        new Thread(() -> {
+            ExactAlarmPermission.GrantResult result = ExactAlarmPermission.grantWithRoot(context);
+            mainHandler.post(() -> {
+                exactAlarmBusy = false;
+                if (disposed || activity.isFinishing() || activity.isDestroyed()) return;
+                callback.onExactAlarmBusy(false);
+                toastLong(result.message);
+                refreshState();
+            });
+        }, "grant-exact-alarm-root").start();
+    }
+
     private void toast(String msg) {
         com.deepseekharness.app.util.ToastHelper.show(context, msg);
+    }
+
+    private void toastLong(String msg) {
+        com.deepseekharness.app.util.ToastHelper.show(context, msg, android.widget.Toast.LENGTH_LONG);
     }
 }
