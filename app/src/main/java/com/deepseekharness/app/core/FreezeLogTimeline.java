@@ -2,6 +2,7 @@ package com.deepseekharness.app.core;
 
 import java.time.Instant;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -18,7 +19,9 @@ public final class FreezeLogTimeline {
     private static final Pattern IDLE = Pattern.compile("闲置 (\\d{1,9}) 秒，未满(?:阈值)? (\\d{1,9}) 秒");
     private static final Pattern FROZEN_IDLE = Pattern.compile("\\| idle=([0-9]{1,9})(?= |$)");
     private static final Pattern ALARM_DUE = Pattern.compile("\\| due=([0-9]{10,11})(?= |$)");
+    private static final Pattern PLAN_TRIGGER = Pattern.compile("\\| trigger=([0-9]{10,11})(?= |$)");
     private static final DateTimeFormatter LOCAL_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+    private static final DateTimeFormatter LOCAL_CLOCK = DateTimeFormatter.ofPattern("HH:mm");
 
     public final String raw;
     public final List<Entry> entries;
@@ -145,6 +148,21 @@ public final class FreezeLogTimeline {
             if (message.contains("| source=scheduled")) return "自动化任务即将开始";
             if (message.contains("| source=wake")) return "收到应用或代理的唤醒请求";
         }
+        if (action.equals("PLAN")) {
+            String times = formatPlanTimes(message);
+            switch (code) {
+                case "armed":
+                    return times.isEmpty() ? "已创建定时唤醒闹钟" : "已创建闹钟 · " + times;
+                case "restored":
+                    return times.isEmpty() ? "已恢复定时唤醒闹钟" : "已恢复闹钟 · " + times;
+                case "cancelled":
+                    return "已取消定时唤醒闹钟";
+                case "permission":
+                    return times.isEmpty() ? "缺少精确闹钟权限，未能创建闹钟" : "缺少精确闹钟权限，未能创建闹钟 · " + times;
+                case "failed":
+                    return times.isEmpty() ? "未能创建定时唤醒闹钟" : "未能创建定时唤醒闹钟 · " + times;
+            }
+        }
         if (action.equals("ALARM") && code.equals("scheduled")) {
             Matcher due = ALARM_DUE.matcher(message);
             if (due.find()) {
@@ -162,6 +180,24 @@ public final class FreezeLogTimeline {
             if (policy >= 0) return message.substring(policy + 2).trim();
         }
         return brief.isEmpty() ? "点按查看原文" : brief;
+    }
+
+    private static String formatPlanTimes(String message) {
+        ZoneId zone = ZoneId.systemDefault();
+        Matcher trigger = PLAN_TRIGGER.matcher(message);
+        Matcher due = ALARM_DUE.matcher(message);
+        ZonedDateTime triggerAt = trigger.find()
+                ? Instant.ofEpochSecond(Long.parseLong(trigger.group(1))).atZone(zone) : null;
+        ZonedDateTime dueAt = due.find()
+                ? Instant.ofEpochSecond(Long.parseLong(due.group(1))).atZone(zone) : null;
+        if (triggerAt != null && dueAt != null) {
+            String dueText = triggerAt.toLocalDate().equals(dueAt.toLocalDate())
+                    ? LOCAL_CLOCK.format(dueAt) : LOCAL_TIME.format(dueAt);
+            return "唤醒 " + LOCAL_TIME.format(triggerAt) + " · 任务 " + dueText;
+        }
+        if (dueAt != null) return "任务 " + LOCAL_TIME.format(dueAt);
+        if (triggerAt != null) return "唤醒 " + LOCAL_TIME.format(triggerAt);
+        return "";
     }
 
     private static String duration(String seconds) {

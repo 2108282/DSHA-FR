@@ -4,11 +4,16 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.concurrent.TimeUnit;
 
 /** 直接访问宿主冻结日志，核心休眠或未启动时也可使用。 */
 public final class FreezeLogRepository {
     private static final int MAX_LOG_BYTES = 64 * 1024;
+    private static final int MAX_PLAN_LINE_CHARS = 256;
+    private static final DateTimeFormatter LOG_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     public static final String PATH = "/data/adb/dsha/run/idle-freezer.log";
     public static final String FALLBACK_PATH = "/data/adb/dsha/rootfs/root/.dsh/idle-freezer.log";
     // 宿主 run 中可保留指向 rootfs 的日志软链接；只允许解析到这两个既定目标。
@@ -58,6 +63,98 @@ public final class FreezeLogRepository {
     static String deleteCommand() {
         // 删除解析后的日志本体，保留 run 中既有软链接；下一次 >> 会重新建立日志本体。
         return SELECT_LOG + "rm -f -- \"$LOG\"";
+    }
+
+    /** 构造脱敏单行 [PLAN] 冻结日志，不记录 token、任务正文或会话内容。 */
+    public static String formatPlanLine(String code, long triggerMs, long dueMs, long nowMs) {
+        if (code == null || nowMs <= 0L) return null;
+        long triggerSec = triggerMs > 0L ? triggerMs / 1000L : 0L;
+        long dueSec = dueMs > 0L ? dueMs / 1000L : 0L;
+        String detail;
+        switch (code) {
+            case "armed":
+                if (triggerSec <= 0L || dueSec <= 0L) return null;
+                detail = "已创建定时唤醒闹钟 | code=armed | trigger=" + triggerSec + " | due=" + dueSec;
+                break;
+            case "restored":
+                if (triggerSec <= 0L || dueSec <= 0L) return null;
+                detail = "已恢复定时唤醒闹钟 | code=restored | trigger=" + triggerSec + " | due=" + dueSec;
+                break;
+            case "cancelled":
+                detail = "已取消定时唤醒闹钟 | code=cancelled";
+                break;
+            case "permission":
+                detail = "未能创建定时唤醒闹钟：缺少精确闹钟权限 | code=permission"
+                        + (dueSec > 0L ? " | due=" + dueSec : "");
+                break;
+            case "failed":
+                detail = "未能创建定时唤醒闹钟 | code=failed"
+                        + (dueSec > 0L ? " | due=" + dueSec : "");
+                break;
+            default:
+                return null;
+        }
+        String ts = LOG_TIME.format(Instant.ofEpochMilli(nowMs).atZone(ZoneId.systemDefault()));
+        return "[" + ts + "] [PLAN] " + detail;
+    }
+
+    static String appendPlanCommand(String line) {
+        if (line == null || line.isEmpty() || line.length() > MAX_PLAN_LINE_CHARS
+                || line.indexOf('\n') >= 0 || line.indexOf('\r') >= 0 || line.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("非法的计划日志行");
+        }
+        String quoted = "'" + line.replace("'", "'\\''") + "'";
+        // 守护脚本在 512KB 处裁剪；APK 仅设 640KB 兜底上限，避免同阈值竞态裁剪。
+        return "umask 077; " + SELECT_LOG
+                + "[ -d \"${LOG%/*}\" ] || exit 1; "
+                + "printf '%s\\n' " + quoted + " >> \"$LOG\" || exit 1; "
+                + "SIZE=$(wc -c < \"$LOG\" 2>/dev/null | tr -d ' \\r\\n'); "
+                + "case \"$SIZE\" in ''|*[!0-9]*) ;; *) "
+                + "if [ \"$SIZE\" -gt 655360 ]; then "
+                + "tail -c 204800 \"$LOG\" > \"$LOG.$$.tmp\" 2>/dev/null "
+                + "&& mv -f \"$LOG.$$.tmp\" \"$LOG\" 2>/dev/null "
+                + "|| rm -f \"$LOG.$$.tmp\" 2>/dev/null; "
+                + "fi ;; esac";
+    }
+
+    /** 异步调用方专用：尽力向宿主冻结日志追加一行 [PLAN] 记录，不抛出异常、不阻塞主链路。 */
+    public static boolean appendPlanQuietly(String code, long triggerMs, long dueMs, long nowMs) {
+        String line = formatPlanLine(code, triggerMs, dueMs, nowMs);
+        if (line == null) return false;
+        Process process = null;
+        try {
+            String command = appendPlanCommand(line);
+            process = new ProcessBuilder("su", "-c", command)
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File("/dev/null"))
+                    .start();
+            closeQuietly(process.getOutputStream());
+            if (!process.waitFor(5, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                return false;
+            }
+            return process.exitValue() == 0;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (process != null) {
+                if (process.isAlive()) process.destroyForcibly();
+                closeQuietly(process.getOutputStream());
+                closeQuietly(process.getInputStream());
+                closeQuietly(process.getErrorStream());
+            }
+        }
+    }
+
+    private static void closeQuietly(java.io.Closeable closeable) {
+        if (closeable == null) return;
+        try {
+            closeable.close();
+        } catch (IOException ignored) {
+        }
     }
 
     static LocationInfo parseLocationInfo(String raw) throws IOException {

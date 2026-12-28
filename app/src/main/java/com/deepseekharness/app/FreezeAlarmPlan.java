@@ -22,6 +22,7 @@ final class FreezeAlarmPlan {
         void cancel();
         void arm(Entry entry);
         void save(String snapshot) throws IOException;
+        default void onPlanEvent(String code, long triggerMs, long dueMs) {}
     }
 
     static final class Entry {
@@ -89,12 +90,24 @@ final class FreezeAlarmPlan {
         current = e;
     }
 
+    private void emitPlanEvent(String code, long triggerMs, long dueMs) {
+        try {
+            device.onPlanEvent(code, triggerMs, dueMs);
+        } catch (RuntimeException ignored) {
+            // 日志回调异常绝不能破坏闹钟状态机或对外回执契约。
+        }
+    }
+
     void setStopped(boolean stop) throws IOException {
+        boolean hadArmed = current.status.equals("armed") || current.status.equals("dispatching");
         stopped = stop;
         try {
             save(stop && current.due > 0 ? current.with("failed") : current);
         } finally {
             if (stop) device.cancel();
+        }
+        if (stop && hadArmed) {
+            emitPlanEvent("cancelled", 0L, 0L);
         }
     }
 
@@ -149,12 +162,33 @@ final class FreezeAlarmPlan {
                 previous.add(current.id);
                 if (previous.size() > 64) previous.remove(previous.iterator().next());
             }
+            boolean hadArmed = current.status.equals("armed") || current.status.equals("dispatching");
+            boolean hadPlan = hadArmed || current.status.equals("permission") || current.status.equals("retry");
             // 先持久化新的拒冻水位，再操作系统。任一步崩溃都不能复用旧成功回执。
             save(new Entry(id, version, due, "failed", 0, 0));
             device.cancel();
             long now = device.now();
-            if (due == 0) save(current.with("cancelled"));
-            else if (due > now) register(due - LEAD_MS > now ? due - LEAD_MS : now + 1000L, 0);
+            if (due == 0) {
+                save(current.with("cancelled"));
+                if (hadPlan) {
+                    emitPlanEvent("cancelled", 0L, 0L);
+                }
+            } else if (due > now) {
+                register(due - LEAD_MS > now ? due - LEAD_MS : now + 1000L, 0);
+                if (current.status.equals("armed")) {
+                    emitPlanEvent("armed", current.trigger, current.due);
+                } else if (current.status.equals("permission")) {
+                    emitPlanEvent("permission", 0L, due);
+                } else if (enabled()) {
+                    emitPlanEvent("failed", 0L, due);
+                } else if (hadArmed) {
+                    emitPlanEvent("cancelled", 0L, 0L);
+                }
+            } else if (enabled()) {
+                emitPlanEvent("failed", 0L, due);
+            } else if (hadArmed) {
+                emitPlanEvent("cancelled", 0L, 0L);
+            }
             return receipt(id, status(id));
         } catch (IOException | RuntimeException e) {
             return receipt(id, "failed");
@@ -188,10 +222,16 @@ final class FreezeAlarmPlan {
     /** 返回需要即时复核的登记；调用者在锁外交给与真实广播相同的 begin 门禁。 */
     Entry restore(boolean force) throws IOException {
         if (!restorable()) return null;
+        String prevStatus = current.status;
         boolean active = enabled();
         if (!active || !device.exact()) {
             device.cancel();
             save(current.with(active ? "permission" : "failed"));
+            if (!active && prevStatus.equals("armed")) {
+                emitPlanEvent("cancelled", 0L, 0L);
+            } else if (active && !device.exact() && !prevStatus.equals("permission")) {
+                emitPlanEvent("permission", 0L, current.due);
+            }
             return null;
         }
         long now = device.now();
@@ -202,13 +242,24 @@ final class FreezeAlarmPlan {
         }
         boolean early = now < current.due - LEAD_MS;
         long at = early ? current.due - LEAD_MS : current.trigger > 0 ? current.trigger : now + 1000L;
+        long prevTrigger = current.trigger;
+        boolean wasRegistered = device.registered();
         // 时区变化不会改变 UTC 目标。保持有效令牌，避免先撤后建的失效窗口。
-        if (!force && current.status.equals("armed") && at == current.trigger && device.registered()) return null;
+        if (!force && prevStatus.equals("armed") && at == prevTrigger && wasRegistered) return null;
         device.cancel();
         // 一次性令牌可能已消费而广播还在路上。使用持久化身份立即交接，不改写触发时间；
         // 即使启动桥先于广播，两条路径也只能有一条通过 begin。迟到只复核，不补投任务。
         if (at <= now) return current;
         register(at, early ? 0 : current.attempt);
+        if (current.status.equals("armed")) {
+            if (!prevStatus.equals("armed") || prevTrigger != current.trigger || !wasRegistered) {
+                emitPlanEvent("restored", current.trigger, current.due);
+            }
+        } else if (current.status.equals("permission") && !prevStatus.equals("permission")) {
+            emitPlanEvent("permission", 0L, current.due);
+        } else if (enabled() && !prevStatus.equals("retry")) {
+            emitPlanEvent("failed", 0L, current.due);
+        }
         return null;
     }
 

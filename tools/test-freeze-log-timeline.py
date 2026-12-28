@@ -112,6 +112,29 @@ public class CheckFreezeLog {
         assert log.entries.get(1).reason.contains("2024-01-01 08:00");
         assert log.entries.get(2).reason.contains("自动化任务");
         assert log.entries.get(3).reason.contains("息屏时已闲置 6 分 2 秒");
+
+        // [PLAN] 唤醒计划日志：创建（同日/跨日精确格式）、恢复、取消、缺权限（有/无 due）与失败（有/无 due）解析及同类折叠
+        String planArmed = time + "[PLAN] 已创建定时唤醒闹钟 | code=armed | trigger=1704066900 | due=1704067200\n";
+        String planCrossDay = time + "[PLAN] 已创建定时唤醒闹钟 | code=armed | trigger=1704038160 | due=1704038460\n";
+        String planRestored = time + "[PLAN] 已恢复定时唤醒闹钟 | code=restored | trigger=1704066900 | due=1704067200\n";
+        String planCancelled = time + "[PLAN] 已取消定时唤醒闹钟 | code=cancelled\n";
+        String planPerm = time + "[PLAN] 未能创建定时唤醒闹钟：缺少精确闹钟权限 | code=permission | due=1704067200\n";
+        String planPermNoDue = time + "[PLAN] 未能创建定时唤醒闹钟：缺少精确闹钟权限 | code=permission\n";
+        String planFailed = time + "[PLAN] 未能创建定时唤醒闹钟 | code=failed | due=1704067200\n";
+        String planFailedNoDue = time + "[PLAN] 未能创建定时唤醒闹钟 | code=failed\n";
+        log = parse(planArmed + planCrossDay + planRestored + planCancelled
+                + planPerm + planPerm + planPermNoDue + planFailed + planFailedNoDue);
+        assert log.entries.size() == 8 : "expected 8 PLAN entries, got " + log.entries.size();
+        assert log.entries.get(0).reason.equals("未能创建定时唤醒闹钟") : log.entries.get(0).reason;
+        assert log.entries.get(1).title.endsWith("唤醒计划")
+                && log.entries.get(1).reason.equals("未能创建定时唤醒闹钟 · 任务 2024-01-01 08:00") : log.entries.get(1).reason;
+        assert log.entries.get(2).reason.equals("缺少精确闹钟权限，未能创建闹钟") : log.entries.get(2).reason;
+        assert log.entries.get(3).title.endsWith("唤醒计划  ×2")
+                && log.entries.get(3).reason.equals("缺少精确闹钟权限，未能创建闹钟 · 任务 2024-01-01 08:00") : log.entries.get(3).reason;
+        assert log.entries.get(4).reason.equals("已取消定时唤醒闹钟") : log.entries.get(4).reason;
+        assert log.entries.get(5).reason.equals("已恢复闹钟 · 唤醒 2024-01-01 07:55 · 任务 08:00") : log.entries.get(5).reason;
+        assert log.entries.get(6).reason.equals("已创建闹钟 · 唤醒 2023-12-31 23:56 · 任务 2024-01-01 00:01") : log.entries.get(6).reason;
+        assert log.entries.get(7).reason.equals("已创建闹钟 · 唤醒 2024-01-01 07:55 · 任务 08:00") : log.entries.get(7).reason;
         log = parse(time + "[START] 闲置冻结守护已拉起 (检测周期: 10分钟, 闲置阈值: 30分钟)\n"
                 + time + "[FREEZE] 闲置检测: 会话已闲置 1801 秒 (满30分钟)，满足冻结条件\n");
         assert !log.entries.get(0).reason.contains("亮屏") && !log.entries.get(1).reason.contains("息屏");

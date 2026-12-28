@@ -11,15 +11,18 @@ ANDROID = '{http://schemas.android.com/apk/res/android}'
 
 PROBE = r'''package com.deepseekharness.app;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import static com.deepseekharness.app.FreezeAlarmPlan.*;
 
 final class AlarmProbe implements Device {
     long now = 1_900_000_000_000L;
-    boolean enabled = true, exact = true, deny = false, diskError = false, transientError = false;
+    boolean enabled = true, exact = true, deny = false, diskError = false, transientError = false, throwOnEvent = false;
     String file;
     int count;
     Entry alarm;
+    final List<String> events = new ArrayList<>();
     public long now() { return now; }
     public boolean enabled() { return enabled; }
     public boolean exact() { return exact; }
@@ -35,6 +38,10 @@ final class AlarmProbe implements Device {
     public void save(String snapshot) throws IOException {
         if (diskError && snapshot.contains(" armed ")) throw new IOException();
         file = snapshot;
+    }
+    public void onPlanEvent(String code, long triggerMs, long dueMs) {
+        events.add(code + ":" + triggerMs + ":" + dueMs);
+        if (throwOnEvent) throw new IllegalStateException("log hook failure");
     }
     FreezeAlarmPlan load() { return new FreezeAlarmPlan(this, file); }
     static String id() { return UUID.randomUUID().toString(); }
@@ -283,6 +290,76 @@ final class AlarmProbe implements Device {
         assert missed != null;
         expect(plan(id(), 21, 0), "cancelled", 21);
         assert begin(missed) == null && alarm == null;
+
+        // 验证计划日志事件：仅真实状态变更触发，status/幂等/stale/无变化 force restore 不刷屏
+        events.clear();
+        String e1 = id();
+        long dueE = now + 3_600_000L;
+        expect(plan(e1, 22, dueE), "armed", 22);
+        assert events.size() == 1 && events.get(0).equals("armed:" + (dueE - 300_000L) + ":" + dueE) : events;
+        expect(plan(e1, 22, dueE), "armed", 22); // 幂等重复请求不重复写日志
+        expect(query(e1), "armed", 22);          // 只读状态查询不写日志
+        expect(plan(id(), 22, dueE), "stale", 22); // stale 不写日志
+        load().restore(true);                    // 已登记且触发时间未变，force restore 不重复写日志
+        assert events.size() == 1 : events;
+        alarm = null;                            // 模拟重启/系统清闹钟后恢复
+        load().restore(true);
+        assert events.size() == 2 && events.get(1).equals("restored:" + (dueE - 300_000L) + ":" + dueE) : events;
+        exact = false;
+        expect(plan(id(), 23, dueE + 60_000L), "permission", 23);
+        assert events.size() == 3 && events.get(2).equals("permission:0:" + (dueE + 60_000L)) : events;
+        exact = true;
+        expect(plan(id(), 24, 0), "cancelled", 24);
+        assert events.size() == 4 && events.get(3).equals("cancelled:0:0") : events;
+
+        // 休眠关闭时：关闭瞬间撤销已有闹钟并记一次 cancelled；关闭期间新计划既不建闹钟也不刷 failed 日志
+        events.clear();
+        expect(plan(id(), 25, dueE + 120_000L), "armed", 25);
+        assert alarm != null && events.size() == 1;
+        load().setStopped(true);
+        assert alarm == null && events.size() == 2 && events.get(1).equals("cancelled:0:0") : events;
+        expect(plan(id(), 26, dueE + 180_000L), "failed", 26);
+        expect(plan(id(), 27, 0), "cancelled", 27);
+        assert alarm == null && events.size() == 2 : "disabled freeze must not arm or spam logs: " + events;
+        load().setStopped(false);
+        enabled = false;
+        expect(plan(id(), 28, dueE + 240_000L), "failed", 28);
+        assert alarm == null && events.size() == 2 : "idle freeze switch off must not arm or spam logs: " + events;
+        enabled = true;
+
+        // 额外边界：无活跃计划时 due=0 不误记 cancelled；enabled 下过期/异常记 failed；restore 撤权记 permission；
+        // armed 状态下切关休眠再收到 plan 记 cancelled；onPlanEvent 抛异常不破坏回执
+        events.clear();
+        expect(plan(id(), 29, 0), "cancelled", 29);
+        assert events.isEmpty() : "due=0 without active plan must not emit cancelled: " + events;
+        expect(plan(id(), 30, now - 1000L), "failed", 30);
+        assert events.size() == 1 && events.get(0).equals("failed:0:" + (now - 1000L)) : events;
+        transientError = true;
+        expect(plan(id(), 31, dueE + 300_000L), "failed", 31);
+        transientError = false;
+        assert events.size() == 2 && events.get(1).equals("failed:0:" + (dueE + 300_000L)) : events;
+
+        expect(plan(id(), 32, dueE + 360_000L), "armed", 32);
+        exact = false;
+        load().restore(true); // armed -> permission 撤销必须落日志
+        assert alarm == null && events.size() == 4 && events.get(3).equals("permission:0:" + (dueE + 360_000L)) : events;
+        load().restore(true); // 重复 permission 状态不刷屏
+        assert events.size() == 4 : events;
+        exact = true;
+        load().restore(true); // permission -> armed 恢复必须落日志
+        assert alarm != null && events.size() == 5 && events.get(4).startsWith("restored:") : events;
+
+        // applyIdleFreeze(false) 先写 config 再调 setStopped(true) 的竞态窗口：request 撤销旧闹钟也应记 cancelled
+        enabled = false;
+        expect(plan(id(), 33, dueE + 420_000L), "failed", 33);
+        assert alarm == null && events.size() == 6 && events.get(5).equals("cancelled:0:0") : events;
+        enabled = true;
+
+        // onPlanEvent 抛异常绝不能破坏 request() 回执
+        throwOnEvent = true;
+        expect(plan(id(), 34, dueE + 480_000L), "armed", 34);
+        assert alarm != null;
+        throwOnEvent = false;
     }
     public static void main(String[] args) throws Exception { new AlarmProbe().run(); }
 }

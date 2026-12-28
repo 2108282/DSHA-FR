@@ -9,6 +9,7 @@ import android.util.AtomicFile;
 import android.util.Log;
 
 import com.deepseekharness.app.core.ConfigStore;
+import com.deepseekharness.app.core.FreezeLogRepository;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -16,19 +17,40 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /** 非导出接收器。闹钟只通知守护脚本，不启动服务、不投递任务、不持有准备锁。 */
 public final class FreezeAlarmReceiver extends BroadcastReceiver {
     private static final String WAKE = "com.deepseekharness.app.FREEZER_WAKE";
     private static final int FLAGS = PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE;
     private static final Object LOCK = new Object();
+    private static final ThreadPoolExecutor PLAN_LOG_EXECUTOR = createPlanLogExecutor();
     private static boolean recovered;
+
+    private static ThreadPoolExecutor createPlanLogExecutor() {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                1, 1, 30L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(32),
+                runnable -> {
+                    Thread thread = new Thread(runnable, "dsha-plan-log");
+                    thread.setDaemon(true);
+                    return thread;
+                },
+                new ThreadPoolExecutor.DiscardOldestPolicy());
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
 
     private static final class AndroidDevice implements FreezeAlarmPlan.Device {
         final Context context;
         final AlarmManager alarms;
         final AtomicFile file;
+        volatile Future<?> lastLogTask;
 
         AndroidDevice(Context context) {
             this.context = context;
@@ -82,6 +104,30 @@ public final class FreezeAlarmReceiver extends BroadcastReceiver {
                     .putExtra("due", entry.due).putExtra("trigger", entry.trigger).putExtra("attempt", entry.attempt);
             PendingIntent token = PendingIntent.getBroadcast(context, 0, intent, FLAGS | PendingIntent.FLAG_CANCEL_CURRENT);
             alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, entry.trigger, token);
+        }
+
+        @Override public void onPlanEvent(String code, long triggerMs, long dueMs) {
+            long nowMs = System.currentTimeMillis();
+            try {
+                lastLogTask = PLAN_LOG_EXECUTOR.submit(() -> {
+                    if (!FreezeLogRepository.appendPlanQuietly(code, triggerMs, dueMs, nowMs)) {
+                        Log.w("DSHA", "[PLAN] 写入唤醒计划日志失败");
+                    }
+                });
+            } catch (Throwable ignored) {
+                Log.w("DSHA", "[PLAN] 唤醒计划日志入队失败");
+            }
+        }
+
+        void awaitLastPlanLog(long timeout, TimeUnit unit) {
+            Future<?> task = lastLogTask;
+            if (task == null) return;
+            try {
+                task.get(timeout, unit);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (TimeoutException | ExecutionException | RuntimeException ignored) {
+            }
         }
     }
 
@@ -169,6 +215,7 @@ public final class FreezeAlarmReceiver extends BroadcastReceiver {
                     }
                 }
                 if (candidate != null) dispatch(device, candidate);
+                else device.awaitLastPlanLog(3, TimeUnit.SECONDS);
             } catch (IOException | RuntimeException e) {
                 Log.w("DSHA", "[ALARM] 静默唤醒处理失败");
             } finally {

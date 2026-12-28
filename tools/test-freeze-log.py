@@ -63,13 +63,110 @@ public class CheckLocationParse {
         expectFail("1:" + FreezeLogRepository.PATH);
         expectFail("1\n/data/adb/dsha/run/evil.log");
         expectFail("0\n" + FreezeLogRepository.PATH + "\n");
-        System.out.println("PASS FreezeLogRepository.parseLocationInfo 存在/缺失与异常输出校验");
+
+        // 计划日志格式化与命令行安全构造校验
+        String armed = FreezeLogRepository.formatPlanLine("armed", 1798446240_000L, 1798446540_000L, 1798445229_250L);
+        assert armed != null && armed.contains("[PLAN] 已创建定时唤醒闹钟 | code=armed | trigger=1798446240 | due=1798446540") : armed;
+        String restored = FreezeLogRepository.formatPlanLine("restored", 1798446240_000L, 1798446540_000L, 1798445229_250L);
+        assert restored != null && restored.contains("code=restored") : restored;
+        String cancelled = FreezeLogRepository.formatPlanLine("cancelled", 0L, 0L, 1798445229_250L);
+        assert cancelled != null && cancelled.contains("[PLAN] 已取消定时唤醒闹钟 | code=cancelled") : cancelled;
+        String perm = FreezeLogRepository.formatPlanLine("permission", 0L, 1798446540_000L, 1798445229_250L);
+        assert perm != null && perm.contains("code=permission | due=1798446540") : perm;
+        String failed = FreezeLogRepository.formatPlanLine("failed", 0L, 1798446540_000L, 1798445229_250L);
+        assert failed != null && failed.contains("code=failed | due=1798446540") : failed;
+        assert FreezeLogRepository.formatPlanLine("unknown", 0L, 0L, 1798445229_250L) == null;
+        assert FreezeLogRepository.formatPlanLine("armed", 0L, 1798446540_000L, 1798445229_250L) == null;
+        assert FreezeLogRepository.formatPlanLine("cancelled", 0L, 0L, 0L) == null;
+
+        String cmd = FreezeLogRepository.appendPlanCommand(armed);
+        assert cmd.contains("umask 077;") && cmd.contains(">> \"$LOG\"") && cmd.contains("655360") : cmd;
+        String quotedCmd = FreezeLogRepository.appendPlanCommand("[2026-12-28 16:07:09] [PLAN] test 'quote'");
+        assert quotedCmd.contains("'\\''quote'\\''") : quotedCmd;
+        for (String bad : new String[]{null, "", "a\nb", "a\rb", "a\0b", "x".repeat(300)}) {
+            try {
+                FreezeLogRepository.appendPlanCommand(bad);
+                throw new AssertionError("expected IllegalArgumentException for bad plan line");
+            } catch (IllegalArgumentException expected) {
+                // ok
+            }
+        }
+        System.out.println("PASS FreezeLogRepository.parseLocationInfo 与计划日志格式化/命令校验");
     }
 }
 ''', encoding='utf-8')
         subprocess.run(['javac', '--release', '17', '-encoding', 'UTF-8', '-d', directory,
                         str(SOURCE), str(test)], check=True)
         subprocess.run(['java', '-ea', '-cp', directory, 'com.deepseekharness.app.core.CheckLocationParse'], check=True)
+
+        # 用隔离临时目录实测 appendPlanCommand（建文件、640KB裁剪、软链接、单引号转义、目录与外部目标拒绝）
+        printer = Path(directory) / 'PrintAppend.java'
+        printer.write_text(r'''
+package com.deepseekharness.app.core;
+public class PrintAppend {
+    public static void main(String[] args) {
+        String line = args.length > 0 ? args[0]
+                : FreezeLogRepository.formatPlanLine("armed", 1798446240_000L, 1798446540_000L, 1798445229_250L);
+        System.out.print(FreezeLogRepository.appendPlanCommand(line));
+    }
+}
+''', encoding='utf-8')
+        subprocess.run(['javac', '--release', '17', '-encoding', 'UTF-8', '-cp', directory, '-d', directory,
+                        str(printer)], check=True)
+        raw_cmd = subprocess.run(['java', '-cp', directory, 'com.deepseekharness.app.core.PrintAppend'],
+                                 check=True, capture_output=True, text=True).stdout
+        raw_quoted_cmd = subprocess.run(
+            ['java', '-cp', directory, 'com.deepseekharness.app.core.PrintAppend',
+             "[2026-12-28 16:07:09] [PLAN] safe 'quoted' $(echo nope)"],
+            check=True, capture_output=True, text=True).stdout
+
+    with tempfile.TemporaryDirectory(prefix='dsha-plan-append-') as d:
+        root = Path(d).resolve()
+        primary = root / 'run/idle-freezer.log'
+        fallback = root / 'rootfs/root/.dsh/idle-freezer.log'
+        primary.parent.mkdir()
+        fallback.parent.mkdir(parents=True)
+        cmd = raw_cmd.replace('/data/adb/dsha', str(root))
+        quoted_cmd = raw_quoted_cmd.replace('/data/adb/dsha', str(root))
+        assert '/data/adb/dsha' not in cmd and '/data/adb/dsha' not in quoted_cmd
+
+        subprocess.run(['sh', '-c', cmd], check=True)
+        assert primary.is_file() and 'code=armed | trigger=1798446240 | due=1798446540' in primary.read_text()
+
+        # 单引号与命令替换字符必须按字面量写入而不被 shell 执行
+        subprocess.run(['sh', '-c', quoted_cmd], check=True)
+        assert "safe 'quoted' $(echo nope)" in primary.read_text()
+
+        # 超过 640KB 时应裁剪到约 200KB 且保留最新追加行
+        primary.write_bytes(b'x' * 660000 + b'\n')
+        subprocess.run(['sh', '-c', cmd], check=True)
+        trimmed = primary.read_bytes()
+        assert len(trimmed) <= 210000 and b'code=armed | trigger=1798446240 | due=1798446540' in trimmed
+
+        # 悬空软链接指向不存在的 fallback 时，应重建 fallback 本体并保留软链接
+        primary.unlink()
+        assert not fallback.exists()
+        primary.symlink_to(fallback)
+        subprocess.run(['sh', '-c', cmd], check=True)
+        assert primary.is_symlink() and fallback.is_file() and 'code=armed' in fallback.read_text()
+
+        # 指向外部目标的软链接必须拒绝写入
+        primary.unlink()
+        victim = root / 'evil'
+        victim.write_text('untouched')
+        primary.symlink_to(victim)
+        res = subprocess.run(['sh', '-c', cmd], capture_output=True)
+        assert res.returncode != 0 and victim.read_text() == 'untouched'
+
+        # 目标为目录或父目录缺失时必须失败退出
+        primary.unlink()
+        primary.mkdir()
+        assert subprocess.run(['sh', '-c', cmd], capture_output=True).returncode != 0
+        primary.rmdir()
+        fallback.unlink()
+        primary.parent.rmdir()
+        assert subprocess.run(['sh', '-c', cmd], capture_output=True).returncode != 0
+        print('PASS appendPlanCommand 临时目录实测（新建、单引号转义、640KB裁剪、悬空软链接、目录与外部目标拒绝）')
 
 
 def main():
