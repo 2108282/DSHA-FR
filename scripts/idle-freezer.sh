@@ -299,19 +299,18 @@ resident_worker() {
     local pid="$1" comm="$2" arg child
     proc_info "$pid" && [ "$PROC_PARENT" = "$MAIN_PID" ] || return 1
     case "$comm" in
-        agy|node)
-            # 仅认指定二进制和 argv[1]，不能以进程名、S 状态或参数子串豁免。
-            arg=$(tr '\n' '\t' < "/proc/$pid/cmdline" | tr '\0' '\n' | sed -n '2p')
-            case "$comm:$arg" in
-                agy:acp) same_exe "$pid" /root/.local/bin/agy || return 1 ;;
-                node:/opt/dsh-app/phone/relay.cjs) same_exe "$pid" /usr/local/bin/node || return 1 ;;
-                *) return 1 ;;
-            esac ;;
         bash|sh|dash|zsh|fish)
             case ",$TTYS," in *",$pid,"*) ;; *) return 1 ;; esac
             [ "$PROC_TTY" != 0 ] && [ "$PROC_GROUP:$PROC_FOREGROUND" = "$pid:$pid" ] &&
                 same_exe "$pid" "/usr/bin/$comm" || return 1 ;;
-        *) return 1 ;;
+        *)
+            # 仅认指定二进制和 argv[1]，不依赖可被运行时改名的 /proc/PID/comm（如 Node 24 的 MainThread）。
+            arg=$(tr '\n' '\t' < "/proc/$pid/cmdline" 2>/dev/null | tr '\0' '\n' | sed -n '2p')
+            case "$arg" in
+                acp) same_exe "$pid" /root/.local/bin/agy || return 1 ;;
+                /opt/dsh-app/phone/relay.cjs) same_exe "$pid" /usr/local/bin/node || return 1 ;;
+                *) return 1 ;;
+            esac ;;
     esac
     # 即使前台回到 shell，自建后台作业仍不能被当成空终端。
     child=$(pgrep -P "$pid" 2>/dev/null)

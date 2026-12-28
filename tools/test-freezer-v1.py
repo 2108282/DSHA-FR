@@ -229,9 +229,13 @@ class FreezerProtocol(FreezerFixture):
     def test_approved_service_must_have_exact_argv_and_binary(self):
         for pid, cmd in enumerate(('agy acp', '/root/.local/bin/agy ask acp',
                                    '/root/.local/bin/agy acp-extra', 'node /other/relay.cjs',
-                                   '/usr/local/bin/node /opt/dsh-app/phone/relay.cjs.other'), 71000):
-            self.process(pid, Path(cmd.split()[0]).name, 'S', cmd)
-            with self.subTest(cmd=cmd):
+                                   '/usr/local/bin/node /opt/dsh-app/phone/relay.cjs.other',
+                                   '/usr/local/bin/node /root/app/server.js',
+                                   '/usr/bin/python3 /opt/dsh-app/phone/relay.cjs',
+                                   '/usr/bin/python3 acp'), 71000):
+            comm = 'MainThread' if pid >= 71005 else Path(cmd.split()[0]).name
+            self.process(pid, comm, 'S', cmd)
+            with self.subTest(cmd=cmd, comm=comm):
                 self.assertIn('code=worker', self.run_shell(WORKERS=str(pid)))
                 self.assert_running()
         self.process(73000, 'agy', 'S', '/root/.local/bin/agy acp --disable-telemetry')
@@ -239,6 +243,14 @@ class FreezerProtocol(FreezerFixture):
         self.assert_running()
         self.assertIn('code=frozen', self.run_shell(WORKERS='73000'))
         self.assertIn('-STOP 73000', self.events.read_text())
+
+    def test_node24_mainthread_relay_exempted_only_with_exact_binary_and_no_children(self):
+        # Node 24 将主线程 /proc/PID/comm 设为 MainThread，仍需按真实二进制与精确 argv[1] 识别常驻中继
+        self.process(73002, 'MainThread', 'S', '/usr/local/bin/node /opt/dsh-app/phone/relay.cjs /var/lib/dsh-app/phone/bridge.json')
+        self.assertIn('code=worker', self.run_shell(WORKERS='73002', NESTED='73003'))
+        self.assert_running()
+        self.assertIn('code=frozen', self.run_shell(WORKERS='73002'))
+        self.assertIn('-STOP 73002', self.events.read_text())
 
     def test_terminal_requires_valid_idle_pid_foreground_and_no_children(self):
         self.process(73000, 'bash', 'S', 'bash')

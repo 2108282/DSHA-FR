@@ -194,13 +194,15 @@ class IdleFreezerTest(FreezerFixture):
         self.process(70001, 'build (worker)', 'S', 'python3 secret-script --token secret-value')
         self.process(70002, 'zombie', 'Z', 'dead')
         self.process(70003, 'node', 'S', '/usr/local/bin/node /opt/dsh-app/phone/relay.cjs')
+        self.process(70005, 'MainThread', 'S', '/usr/local/bin/node /opt/dsh-app/phone/relay.cjs /var/lib/dsh-app/phone/bridge.json')
         self.process(70004, 'paused', 'T', 'bash')
-        log = self.run_shell(WORKERS='70001\n70002\n70003\n70004\n')
+        log = self.run_shell(WORKERS='70001\n70002\n70003\n70005\n70004\n')
         self.assertIn('数量: 2', log)
         self.assertIn('PID=70001 PPID=55555 状态=S 进程=build (worker)', log)
         self.assertIn('PID=70004 PPID=55555 状态=T', log)
         self.assertNotIn('70002', log)
         self.assertNotIn('70003', log)
+        self.assertNotIn('70005', log)
         self.assertNotIn('secret', log)
 
     def test_worker_log_cap_and_whitelist(self):
