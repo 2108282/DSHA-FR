@@ -179,7 +179,7 @@ public class Handoff {
             'public enum WakeResult', 'public boolean shouldReportScreen()',
             'public void reportScreen(', 'public boolean shouldCheckWake()', 'public boolean shouldCheckTouchWake()',
             'public void resumeIfFrozen(String trigger)', 'public void resumeIfFrozen(String trigger,',
-            'static WakeResult wakeReceipt('))
+            'static WakeResult freezeReceipt(', 'static WakeResult wakeReceipt('))
         methods += '\n' + method(SERVICE.read_text(), 'static boolean updateTaskBudget(')
         self.assertNotIn('ProcessBuilder', methods)
         fixture = r'''
@@ -234,6 +234,11 @@ public class Probe {
         assert !updateTaskBudget(true, 601000) && taskLockDeadline.get() == 600100;
         assert updateTaskBudget(false, 602000) && !updateTaskBudget(false, 602001);
         assert !updateTaskBudget(true, 603000) && taskLockDeadline.get() == 1203000;
+        assert freezeReceipt(0, "OK: Frozen PID 55555\n") == WakeResult.OK;
+        assert freezeReceipt(1, "OK: Frozen PID 55555\n") == WakeResult.FAILED;
+        for (String bad : List.of("", "OK: wake", "OK: Frozen PID 1", "OK: Frozen PID 00", "OK: Frozen PID 24\nERR")) {
+            assert freezeReceipt(0, bad) == WakeResult.FAILED;
+        }
         assert wakeReceipt(0, "OK: wake\n") == WakeResult.OK;
         assert wakeReceipt(0, "") == WakeResult.NO_RECEIPT;
         assert wakeReceipt(1, "OK: wake") == WakeResult.FAILED;

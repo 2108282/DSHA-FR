@@ -34,10 +34,20 @@ public class DshaDialogBuilder extends AlertDialog.Builder {
   private final Context context;
   private View customView;
   private boolean isCustomView = false;
+  private int preferredHeightPx = 0;
 
   public DshaDialogBuilder(Context context) {
     super(context, R.style.Dialog_DSHA_Alert);
     this.context = context;
+  }
+
+  /**
+   * Opt-in fixed target height for full-card scrolling dialogs (e.g. log viewer) so sparse content
+   * keeps a centered, full-height card without affecting wrap_content dialogs.
+   */
+  public DshaDialogBuilder setPreferredHeight(int heightPx) {
+    this.preferredHeightPx = Math.max(0, heightPx);
+    return this;
   }
 
   @Override
@@ -57,9 +67,19 @@ public class DshaDialogBuilder extends AlertDialog.Builder {
   }
 
   private View constrainHeight(View content) {
+    final int fixedHeight = preferredHeightPx;
     FrameLayout frame = new FrameLayout(context) {
       @Override
       protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        if (fixedHeight > 0) {
+          int target = fixedHeight;
+          if (View.MeasureSpec.getMode(heightMeasureSpec) != View.MeasureSpec.UNSPECIFIED) {
+            target = Math.min(target, View.MeasureSpec.getSize(heightMeasureSpec));
+          }
+          super.onMeasure(widthMeasureSpec,
+              View.MeasureSpec.makeMeasureSpec(Math.max(0, target), View.MeasureSpec.EXACTLY));
+          return;
+        }
         int maxHeight = Math.round(getResources().getDisplayMetrics().heightPixels * .86f);
         if (View.MeasureSpec.getMode(heightMeasureSpec) != View.MeasureSpec.UNSPECIFIED) {
           maxHeight = Math.min(maxHeight, View.MeasureSpec.getSize(heightMeasureSpec));
@@ -71,7 +91,8 @@ public class DshaDialogBuilder extends AlertDialog.Builder {
     frame.setClipChildren(false);
     frame.setClipToPadding(false);
     frame.addView(content, new FrameLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        fixedHeight > 0 ? ViewGroup.LayoutParams.MATCH_PARENT : ViewGroup.LayoutParams.WRAP_CONTENT));
     return frame;
   }
 

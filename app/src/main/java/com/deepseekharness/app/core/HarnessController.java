@@ -1027,7 +1027,7 @@ public class HarnessController {
     /** 手动触发休眠测试 (执行 freeze-now) */
     public void testFreeze(java.util.function.Consumer<Boolean> callback) {
         new Thread(() -> {
-            boolean finalSuccess = runFreezer(FREEZER + "freeze-now 详细配置页测试休眠按钮", 15, false) == WakeResult.OK;
+            boolean finalSuccess = runFreezer(FREEZER + "freeze-now", 15, true) == WakeResult.OK;
             if (finalSuccess) setFrozenState(true);
             uiHandler.post(() -> {
                 notifyStatusChanged();
@@ -1047,6 +1047,11 @@ public class HarnessController {
                 if (callback != null) callback.accept(finalSuccess);
             });
         }, "dsha-test-wake").start();
+    }
+
+    static WakeResult freezeReceipt(int exit, String text) {
+        return exit == 0 && text.trim().matches("OK: Frozen PID (?:[2-9]|[1-9][0-9]{1,6})")
+                ? WakeResult.OK : WakeResult.FAILED;
     }
 
     static WakeResult wakeReceipt(int exit, String text) {
@@ -1070,7 +1075,8 @@ public class HarnessController {
             int exit = process.exitValue();
             if (!needReceipt) return exit == 0 ? WakeResult.OK : WakeResult.FAILED;
             if (output.length() > 128) return WakeResult.FAILED;
-            return wakeReceipt(exit, new String(Compat.readAllBytes(output), StandardCharsets.UTF_8));
+            String receipt = new String(Compat.readAllBytes(output), StandardCharsets.UTF_8);
+            return command.equals(FREEZER + "freeze-now") ? freezeReceipt(exit, receipt) : wakeReceipt(exit, receipt);
         } catch (Exception e) {
             if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             return WakeResult.FAILED;

@@ -360,6 +360,12 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
     }
 
     @Override
+    public void onFreezeTestBusy(boolean busy) {
+        if (btnTestFreeze != null) btnTestFreeze.setEnabled(!busy);
+        if (btnTestWake != null) btnTestWake.setEnabled(!busy);
+    }
+
+    @Override
     public void onFreezeLogBusy(boolean busy) {
         if (btnViewFreezeLog != null) btnViewFreezeLog.setEnabled(!busy);
         if (freezeLogDelete != null) freezeLogDelete.setEnabled(!busy);
@@ -372,12 +378,27 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         if (freezeLogDialog != null) freezeLogDialog.dismiss();
         View root = getLayoutInflater().inflate(R.layout.dialog_freeze_log, null);
         MonetEngine.PaletteInfo palette = MonetEngine.resolveCurrentPalette(requireContext());
+        android.view.WindowMetrics metrics = requireActivity().getWindowManager().getCurrentWindowMetrics();
+        android.graphics.Rect bounds = metrics.getBounds();
+        android.graphics.Insets bars = metrics.getWindowInsets()
+                .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.systemBars());
+        android.util.DisplayMetrics display = getResources().getDisplayMetrics();
+        int availableWidth = bounds.width() - bars.left - bars.right;
+        int availableHeight = bounds.height() - bars.top - bars.bottom;
+        if (availableWidth <= 0) availableWidth = display.widthPixels;
+        if (availableHeight <= 0) availableHeight = display.heightPixels;
+        float fontScale = getResources().getConfiguration().fontScale;
+        FreezeLogDialogLayout.Spec layoutSpec = FreezeLogDialogLayout.resolve(
+                availableWidth, availableHeight, display.density, fontScale);
         FreezeLogAdapter.bind(root, log, palette.primaryColor);
-        FreezeLogAdapter.fitShortWindow(root);
+        FreezeLogAdapter.applyLayout(root, layoutSpec);
         Button delete = root.findViewById(R.id.freeze_log_delete);
         Button location = root.findViewById(R.id.freeze_log_location);
         Button close = root.findViewById(R.id.freeze_log_close);
-        androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(requireContext()).setView(root).create();
+        androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(requireContext())
+                .setPreferredHeight(layoutSpec.dialogHeightPx)
+                .setView(root)
+                .create();
         freezeLogDialog = dialog;
         freezeLogRoot = root;
         freezeLogDelete = delete;
@@ -396,12 +417,8 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         MonetEngine.applyToViewTree(root, palette);
         dialog.show();
         if (dialog.getWindow() != null) {
-            android.graphics.Rect bounds = requireActivity().getWindowManager().getCurrentWindowMetrics().getBounds();
-            android.view.WindowInsets insets = requireActivity().getWindowManager().getCurrentWindowMetrics().getWindowInsets();
-            android.graphics.Insets bars = insets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.systemBars());
-            int height = Math.round((bounds.height() - bars.top - bars.bottom) * .9f);
             dialog.getWindow().setGravity(android.view.Gravity.CENTER);
-            dialog.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, height);
+            dialog.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         }
     }
 
@@ -464,18 +481,33 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
 
     @Override
     public void onOpenFreezeLocation(String path) {
+        onOpenFreezeLocation(path, true);
+    }
+
+    @Override
+    public void onOpenFreezeLocation(String path, boolean exists) {
         if (!isAdded() || getView() == null) return;
-        if (com.deepseekharness.app.util.RootFileLocation.open(requireContext(), path)) return;
-        // Root路径交给具备Root权限的文件管理器；系统文件选择器不保证能浏览该目录。
+        boolean whitelist = com.deepseekharness.app.core.FreezeWhitelistRepository.PATH.equals(path);
+        if (whitelist && com.deepseekharness.app.util.RootFileLocation.open(requireContext(), path)) return;
+        // 外部应用接受 Intent 不等于它有权限读取 Root 目录。先展示可复制的实际位置。
         View root = getLayoutInflater().inflate(R.layout.dialog_confirm_action, null);
-        ((TextView) root.findViewById(R.id.dialogActionTitle)).setText("打开文件位置");
-        ((TextView) root.findViewById(R.id.dialogActionMessage)).setText(
-                "未找到可打开此位置的文件管理器。请使用已授权 Root 的文件管理器进入：\n"
-                + path + (com.deepseekharness.app.core.FreezeWhitelistRepository.PATH.equals(path)
-                ? "\n\n白名单规则示例和教程保存在同目录《冻结白名单教程.md》。" : ""));
+        ((TextView) root.findViewById(R.id.dialogActionTitle)).setText(whitelist ? "白名单位置" : "冻结日志位置");
+        TextView message = root.findViewById(R.id.dialogActionMessage);
+        message.setTextIsSelectable(true);
+        String detail;
+        if (whitelist) {
+            detail = "\n\n请使用已授权 Root 的文件管理器访问。白名单规则示例和教程保存在同目录《冻结白名单教程.md》。";
+        } else if (exists) {
+            detail = "\n\n请使用已授权 Root 的文件管理器访问。文件位于 Root 目录，系统自带文件管理器可能无权打开。";
+        } else {
+            detail = "\n\n当前日志文件尚未生成（或已被删除），后续冻结检查写入时会在此路径自动重建。";
+        }
+        message.setText(path + detail);
         Button copy = root.findViewById(R.id.btnActionConfirm);
         copy.setText("复制路径");
-        ((Button) root.findViewById(R.id.btnActionCancel)).setText("关闭");
+        Button secondary = root.findViewById(R.id.btnActionCancel);
+        boolean allowExternalOpen = !whitelist && exists;
+        secondary.setText(allowExternalOpen ? "外部打开" : "关闭");
         androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(requireContext()).setView(root).create();
         if (freezeActionDialog != null) freezeActionDialog.dismiss();
         freezeActionDialog = dialog;
@@ -485,7 +517,12 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
             ToastHelper.show(requireContext(), "路径已复制");
             dialog.dismiss();
         });
-        root.findViewById(R.id.btnActionCancel).setOnClickListener(v -> dialog.dismiss());
+        secondary.setOnClickListener(v -> {
+            if (!allowExternalOpen) dialog.dismiss();
+            else if (!com.deepseekharness.app.util.RootFileLocation.open(requireContext(), path)) {
+                ToastHelper.show(requireContext(), "无法调用外部应用，请复制路径");
+            }
+        });
         dialog.setOnDismissListener(ignored -> { if (freezeActionDialog == dialog) freezeActionDialog = null; });
         MonetEngine.applyToViewTree(root, MonetEngine.resolveCurrentPalette(requireContext()));
         dialog.show();

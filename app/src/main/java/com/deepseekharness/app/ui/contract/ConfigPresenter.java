@@ -29,10 +29,12 @@ public class ConfigPresenter implements ConfigActions {
         void onRender(ConfigUiState state);
         void onGoBack();
         void onRequestLocationPermission();
+        void onFreezeTestBusy(boolean busy);
         void onFreezeLogBusy(boolean busy);
         void onShowFreezeLog(FreezeLogTimeline log);
         void onFreezeLogDeleted();
         void onOpenFreezeLocation(String path);
+        default void onOpenFreezeLocation(String path, boolean exists) { onOpenFreezeLocation(path); }
         void onFreezeWhitelistBusy(boolean busy);
     }
 
@@ -52,6 +54,7 @@ public class ConfigPresenter implements ConfigActions {
     private volatile boolean hasScannedStorage = false;
     private volatile boolean storageBusy = false;
     private boolean freezeLogBusy = false;
+    private boolean freezeTestBusy = false;
     private boolean freezeWhitelistBusy = false;
     private volatile boolean disposed = false;
     private final Runnable storagePollTask = () -> {
@@ -530,21 +533,19 @@ public class ConfigPresenter implements ConfigActions {
 
     @Override
     public void onTestFreeze() {
+        if (disposed || freezeTestBusy) return;
         HarnessController ctrl = HarnessController.get(context);
-        int curState = ctrl.getFreezeState();
-        if (curState == -1) {
-            toast("DSH 核心未启动，无法进入休眠");
-            return;
-        }
-        if (curState == 1) {
-            toast("当前已处于休眠状态");
-            return;
-        }
+        // 主页的状态缓存可能尚未刷新，手动测试由脚本在锁内核实真实进程。
+        freezeTestBusy = true;
+        callback.onFreezeTestBusy(true);
         ctrl.testFreeze(success -> {
+            freezeTestBusy = false;
+            if (disposed) return;
+            callback.onFreezeTestBusy(false);
             if (success) {
-                toast("已执行休眠冻结，请下拉通知栏查看「DSH 休眠中」");
+                toast("已确认核心冻结");
             } else {
-                toast("触发休眠失败，请检查 Root 权限");
+                toast("未确认核心冻结，请查看冻结日志");
             }
             refreshState();
         });
@@ -552,17 +553,18 @@ public class ConfigPresenter implements ConfigActions {
 
     @Override
     public void onTestWake() {
+        if (disposed || freezeTestBusy) return;
         HarnessController ctrl = HarnessController.get(context);
-        int curState = ctrl.getFreezeState();
-        if (curState == -1) {
-            toast("DSH 核心未启动");
-            return;
-        }
+        freezeTestBusy = true;
+        callback.onFreezeTestBusy(true);
         ctrl.testWake(success -> {
+            freezeTestBusy = false;
+            if (disposed) return;
+            callback.onFreezeTestBusy(false);
             if (success) {
                 toast("已解除休眠，主进程已复苏运行");
             } else {
-                toast("触发唤醒失败，请检查 Root 权限");
+                toast("未确认解冻接管，请查看冻结日志");
             }
             refreshState();
         });
@@ -588,21 +590,20 @@ public class ConfigPresenter implements ConfigActions {
         freezeLogBusy = true;
         callback.onFreezeLogBusy(true);
         new Thread(() -> {
-            String text = null;
+            FreezeLogRepository.LocationInfo location = null;
             FreezeLogTimeline log = null;
             String error = null;
             try {
                 if (operation == 1) FreezeLogRepository.delete(context.getCacheDir());
                 else if (operation == 2) {
-                    text = FreezeLogRepository.location(context.getCacheDir());
-                    if (!disposed && com.deepseekharness.app.util.RootFileLocation.openWithRoot(context.getCacheDir(), text)) text = null;
+                    location = FreezeLogRepository.locationInfo(context.getCacheDir());
                 }
                 else log = new FreezeLogTimeline(FreezeLogRepository.read(context.getCacheDir()));
             } catch (Exception failure) {
                 if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
                 error = failure.getMessage() != null ? failure.getMessage() : "请检查 Root 权限";
             }
-            final String result = text;
+            final FreezeLogRepository.LocationInfo result = location;
             final FreezeLogTimeline timeline = log;
             final String failure = error;
             mainHandler.post(() -> {
@@ -615,7 +616,7 @@ public class ConfigPresenter implements ConfigActions {
                     callback.onFreezeLogDeleted();
                     toast("日志已删除，后续检查会重新生成");
                 } else if (operation == 2) {
-                    if (result != null) callback.onOpenFreezeLocation(result);
+                    if (result != null) callback.onOpenFreezeLocation(result.path, result.exists);
                 } else callback.onShowFreezeLog(timeline);
             });
         }, "freeze-log-operation").start();

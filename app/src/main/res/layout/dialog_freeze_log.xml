@@ -9,6 +9,7 @@
 
     <!-- 与备份弹窗共用 Skia 卡片和主题；正文独立滚动，标题与操作固定。 -->
     <com.deepseekharness.app.ui.ModernCardView
+        android:id="@+id/freeze_log_card"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:orientation="vertical"
@@ -16,8 +17,10 @@
         app:cardRadius="20dp">
 
         <LinearLayout
+            android:id="@+id/freeze_log_header"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:baselineAligned="false"
             android:gravity="center_vertical"
             android:orientation="horizontal">
             <FrameLayout
@@ -35,10 +38,13 @@
                     app:tint="@color/primary" />
             </FrameLayout>
             <TextView
+                android:id="@+id/freeze_log_title"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:layout_marginStart="12dp"
+                android:ellipsize="end"
+                android:maxLines="2"
                 android:text="冻结日志"
                 android:textColor="@color/text"
                 android:textSize="18sp"
@@ -47,8 +53,10 @@
                 android:id="@+id/freeze_log_mode"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
                 android:minHeight="48dp"
                 android:paddingHorizontal="12dp"
+                android:paddingVertical="8dp"
                 android:background="@drawable/m3_btn_tonal_expressive"
                 android:stateListAnimator="@animator/btn_press_scale"
                 android:text="看原文"
@@ -100,52 +108,65 @@
         </ScrollView>
 
         <LinearLayout
+            android:id="@+id/freeze_log_actions"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
-            android:orientation="horizontal">
+            android:orientation="vertical">
+            <LinearLayout
+                android:id="@+id/freeze_log_secondary_actions"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:baselineAligned="false"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <Button
+                    android:id="@+id/freeze_log_delete"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="8dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/m3_btn_tonal_expressive"
+                    android:stateListAnimator="@animator/btn_press_scale"
+                    android:text="删除日志"
+                    android:textAllCaps="false"
+                    android:textColor="@color/primary"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+                <Button
+                    android:id="@+id/freeze_log_location"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="8dp"
+                    android:layout_marginStart="10dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/m3_btn_tonal_expressive"
+                    android:stateListAnimator="@animator/btn_press_scale"
+                    android:text="日志位置"
+                    android:textAllCaps="false"
+                    android:textColor="@color/primary"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
             <Button
-                android:id="@+id/freeze_log_delete"
-                android:layout_width="0dp"
+                android:id="@+id/freeze_log_close"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:minHeight="48dp"
-                android:paddingHorizontal="6dp"
-                android:layout_weight="1"
-                android:background="@drawable/m3_btn_tonal_expressive"
+                android:layout_marginTop="10dp"
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="8dp"
+                android:background="@drawable/m3_btn_primary_expressive"
                 android:stateListAnimator="@animator/btn_press_scale"
-                android:text="删除日志"
+                android:text="关闭"
                 android:textAllCaps="false"
-                android:textColor="@color/primary"
-                android:textSize="14sp"
-                android:textStyle="bold" />
-            <Button
-                android:id="@+id/freeze_log_location"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:minHeight="48dp"
-                android:paddingHorizontal="6dp"
-                android:layout_marginStart="10dp"
-                android:layout_weight="1"
-                android:background="@drawable/m3_btn_tonal_expressive"
-                android:stateListAnimator="@animator/btn_press_scale"
-                android:text="打开日志位置"
-                android:textAllCaps="false"
-                android:textColor="@color/primary"
-                android:textSize="14sp"
+                android:textColor="@color/accent_on"
+                android:textSize="15sp"
                 android:textStyle="bold" />
         </LinearLayout>
-        <Button
-            android:id="@+id/freeze_log_close"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:minHeight="48dp"
-            android:layout_marginTop="10dp"
-            android:background="@drawable/m3_btn_primary_expressive"
-            android:stateListAnimator="@animator/btn_press_scale"
-            android:text="关闭"
-            android:textAllCaps="false"
-            android:textColor="@color/accent_on"
-            android:textSize="15sp"
-            android:textStyle="bold" />
     </com.deepseekharness.app.ui.ModernCardView>
 </FrameLayout>

@@ -30,38 +30,60 @@ final class FreezeLogAdapter extends BaseAdapter {
         this.accent = accent;
     }
 
-    /** 横屏、分屏或系统大字挤占正文时，四个操作合并为一行，可横向滚动。 */
-    static void fitShortWindow(View root) {
-        root.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
-            @Override public void onLayoutChange(View v, int l, int t, int r, int b,
-                                                 int oldL, int oldT, int oldR, int oldB) {
-                View body = root.findViewById(R.id.freeze_log_entries);
-                if (body.getVisibility() == View.GONE) body = root.findViewById(R.id.freeze_log_scroll);
-                float density = root.getResources().getDisplayMetrics().density;
-                if (b <= t || body.getHeight() >= 116 * density) return;
-                root.removeOnLayoutChangeListener(this);
-                int gap = Math.round(6 * density);
-                LinearLayout card = (LinearLayout) body.getParent();
-                root.setPadding(gap, gap, gap, gap);
-                card.setPadding(gap * 2, gap, gap * 2, gap);
-                root.findViewById(R.id.freeze_log_hint).setVisibility(View.GONE);
-                android.widget.HorizontalScrollView bar = new android.widget.HorizontalScrollView(root.getContext());
-                LinearLayout row = new LinearLayout(root.getContext());
-                bar.addView(row);
-                for (int id : new int[]{R.id.freeze_log_mode, R.id.freeze_log_close,
-                        R.id.freeze_log_location, R.id.freeze_log_delete}) {
-                    Button button = root.findViewById(id);
-                    ViewGroup parent = (ViewGroup) button.getParent();
-                    if (parent != card) parent.setVisibility(View.GONE);
-                    parent.removeView(button);
-                    LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    params.setMarginEnd(gap);
-                    row.addView(button, params);
+    /** 按真实可用窗口尺寸和系统字号应用留白与底栏布局，绝不隐藏标题行，也不把四钮塞入横向滚动条。 */
+    static void applyLayout(View root, FreezeLogDialogLayout.Spec spec) {
+        if (root == null || spec == null) return;
+        float density = root.getResources().getDisplayMetrics().density;
+        int outerPad = Math.round(spec.outerPaddingDp * density);
+        int cardPad = Math.round(spec.cardPaddingDp * density);
+        int gap = Math.round(spec.sectionGapDp * density);
+
+        root.setPadding(outerPad, outerPad, outerPad, outerPad);
+        View card = root.findViewById(R.id.freeze_log_card);
+        if (card != null) card.setPadding(cardPad, cardPad, cardPad, cardPad);
+        View header = root.findViewById(R.id.freeze_log_header);
+        if (header != null) header.setVisibility(View.VISIBLE);
+        View hint = root.findViewById(R.id.freeze_log_hint);
+        if (hint != null) hint.setVisibility(spec.showHint ? View.VISIBLE : View.GONE);
+
+        setTopMargin(root.findViewById(R.id.freeze_log_entries), gap);
+        setTopMargin(root.findViewById(R.id.freeze_log_scroll), gap);
+        setTopMargin(root.findViewById(R.id.freeze_log_actions), gap);
+
+        if (spec.singleRowFooter) {
+            LinearLayout secondaryRow = root.findViewById(R.id.freeze_log_secondary_actions);
+            Button delete = root.findViewById(R.id.freeze_log_delete);
+            Button location = root.findViewById(R.id.freeze_log_location);
+            Button close = root.findViewById(R.id.freeze_log_close);
+            if (secondaryRow != null && close != null) {
+                ViewGroup oldParent = (ViewGroup) close.getParent();
+                if (oldParent != null && oldParent != secondaryRow) {
+                    oldParent.removeView(close);
                 }
-                card.addView(bar, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                LinearLayout.LayoutParams closeParams = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                closeParams.setMarginStart(gap);
+                if (close.getParent() != secondaryRow) {
+                    secondaryRow.addView(close, closeParams);
+                } else {
+                    close.setLayoutParams(closeParams);
+                }
+                if (location != null && location.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                    ((ViewGroup.MarginLayoutParams) location.getLayoutParams()).setMarginStart(gap);
+                }
+                if (delete != null) delete.setTextSize(13f);
+                if (location != null) location.setTextSize(13f);
+                close.setTextSize(13f);
             }
-        });
+        }
+    }
+
+    private static void setTopMargin(View view, int topMarginPx) {
+        if (view != null && view.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams params = (ViewGroup.MarginLayoutParams) view.getLayoutParams();
+            params.topMargin = topMarginPx;
+            view.setLayoutParams(params);
+        }
     }
 
     static void bind(View root, FreezeLogTimeline log, int accent) {
@@ -86,6 +108,10 @@ final class FreezeLogAdapter extends BaseAdapter {
         }
 
         FreezeLogAdapter adapter = new FreezeLogAdapter(log, accent);
+        mode.setVisibility(View.VISIBLE);
+        mode.setText("看原文");
+        list.setVisibility(View.VISIBLE);
+        scroll.setVisibility(View.GONE);
         list.setAdapter(adapter);
         list.setOnItemClickListener((parent, row, position, id) -> {
             adapter.expanded = adapter.expanded == position ? -1 : position;

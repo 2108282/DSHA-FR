@@ -35,8 +35,24 @@ public final class FreezeLogRepository {
         return SELECT_LOG + "if [ -f \"$LOG\" ]; then : > \"$LOG\"; fi";
     }
 
+    public static final class LocationInfo {
+        public final String path;
+        public final boolean exists;
+
+        public LocationInfo(String path, boolean exists) {
+            this.path = path;
+            this.exists = exists;
+        }
+    }
+
     static String locationCommand() {
         return SELECT_LOG + "[ -d \"${LOG%/*}\" ] || { echo '冻结日志目录不存在' >&2; exit 1; }; printf '%s' \"$LOG\"";
+    }
+
+    static String locationInfoCommand() {
+        return SELECT_LOG
+                + "[ -d \"${LOG%/*}\" ] || { echo '冻结日志目录不存在' >&2; exit 1; }; "
+                + "if [ -f \"$LOG\" ]; then printf '1\\n%s' \"$LOG\"; else printf '0\\n%s' \"$LOG\"; fi";
     }
 
     static String deleteCommand() {
@@ -44,11 +60,28 @@ public final class FreezeLogRepository {
         return SELECT_LOG + "rm -f -- \"$LOG\"";
     }
 
+    static LocationInfo parseLocationInfo(String raw) throws IOException {
+        if (raw == null || raw.length() < 3 || raw.charAt(1) != '\n'
+                || (raw.charAt(0) != '0' && raw.charAt(0) != '1')) {
+            throw new IOException("冻结日志返回了异常位置");
+        }
+        String path = raw.substring(2);
+        if (!PATH.equals(path) && !FALLBACK_PATH.equals(path)) {
+            throw new IOException("冻结日志返回了异常位置");
+        }
+        return new LocationInfo(path, raw.charAt(0) == '1');
+    }
+
     /** 返回宿主真实文件位置，不创建副本。 */
     public static String location(File cacheDir) throws IOException, InterruptedException {
         String result = execute(cacheDir, locationCommand());
         if (!PATH.equals(result) && !FALLBACK_PATH.equals(result)) throw new IOException("冻结日志返回了异常位置");
         return result;
+    }
+
+    /** 返回宿主真实文件位置及当前是否存在（仅核对普通文件，不把目录/权限错误误报为缺失）。 */
+    public static LocationInfo locationInfo(File cacheDir) throws IOException, InterruptedException {
+        return parseLocationInfo(execute(cacheDir, locationInfoCommand()));
     }
 
     public static void delete(File cacheDir) throws IOException, InterruptedException {
