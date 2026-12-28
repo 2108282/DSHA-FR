@@ -24,6 +24,7 @@ class PublicRootfsExportTest(unittest.TestCase):
             'root/.dsh/mobile-access/devices.json',
             'root/.dsh/.credentials.yaml', 'root/.dsh/.bridge_token',
             'root/.dsh/.auth_url', 'root/.dsh/.launch_token',
+            'root/.dsh/freezer-v1/plan', 'root/.dsh/freezer-v1/state',
             'root/.dsh/.lan_native_pid', 'root/.dsh/.lan_public_host', 'root/.dsh/.lan_public_pid',
             'root/.dsh/app.uid', 'root/.dsh/prompt-custom.json',
             'root/.dsh/profiles/web/pnpm-lock.yaml',

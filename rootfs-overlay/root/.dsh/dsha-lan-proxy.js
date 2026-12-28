@@ -9,7 +9,7 @@
  * 3. 只清理逐跳与不可信转发头；当前外部地址的来源信任由 DSH 宿主部署适配层校验。
  * 4. DSH 返回 401/403 时原样透传；超时、断连或错误均不自动授权或重放请求。
  * 5. 【全双工流与 WebSocket 穿透】：完整支持 Terminal、Remote Mux (/api/remote.mux) 及 EventSource 长连接；
- * 6. 保留休眠唤醒与本地 TCP backlog 看门狗；桥 Token 仅用于内部休眠状态通知。
+ * 6. 仅从通过代理入口检查的 HTTP/WS 流量唤醒，不以 3080 队列或探活为依据。
  */
 
 const http = require('http');
@@ -73,12 +73,39 @@ function getBackendPid() {
     try {
       if (fs.existsSync(p)) {
         const pidStr = fs.readFileSync(p, 'utf8').trim();
-        const pid = parseInt(pidStr, 10);
-        if (pid && !isNaN(pid)) return pid;
+        if (/^[1-9]\d{0,8}$/.test(pidStr) && Number(pidStr) > 1) return Number(pidStr);
       }
     } catch (e) {}
   }
   return null;
+}
+
+function resumeFrozenChildren(pid) {
+  const list = '/root/.dsh/freezer-v1/children';
+  let children;
+  try {
+    // 空名单也有意义：未由冻结脚本暂停的作业必须保持原状。
+    children = fs.readFileSync(list, 'utf8').split('\n').filter(Boolean).map(line => {
+      if (!/^[1-9]\d{0,8} \d+$/.test(line)) throw new Error('invalid child identity');
+      return line.split(' ');
+    });
+  } catch (err) {
+    if (err.code !== 'ENOENT') return false;
+    // 仅兼容升级前已经冻结、没有身份清单的核心。
+    if (!fs.existsSync('/root/.dsh/freezer.state') && !fs.existsSync('/data/adb/dsha/run/freezer.state')) return false;
+    children = fs.readdirSync('/proc').filter(f => /^[1-9]\d{0,8}$/.test(f)).map(f => [f]);
+  }
+  for (const [child, ticks] of children) {
+    try {
+      const stat = fs.readFileSync(`/proc/${child}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(') ') + 2).split(' ');
+      if (fields[1] !== String(pid) || fields[0] !== 'T' || (ticks && fields[19] !== ticks)) continue;
+      process.kill(Number(child), 'SIGCONT');
+    } catch (err) {
+      if (err.code !== 'ENOENT' && err.code !== 'ESRCH') return false;
+    }
+  }
+  return true;
 }
 
 function ensureBackendAwake(trigger) {
@@ -89,29 +116,27 @@ function ensureBackendAwake(trigger) {
     const statPath = `/proc/${pid}/stat`;
     if (!fs.existsSync(statPath)) return false;
     const statContent = fs.readFileSync(statPath, 'utf8');
-    const parts = statContent.split(' ');
-    const state = parts[2]; // 进程状态代码 (T 为 SIGSTOP 冻结挂起)
+    const parts = statContent.slice(statContent.lastIndexOf(') ') + 2).split(' ');
+    const state = parts[0]; // comm 可以包含空格
 
     if (state === 'T') {
+      // 旧 PID 文件不能恢复被复用的无关进程。显式手动测试可能没有 Host 快照。
+      const args = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+      if (!args.some((s, i) => s === '/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js' && args[i + 1] === 'web')) return false;
+      // 先恢复匹配的子进程。失败保留主进程和恢复清单供下一次显式进入重试。
+      if (!resumeFrozenChildren(pid)) return false;
       try {
         process.kill(pid, 'SIGCONT');
-      } catch (e) {}
+      } catch (e) { return false; }
 
-      // 原地同步解冻子进程树
-      try {
-        const childProcDirs = fs.readdirSync('/proc');
-        for (const f of childProcDirs) {
-          if (!/^\d+$/.test(f)) continue;
-          try {
-            const pstat = fs.readFileSync(`/proc/${f}/stat`, 'utf8');
-            const pparts = pstat.split(' ');
-            if (pparts[3] === String(pid) && pparts[2] === 'T') {
-              process.kill(parseInt(f, 10), 'SIGCONT');
-            }
-          } catch (e) {}
-        }
-      } catch (e) {}
-
+      // APK 桥若尚未恢复，仍须把深睡后的时钟变化交给 Host 重新校准。
+      if (/^\d+$/.test(parts[19])) {
+        try {
+          const path = '/root/.dsh/freezer-v1/resume';
+          fs.writeFileSync(path + '.lan', `1 ${pid} ${parts[19]}\n`, { mode: 0o600 });
+          fs.renameSync(path + '.lan', path);
+        } catch (e) {}
+      }
       // 原地清理休眠标记文件 (容器内与宿主双路径)
       try { fs.unlinkSync('/root/.dsh/freezer.state'); } catch (e) {}
       try { fs.unlinkSync('/data/adb/dsha/run/freezer.state'); } catch (e) {}
@@ -355,65 +380,5 @@ process.on('SIGUSR1', () => {
 server.listen(LAN_PORT, LAN_HOST, () => {
   console.log(`[DSHA LAN Proxy] 已启动，监听 ${LAN_HOST}:${LAN_PORT}，转发至 127.0.0.1:${BACKEND_PORT}（DSH 原生鉴权）`);
 
-  // ------------------------------------------------------------
-  // 3080 本地内核网络敲门侦测看门狗 (Zero-Overhead TCP Backlog Snooper)
-  // 当 DSH 主进程处于 SIGSTOP (T) 冻结态时，内核在底层仍然会完成 TCP 握手。
-  // 此时 /proc/net/tcp 中 3080 的 rx_queue > 0。
-  // 侦测到敲门信号瞬间原地唤醒，浏览器访问 3080 无感透明秒开！
-  // 扫描周期按规范设为 1.5s 一次，兼顾秒开响应与零底噪。
-  // ------------------------------------------------------------
-  const hexPort3080 = ':' + BACKEND_PORT.toString(16).toUpperCase().padStart(4, '0');
-
-  function checkBacklogLoop() {
-    try {
-      const pid = getBackendPid();
-      if (!pid) {
-        setTimeout(checkBacklogLoop, 1500);
-        return;
-      }
-      const statPath = `/proc/${pid}/stat`;
-      if (!fs.existsSync(statPath)) {
-        setTimeout(checkBacklogLoop, 1500);
-        return;
-      }
-      const pstat = fs.readFileSync(statPath, 'utf8');
-      const pparts = pstat.split(' ');
-      const isFrozen = (pparts[2] === 'T');
-
-      if (!isFrozen) {
-        // 未休眠时 1.5 秒检测一次，CPU 占用完全为 0
-        setTimeout(checkBacklogLoop, 1500);
-        return;
-      }
-
-      // 休眠状态下：检查 /proc/net/tcp 队列
-      const tcpContent = fs.readFileSync('/proc/net/tcp', 'utf8');
-      let incomingCount = 0;
-      for (const line of tcpContent.split('\n')) {
-        if (line.includes(hexPort3080) && line.includes(' 0A ')) {
-          const parts = line.trim().split(/\s+/);
-          if (parts[4]) {
-            const q = parts[4].split(':');
-            incomingCount = parseInt(q[1] || '0', 16);
-          }
-          break;
-        }
-      }
-
-      if (incomingCount > 0) {
-        // 发现浏览器在敲门！立即解冻！
-        ensureBackendAwake(`浏览器访问3080(${incomingCount}个请求敲门)`);
-        setTimeout(checkBacklogLoop, 1500);
-        return;
-      }
-
-      // 处于休眠中但尚无请求：1.5s 周期轮询
-      setTimeout(checkBacklogLoop, 1500);
-    } catch (e) {
-      setTimeout(checkBacklogLoop, 1500);
-    }
-  }
-
-  // 延后启动看门狗循环 (1.5s)
-  setTimeout(checkBacklogLoop, 1500);
+  // 本机入口由 APK 显式 wake；任意程序都能产生 TCP backlog，不能据此推断用户意图。
 });

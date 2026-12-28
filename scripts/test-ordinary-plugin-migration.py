@@ -326,6 +326,11 @@ timeout() { shift; "$@"; }
                 expected.add("rootfs-overlay/root/.dsh/" + name)
             coordinated = set(archive.read("coordinated-update.list").decode().splitlines())
             self.assertIn("scripts/start.sh", coordinated)
+            for name in ("dsha-freezer.patch.yml", "dsha-freezer.cjs", "freezer-activity.cjs", "freezer-bridge.cjs"):
+                entry = "rootfs-overlay/root/.dsh/" + name
+                expected.add(entry)
+                self.assertIn(entry, coordinated)
+                self.assertEqual(archive.read(entry), (REPO / entry).read_bytes(), name)
             for name in GUIDE_FILES:
                 entry = "rootfs-overlay/root/dsha-device-shell-guide/" + name
                 expected.add(entry)
@@ -394,7 +399,8 @@ timeout() { shift; "$@"; }
         self.assertEqual((REPO / "rootfs-overlay/root/.dsh/plugin-manager.py").read_bytes(),
                          (data / "rootfs/root/.dsh/plugin-manager.py").read_bytes())
         # Native LAN migration must not install half of its protocol when scripts were skipped.
-        for name in ("dsha-lan-proxy.js", "dsha-lan-config.js", "dsha-lan-runtime.js", "dsha-lan.patch.yml"):
+        for name in ("dsha-lan-proxy.js", "dsha-lan-config.js", "dsha-lan-runtime.js", "dsha-lan.patch.yml",
+                     "dsha-freezer.patch.yml", "dsha-freezer.cjs", "freezer-activity.cjs", "freezer-bridge.cjs"):
             self.assertFalse((data / 'rootfs/root/.dsh' / name).exists())
         # The old startup script does not expose the bundled skill directory.
         self.assertEqual((guide / "lib/index.js").read_text(), "original full guide")

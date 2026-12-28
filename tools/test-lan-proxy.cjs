@@ -129,6 +129,8 @@ async function fixture(t, config = {}) {
       },
       readdirSync(path) { assert.equal(path, '/proc'); return ['600', '601']; },
       unlinkSync(path) { state.files.delete(path); },
+      writeFileSync(path, value) { state.files.set(path, value); },
+      renameSync(from, to) { state.files.set(to, state.files.get(from)); state.files.delete(from); },
       appendFileSync(path, value) { state.logs.push(value); }
     };
     const sandbox = { process: proc, Buffer, URL, encodeURIComponent,
@@ -581,16 +583,17 @@ test('upstream errors/header timeouts return 502 once, without reauthorizing or 
   assert.equal(f.logins, 0);
 });
 
-test('awake and zero-backlog watcher retain only internal bridge duties, never browser token injection', options, async t => {
+test('proxy wakes only the intended backend, not a local TCP backlog, and signals recalibration', options, async t => {
   const f = await fixture(t);
   const bridgeToken = 'fixture-bridge-only/+&';
   f.files.set('/root/.dsh/dsh.pid', '600');
-  f.files.set('/proc/600/stat', '600 (fixture) T 1');
+  f.files.set('/proc/600/stat', '600 (fixture node) T 1 ' + '0 '.repeat(17) + '1234 0');
+  f.files.set('/proc/600/cmdline', 'node\0/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js\0web\0');
   f.files.set('/proc/601/stat', '601 (fixture-child) T 600');
   f.files.set('/root/.dsh/freezer.state', 'frozen');
   f.files.set('/root/.dsh/.bridge_token', bridgeToken);
   assert.equal((await f.request('/', { cookie: signedCookie })).status, 200);
-  assert.deepEqual(f.signals, [{ pid: 600, signal: 'SIGCONT' }, { pid: 601, signal: 'SIGCONT' }]);
+  assert.deepEqual(f.signals, [{ pid: 601, signal: 'SIGCONT' }, { pid: 600, signal: 'SIGCONT' }]);
   assert.equal(f.files.has('/root/.dsh/freezer.state'), false);
   assert.equal(f.bridgeRequests.length, 1);
   assert.equal(new URL(f.bridgeRequests[0]).searchParams.get('token'), bridgeToken);
@@ -598,10 +601,34 @@ test('awake and zero-backlog watcher retain only internal bridge duties, never b
   f.files.set('/proc/600/stat', '600 (fixture) T 1');
   const port = f.outbound[0].port.toString(16).toUpperCase().padStart(4, '0');
   f.files.set('/proc/net/tcp', ` 0: 0100007F:${port} 00000000:0000 0A 00000000:00000001\n`);
-  assert.equal(typeof f.watcher, 'function');
-  f.watcher();
-  assert.equal(f.bridgeRequests.length, 2);
-  assert.equal(f.signals.filter(signal => signal.pid === 600).length, 2);
+  assert.equal(f.watcher, null);
+  assert.equal(f.files.get('/root/.dsh/freezer-v1/resume'), '1 600 1234\n');
+  assert.equal(f.bridgeRequests.length, 1);
+  assert.equal(f.signals.filter(signal => signal.pid === 600).length, 1);
   assert.ok(!f.logs.join(' ').includes(bridgeToken));
   assert.equal(f.outbound.length, 1);
+});
+
+test('LAN wake respects recorded child identities and preserves a failed thaw for retry', options, async t => {
+  const f = await fixture(t);
+  const stat = (pid, parent, ticks) => `${pid} (fixture node) T ${parent} ` + '0 '.repeat(17) + `${ticks} 0`;
+  f.files.set('/root/.dsh/dsh.pid', '600');
+  f.files.set('/proc/600/stat', stat(600, 1, 1234));
+  f.files.set('/proc/600/cmdline', 'node\0/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js\0web\0');
+  f.files.set('/proc/601/stat', stat(601, 600, 11)); // already paused by user
+  f.files.set('/proc/602/stat', stat(602, 600, 22)); // recycled pid
+  f.files.set('/proc/603/stat', stat(603, 600, 33));
+  f.files.set('/root/.dsh/freezer.state', 'FROZEN');
+  const list = '/root/.dsh/freezer-v1/children';
+  f.files.set(list, '602 21\n603 33\n');
+  const send = f.proc.kill;
+  f.proc.kill = () => { throw new Error('mock CONT failure'); };
+  await f.request('/', { cookie: signedCookie });
+  assert.equal(f.files.has('/root/.dsh/freezer.state'), true);
+  assert.equal(f.files.has('/root/.dsh/freezer-v1/resume'), false);
+  f.proc.kill = send;
+  await f.request('/', { cookie: signedCookie });
+  assert.deepEqual(f.signals.map(s => s.pid), [603, 600]);
+  assert.equal(f.files.get(list), '602 21\n603 33\n');
+  assert.equal(f.files.has('/root/.dsh/freezer.state'), false);
 });

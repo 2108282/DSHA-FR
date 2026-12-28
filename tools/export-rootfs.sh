@@ -559,6 +559,8 @@ PY_SMOOTH
         "--exclude=./root/.dsh/connected_devices.json"
         "--exclude=./root/.dsh/taskset"
         "--exclude=./root/.dsh/freezer.state"
+        "--exclude=./root/.dsh/freezer-v1"
+        "--exclude=./root/.dsh/freezer-v1/*"
         "--exclude=./root/.dsh.pre-restore*"
         "--exclude=./root/.dsh/__pycache__"
         "--exclude=./root/.dsh/repair-builtin.log"

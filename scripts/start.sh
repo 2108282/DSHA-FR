@@ -1180,6 +1180,11 @@ if [ -f "$ROOTFS/root/.dsh/dsha-startup-log.js" ] && [ -f "$ROOTFS/root/.dsh/dsh
     PATCH_ARG="$PATCH_ARG --patch /root/.dsh/dsha-startup.patch.yml"
     PLUGIN_PATCH_ENABLED=1
 fi
+# 独立 Host 监控，不覆盖底包通知插件。载荷不完整时不阻断启动；脚本缺少实时许可会拒绝自动冻结。
+if [ -f "$ROOTFS/root/.dsh/dsha-freezer.patch.yml" ] && [ -f "$ROOTFS/root/.dsh/dsha-freezer.cjs" ] &&
+    [ -f "$ROOTFS/root/.dsh/freezer-activity.cjs" ] && [ -f "$ROOTFS/root/.dsh/freezer-bridge.cjs" ]; then
+    PATCH_ARG="$PATCH_ARG --patch /root/.dsh/dsha-freezer.patch.yml"
+fi
 mkdir -p "$ROOTFS/root/.dsh/logs" 2>/dev/null || true
 : > "$STARTUP_EVENT_FILE" 2>/dev/null || true
 rm -f "$LOCAL_AUTH_FILE" "$ROOTFS/root/.dsh/.launch_token" "$ROOTFS/root/.dsh/.lan_public_host" "$ROOTFS/root/.dsh/.lan_public_pid" "$ROOTFS/root/.dsh/.lan_native_pid" 2>/dev/null || true

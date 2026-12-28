@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 """冻结日志回归：使用临时文件及伪 /proc，所有信号/电源/通知操作均替换为桩。"""
-import json
-import os
 from pathlib import Path
 import shlex
 import subprocess
 import tempfile
-import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -14,25 +11,36 @@ SCRIPT = REPO / 'scripts/idle-freezer.sh'
 MIRROR = REPO / 'magisk-module/scripts/idle-freezer.sh'
 
 
-class IdleFreezerTest(unittest.TestCase):
+class FreezerFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='dsha-freezer-test-')
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.proc = self.root / 'proc'
         self.proc.mkdir()
-        self.sessions = self.root / 'storages/session_projcache/sessions'
-        self.sessions.mkdir(parents=True)
+        self.guard = self.root / 'freezer-v1'
+        self.guard.mkdir()
         self.log = self.root / 'test.log'
+        self.events = self.root / 'effects'
+        self.events.touch()
+        self.epoch = 2_000_000_000
+        self.pid = 55555
+        self.snapshot()
         (self.root / 'enabled').touch()
-        (self.root / 'dsh.pid').write_text('55555')
-        self.process(55555, 'dsh', 'S', 'node')
+        (self.root / 'dsh.pid').write_text(str(self.pid))
+        random = self.proc / 'sys/kernel/random'
+        random.mkdir(parents=True)
+        (random / 'uuid').write_text('request-test-1\n')
+        self.process(self.pid, 'node', 'S', '/usr/local/bin/node /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js web')
         text = SCRIPT.read_text()
-        self.functions = text[text.index('acquire_wakelock() {'):text.index('\ncase "$1" in')]
-        self.functions = self.functions.replace('/proc/', str(self.proc) + '/')
+        # Include the production thresholds: the boundary tests must detect a changed shipped value.
+        functions = text[text.index('IDLE_THRESHOLD_SCREEN_ON='):text.index('\ncase "$1" in')]
+        # Redirect every sensitive path, even where a function is additionally stubbed below.
+        for prefix in ('/proc/', '/dev/memcg/', '/sys/power/', '/data/adb/dsha/'):
+            functions = functions.replace(prefix, str(self.root) + prefix)
         self.setup = f'''
-ROOTFS=""
 RUN_DIR={shlex.quote(str(self.root))}
+ROOTFS="$RUN_DIR/rootfs"
 DSH_DIR="$RUN_DIR"
 FREEZER_LOG="$RUN_DIR/test.log"
 FREEZER_PID_FILE="$RUN_DIR/freezer.pid"
@@ -40,56 +48,107 @@ PID_FILE="$RUN_DIR/dsh.pid"
 STATE_FILE="$RUN_DIR/freezer.state"
 ENABLED_FILE="$RUN_DIR/enabled"
 WHITELIST_FILE="$RUN_DIR/idle-freeze-whitelist.conf"
-CHECK_INTERVAL_SCREEN_ON=600
-CHECK_INTERVAL_SCREEN_OFF=600
-IDLE_THRESHOLD_SCREEN_ON=1800
-IDLE_THRESHOLD_SCREEN_OFF=300
-{self.functions}
-# Never execute real signals, power operations, notifications or a daemon wait.
-kill() {{ [ "$1" = '-0' ]; }}
-release_wakelock() {{ :; }}
-acquire_wakelock() {{ :; }}
-notify_core_state() {{ :; }}
-freeze_process_tree() {{ printf 'FAKE_FREEZE %s\\n' "$1" >> "$FREEZER_LOG"; }}
-is_screen_on() {{ [ "${{SCREEN_OFF:-0}}" != 1 ]; }}
-pgrep() {{ printf '%s' "${{WORKERS:-}}"; }}
-sleep() {{
-    checks=$((${{checks:-0}} + 1))
-    [ "$checks" -lt 2 ] || exit 0
-}}
+CONTROL_LOCK="$RUN_DIR/control.lock"
+GUARD="$RUN_DIR/freezer-v1"
+CHILDREN="$GUARD/children"
+ALARM="$RUN_DIR/freezer.alarm"
+RESUMED="$RUN_DIR/freezer.resumed"
+SCRIPT_PATH="$RUN_DIR/fake-script"
+{functions}
+''' + r'''
+# Replace all real signals, timers, power operations, host mounts, broadcasts and daemon starts.
+date() { if [ "$1" = +%s ]; then echo 2000000000; else echo '2033-05-18 00:00:00'; fi; }
+record() { printf '%s\n' "$*" >> "$RUN_DIR/effects"; }
+kill() {
+    record "$@"
+    case "$1" in
+        -STOP)
+            [ "${FAIL_STOP:-0}" != 1 ] || return 1
+            [ "$PENDING_STOP" != "$2" ] || return 0
+            [ "${NO_STOP:-0}" = 1 ] || sed -i 's/) S /) T /' "$RUN_DIR/proc/$2/stat"
+            [ "${CHANGED_AFTER_STOP:-0}" != 1 ] || sed -i 's/ ok / agent /' "$GUARD/state"
+            ;;
+        -CONT)
+            [ "${FAIL_CONT:-0}" != 1 ] || return 1
+            [ "$FAIL_CHILD" != "$2" ] || return 1
+            [ "$NO_CHILD" != "$2" ] || return 0
+            sed -i 's/) T /) S /' "$RUN_DIR/proc/$2/stat" ;;
+    esac
+}
+release_wakelock() { record release; }
+acquire_wakelock() { record hold "$1"; [ "${FAIL_LOCK:-0}" != 1 ]; }
+notify_core_state() { record notify "$@"; }
+prepare_storage_for_freeze() { record storage; }
+start_daemon() { record start; [ "${FAIL_DAEMON:-0}" != 1 ]; }
+is_daemon_alive() { DAEMON_PID=88888; [ "${FAIL_DAEMON:-0}" != 1 ]; }
+is_screen_on() { [ "${SCREEN_OFF:-0}" != 1 ]; }
+pgrep() {
+    [ "$2" = 55555 ] || { [ -n "$NESTED" ] && { echo "$NESTED"; return 0; }; return 1; }
+    [ -n "$WORKERS" ] || return 1
+    printf '%s' "$WORKERS"
+}
+sleep() {
+    [ -f "$GUARD/request" ] && [ ! -f "$GUARD/reply" ] || return 0
+    read -r v pid ticks rev nonce < "$GUARD/request"
+    case "$REPLY" in
+        none) return 0 ;;
+        wrong) nonce=wrong ;;
+        changed) sed -i 's/ 42 / 43 /' "$GUARD/state" ;;
+        work) sed -i 's/ ok / agent /' "$GUARD/state" ;;
+        approval) printf '{"active":true}' > "$DSH_DIR/.approval_status.json" ;;
+        screen) SCREEN_OFF=0 ;;
+        child) WORKERS=72009 ;;
+    esac
+    sed -i "s/ ok - / ok $nonce /" "$GUARD/state"
+    cp "$GUARD/state" "$GUARD/reply"
+    [ "$REPLY" != mismatch ] || sed -i 's/ ok / agent /' "$GUARD/state"
+}
+wait_event() { record wait "$1"; EXITING=1; }
 '''
+
+    def snapshot(self, *, pid=55555, ticks=991, rev=42, age=1900, stale=0, ready=1,
+                 active=0, due=0, version=0, ack=0, reason='ok', ttys='-'):
+        (self.guard / 'state').write_text(
+            f'1 {pid} {ticks} {rev} {self.epoch-stale} {ready} {active} {self.epoch-age} '
+            f'{due} {version} {ack} {reason} - {ttys}\n')
 
     def process(self, pid, comm, state, command):
         entry = self.proc / str(pid)
-        entry.mkdir()
-        (entry / 'stat').write_text(f'{pid} ({comm}) {state} 55555 0 0\n')
+        entry.mkdir(exist_ok=True)
+        (entry / 'stat').write_text(f'{pid} ({comm}) {state} 55555 {pid} {pid} 1 {pid} ' + '0 ' * 13 + '991\n')
         (entry / 'comm').write_text(comm + '\n')
         (entry / 'cmdline').write_bytes(command.encode().replace(b' ', b'\0') + b'\0')
-        (entry / 'exe').symlink_to('/usr/bin/' + command.split()[0])
+        command_path = command.split()[0]
+        if not command_path.startswith('/'):
+            command_path = '/usr/bin/' + command_path
+        binary = self.root / 'rootfs' / command_path.lstrip('/')
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.touch()
+        (entry / 'exe').symlink_to(binary)
 
-    def session(self, name='session-abc', title='测试对话', age=10):
-        path = self.sessions / (name + '.json')
-        path.write_text(json.dumps({'version': 7, 'record': {'rows': {'title': {'val': title}}}}))
-        stamp = time.time() - age
-        os.utime(path, (stamp, stamp))
-        return path
-
-    def run_shell(self, suffix='do_daemon', **env):
-        result = subprocess.run(['sh', '-c', self.setup + '\n' + suffix],
-                                env=dict(os.environ, **env), text=True, capture_output=True, timeout=10)
+    def run_shell(self, suffix='do_daemon', shell=('sh',), **env):
+        # Use only standard tools in the temporary tree; never inherit device wrappers,
+        # approval hooks, user startup scripts or bridge environment variables.
+        result = subprocess.run([*shell, '-c', self.setup + '\n' + suffix], cwd=self.root,
+                                env=dict(PATH='/usr/bin:/bin', HOME=str(self.root), **env),
+                                text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, '')
+        self.stdout = result.stdout
         return self.log.read_text() if self.log.exists() else result.stdout
 
+
+class IdleFreezerTest(FreezerFixture):
     def test_mirror_and_syntax(self):
         self.assertEqual(SCRIPT.read_bytes(), MIRROR.read_bytes())
+        self.assertIn('CHILDREN="$GUARD/children"', SCRIPT.read_text())
         subprocess.run(['sh', '-n', str(SCRIPT)], check=True)
 
     def test_full_and_lite_ship_same_host_freezer(self):
         build = (REPO / 'scripts/build-module.sh').read_text()
         lite = build.split('# 完整包编译流程', 1)[0]
         full = build.split('# 完整包编译流程', 1)[1]
-        self.assertIn('cp -rf "$MODULE_DIR/scripts/"* "$STAGE_LITE/scripts/"', lite)
+        self.assertIn('cp -a "$MODULE_DIR/scripts" "$STAGE_LITE/"', lite)
         self.assertIn('uninstall.sh scripts rootfs.tar.gz', full)
         installer = (REPO / 'magisk-module/customize.lite.sh').read_text()
         self.assertIn('lan-proxy.sh idle-freezer.sh block-guard.sh', installer)
@@ -99,92 +158,38 @@ sleep() {{
         self.assertIn('./scripts/build-module.sh full', workflow)
 
     def test_ten_minute_check_interval_for_both_screen_states(self):
-        source = SCRIPT.read_text()
-        self.assertIn('CHECK_INTERVAL_SCREEN_ON=600 ', source)
-        self.assertIn('CHECK_INTERVAL_SCREEN_OFF=600 ', source)
+        self.snapshot(active=1, reason='agent')
         for screen_off in ('0', '1'):
             with self.subTest(screen_off=screen_off):
-                self.setup += '\nsleep() { printf "interval=%s" "$1"; exit 0; }\n'
-                self.assertEqual(self.run_shell(SCREEN_OFF=screen_off), 'interval=600')
+                self.run_shell(SCREEN_OFF=screen_off)
+                self.assertIn('wait 600', self.events.read_text())
+                self.events.write_text('')
 
-    def test_latest_conversation_and_title(self):
-        self.session('session-older', '不应出现', age=90)
-        self.session('session-current', '最近写入的对话\n下一行', age=10)
-        log = self.run_shell()
-        self.assertIn('未冻结: 亮屏', log)
-        self.assertIn('阈值 1800 秒', log)
-        self.assertIn('会话ID: session-current', log)
-        self.assertIn('标题: 最近写入的对话 下一行', log)
-        self.assertNotIn('不应出现', log)
-        self.assertEqual(len(log.splitlines()), 1)
-
-    def test_screen_off_threshold(self):
-        self.session()
-        self.assertIn('未满阈值 300 秒', self.run_shell(SCREEN_OFF='1'))
-
-    def test_corrupt_metadata_keeps_id(self):
-        path = self.session()
-        path.write_text('{broken')
-        log = self.run_shell()
-        self.assertIn('会话ID: session-abc', log)
-        self.assertIn('标题不可用', log)
-
-    def test_new_title_object(self):
-        self.session(title={'title': '新结构标题'})
-        self.assertIn('标题: 新结构标题', self.run_shell())
-
-    def test_large_metadata_keeps_id(self):
-        path = self.session()
-        path.write_text(' ' * (2 * 1024 * 1024 + 1))
-        self.assertIn('会话ID: session-abc | 标题不可用', self.run_shell())
-
-    def test_missing_activity_explicit(self):
-        log = self.run_shell()
-        self.assertIn('无法取得有效活动时间戳', log)
-        self.assertNotIn('闲置 0 秒', log)
-        self.assertNotIn('FAKE_FREEZE', log)
-
-    def test_agy_fallback_has_no_false_conversation(self):
+    def test_missing_activity_ignores_old_history(self):
+        (self.guard / 'state').unlink()
+        sessions = self.root / 'storages/session_projcache/sessions'
+        sessions.mkdir(parents=True)
+        (sessions / 'session-old.json').write_text('{"title":"Private"}')
         (self.root / 'agy').mkdir()
         (self.root / 'agy/agy-recent.json').write_text('{}')
-        self.assertIn('agy 调用账本 (无会话时间戳，无法归属具体对话)', self.run_shell())
-
-    def test_approval_identity_and_no_command_leak(self):
-        (self.root / '.approval_status.json').write_text(json.dumps(
-            {'active': True, 'tool': 'bash', 'sessionId': 'session-own',
-             'requestId': 'req-7', 'reason': 'secret-command'}, separators=(',', ':')))
         log = self.run_shell()
-        self.assertIn('等待活跃审批', log)
-        self.assertIn('工具: bash | 会话ID: session-own | 审批ID: req-7', log)
-        self.assertNotIn('secret-command', log)
+        self.assertIn('code=stale', log)
+        self.assertNotIn('Private', log)
+        self.assertNotIn('-STOP', self.events.read_text())
 
-    def test_host_metadata_maps_rootfs_path(self):
-        path = self.session(title='宿主映射标题')
-        self.setup += '''
-# Simulate chroot without entering any real rootfs.
-chroot() {
-    [ "$1" = '/fake-rootfs' ] && [ "$2" = '/usr/local/bin/node' ] || return 1
-    shift 2
-    node "$@"
-}
-ROOTFS='/fake-rootfs'
-'''
-        self.assertEqual(self.run_shell('describe_json_source session ' + shlex.quote('/fake-rootfs' + str(path))),
-                         '标题: 宿主映射标题')
-
-    def test_unavailable_metadata_runtime_keeps_identity(self):
-        self.session()
-        self.setup += '\nnode() { return 127; }\n'
-        self.assertIn('会话ID: session-abc | 标题不可用', self.run_shell())
-
-    def test_old_approval_without_session(self):
-        (self.root / '.approval_status.json').write_text('{"active":true,"tool":"edit"}')
-        self.assertIn('会话ID: 审批状态文件未提供', self.run_shell())
+    def test_approval_and_no_command_leak(self):
+        for value in ('{"active":true}', '{"active": true, "reason":"secret-command"}', '{broken'):
+            (self.root / '.approval_status.json').write_text(value)
+            self.log.write_text('')
+            log = self.run_shell()
+            self.assertIn('code=approval', log)
+            self.assertNotIn('secret', log)
+            self.assertNotIn('-STOP', self.events.read_text())
 
     def test_workers_include_waiting_exclude_zombie_and_relay(self):
         self.process(70001, 'build (worker)', 'S', 'python3 secret-script --token secret-value')
         self.process(70002, 'zombie', 'Z', 'dead')
-        self.process(70003, 'node', 'S', 'node relay.cjs')
+        self.process(70003, 'node', 'S', '/usr/local/bin/node /opt/dsh-app/phone/relay.cjs')
         self.process(70004, 'paused', 'T', 'bash')
         log = self.run_shell(WORKERS='70001\n70002\n70003\n70004\n')
         self.assertIn('数量: 2', log)
@@ -195,7 +200,8 @@ ROOTFS='/fake-rootfs'
         self.assertNotIn('secret', log)
 
     def test_worker_log_cap_and_whitelist(self):
-        for pid in range(71000, 71011):
+        self.process(71000, 'node', 'S', '/usr/local/bin/node /root/.dsh/dsha-lan-proxy.js')
+        for pid in range(71001, 71011):
             self.process(pid, 'worker', 'S', 'sh')
         (self.root / 'lan-proxy.pid').write_text('71000')
         log = self.run_shell(WORKERS='\n'.join(map(str, range(71000, 71011))))
@@ -208,7 +214,6 @@ ROOTFS='/fake-rootfs'
         (self.root / 'idle-freeze-whitelist.conf').write_text(text)
 
     def test_exact_name_whitelist(self):
-        self.session()
         self.process(72001, 'bridge', 'S', 'node')
         self.process(72002, 'bridge-extra', 'S', 'node')
         self.whitelist('# only this name\n name:bridge \n')
@@ -218,7 +223,6 @@ ROOTFS='/fake-rootfs'
         self.assertIn('PID=72002 PPID=55555', log)
 
     def test_script_argv_exact_with_spaces_and_metacharacters(self):
-        self.session()
         self.process(72001, 'node', 'S', 'node')
         self.process(72002, 'node', 'S', 'node')
         script = '/work dir/bridge[1]$x.cjs'
@@ -233,7 +237,6 @@ ROOTFS='/fake-rootfs'
         import shutil
         if not shutil.which('busybox'):
             self.skipTest('busybox unavailable')
-        self.session()
         self.process(72001, 'node', 'S', 'node /srv/relay-extra.cjs')
         self.whitelist('script:/srv/relay-extra.cjs\n')
         self.setup += '\nawk() { busybox awk "$@"; }\n'
@@ -251,7 +254,6 @@ ROOTFS='/fake-rootfs'
                 self.assertTrue(result.endswith('|'))
 
     def test_rules_never_execute_shell_text(self):
-        self.session()
         self.process(72001, 'node', 'S', 'node')
         payload = '/srv/$(touch SHOULD_NOT_EXIST);`id`\\x.cjs'
         (self.proc / '72001/cmdline').write_bytes(b'node\0' + payload.encode() + b'\0')
@@ -277,12 +279,11 @@ ROOTFS='/fake-rootfs'
                 self.assertTrue(output.endswith('|'))
 
     def test_crlf_empty_and_comment_rules(self):
-        self.session(age=1900)
         self.process(72001, 'bridge', 'S', 'node')
         self.whitelist('  # comment\r\n\tname:bridge\t\r\n\r\n')
         log = self.run_shell(WORKERS='72001')
         self.assertIn('规则=name:bridge', log)
-        self.assertIn('FAKE_FREEZE 55555', log)
+        self.assertIn('-STOP 55555', self.events.read_text())
 
     def test_whitelist_is_reloaded_each_check(self):
         self.process(72001, 'bridge', 'S', 'node')
@@ -297,20 +298,9 @@ printf '%s:%s\\n' "$ACTIVE_WORKER_COUNT" "$IGNORED_WORKER_COUNT"
 ''')
         self.assertEqual(result, '0:1\n1:0\n')
 
-    def test_every_check_logs_even_under_five_minutes(self):
-        self.session()
-        self.setup += '''
-sleep() {
-    checks=$((${checks:-0} + 1))
-    [ "$checks" -lt 3 ] || exit 0
-}
-'''
-        log = self.run_shell()
-        self.assertEqual(log.count('[CHECK]'), 2)
-
     def test_idle_still_reaches_freeze_decision(self):
-        self.session(age=1900)
-        self.assertIn('FAKE_FREEZE 55555', self.run_shell())
+        self.assertIn('code=frozen', self.run_shell())
+        self.assertIn('-STOP 55555', self.events.read_text())
         self.assertEqual((self.root / 'freezer.state').read_text().strip(), 'FROZEN')
 
 

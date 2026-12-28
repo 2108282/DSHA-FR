@@ -36,6 +36,9 @@ jobs:
           set -euo pipefail
           node --check rootfs-overlay/root/.dsh/dsha-lan-runtime.js
           node --test tools/test-lan-*.cjs
+          node --test tools/test-freezer-*.cjs
+          python3 -B tools/test-idle-freezer.py
+          python3 -B tools/test-freezer-v1.py
           node --test tools/test-device-guide.mjs
           python3 -B tools/test-approval-source.py ApprovalSourceTest.test_guide_uses_node_path_only_for_fallback
           python3 -B scripts/test-ordinary-plugin-migration.py

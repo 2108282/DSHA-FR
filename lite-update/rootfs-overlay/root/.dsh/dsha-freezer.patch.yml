@@ -1,0 +1,3 @@
+- insert:
+    - id: dsha-freezer
+      name: /root/.dsh/dsha-freezer.cjs

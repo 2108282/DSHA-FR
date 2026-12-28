@@ -2,6 +2,10 @@ rootfs-overlay/root/.dsh/dsha-lan-proxy.js
 rootfs-overlay/root/.dsh/dsha-lan-config.js
 rootfs-overlay/root/.dsh/dsha-lan-runtime.js
 rootfs-overlay/root/.dsh/dsha-lan.patch.yml
+rootfs-overlay/root/.dsh/dsha-freezer.patch.yml
+rootfs-overlay/root/.dsh/dsha-freezer.cjs
+rootfs-overlay/root/.dsh/freezer-activity.cjs
+rootfs-overlay/root/.dsh/freezer-bridge.cjs
 rootfs-overlay/root/dsha-device-shell-guide/cordis.patch.yml
 rootfs-overlay/root/dsha-device-shell-guide/package.json
 rootfs-overlay/root/dsha-device-shell-guide/lib/index.js

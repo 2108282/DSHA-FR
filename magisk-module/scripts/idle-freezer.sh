@@ -5,8 +5,8 @@
 # 特性：
 # 1. 动态双模阈值：息屏加速至 5 分钟 (300秒) 冻结；亮屏维持 30 分钟 (1800秒) 冻结；
 # 2. 息屏内核电源锁：息屏期间临时持有 wake_lock，确保 5 分钟走时不被 CPU 挂起打断；
-# 3. 每 10 分钟检查一次：检查时达到闲置阈值即冻结，释放唤醒锁并退出自身；
-# 4. 毫秒级极速唤醒：所有广播通知全面后台异步化 (&)，解冻主进程耗时 < 0.2s；
+# 3. 每 10 分钟巡检，息屏事件中断等待；冻结前与 Host 进行一次带编号的复核；
+# 4. 广播异步化；解冻成功需核对真实进程和守护接管，不用广播状态推断；
 # 5. 内存换页与 ZRAM 压缩协同，唤醒时自动恢复物理内存保护；
 # 6. 精确记录北京时间操作日志。
 # ============================================================
@@ -32,9 +32,13 @@ PID_FILE="$RUN_DIR/dsh.pid"
 FREEZER_PID_FILE="$RUN_DIR/idle-freezer.pid"
 FREEZER_LOG="$RUN_DIR/idle-freezer.log"
 STATE_FILE="$RUN_DIR/freezer.state"
-START_LOCK="$RUN_DIR/freezer_start.lock"
-WAKE_LOCK="$RUN_DIR/freezer_wake.lock"
+CONTROL_LOCK="$RUN_DIR/freezer-transition.flock"
+GUARD="$DSH_DIR/freezer-v1"
+CHILDREN="$GUARD/children"
+ALARM="$RUN_DIR/freezer.alarm"
+RESUMED="$RUN_DIR/freezer.resumed"
 WHITELIST_FILE="$RUN_DIR/idle-freeze-whitelist.conf"
+umask 077
 
 SCRIPT_PATH="/data/adb/dsha/scripts/idle-freezer.sh"
 [ -f "$SCRIPT_PATH" ] || SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || echo "$0")"
@@ -46,18 +50,20 @@ CHECK_INTERVAL_SCREEN_OFF=600    # 息屏检查：10 分钟
 WAKELOCK_NAME="dsha_freezer"
 
 acquire_wakelock() {
-    echo "$WAKELOCK_NAME" > /sys/power/wake_lock 2>/dev/null || true
+    # 内核接口的超时单位是纳秒。用拼接，避免 Android mksh 的 32 位算术溢出。
+    [ "$1" -gt 0 ] && [ "$1" -le 390 ] || return 1
+    printf '%s %s000000000\n' "$WAKELOCK_NAME" "$1" 2>/dev/null > /sys/power/wake_lock
 }
 
 release_wakelock() {
-    echo "$WAKELOCK_NAME" > /sys/power/wake_unlock 2>/dev/null || true
+    echo "$WAKELOCK_NAME" 2>/dev/null > /sys/power/wake_unlock || true
 }
 
 is_screen_on() {
-    local wake=$(dumpsys power 2>/dev/null | grep -m1 'mWakefulness=' | cut -d= -f2)
+    local wake=$(timeout 2 dumpsys power 2>/dev/null | grep -m1 'mWakefulness=' | cut -d= -f2)
     [ "$wake" = "Awake" ] && return 0
     [ "$wake" = "Asleep" ] || [ "$wake" = "Dozing" ] && return 1
-    return 0
+    return 2
 }
 
 trim_freezer_log() {
@@ -86,43 +92,134 @@ notify_core_state() {
     local REASON="$2"
     (
         am broadcast -a com.deepseekharness.app.ACTION_CORE_STATE --ei state "$STATE" --es reason "$REASON" -p com.dsha.fr >/dev/null 2>&1
-    ) &
+    ) 9>&- &
 }
 
-# 仅在需要输出日志时读取 JSON 元数据；宿主侧借用容器运行时，不依赖 Android 安装 jq/node。
-# 只读取标题/审批标识，绝不把对话正文或完整命令参数写入日志。
-describe_json_source() {
-    local mode="$1" source_file="$2" json_path="$2"
-    [ -n "$ROOTFS" ] && json_path="${source_file#"$ROOTFS"}"
-    if [ -n "$ROOTFS" ]; then
-        chroot "$ROOTFS" /usr/local/bin/node - "$mode" "$json_path" 2>/dev/null
-    else
-        node - "$mode" "$json_path" 2>/dev/null
-    fi <<'FREEZER_METADATA_JS'
-const fs = require('node:fs');
-const [mode, file] = process.argv.slice(2);
-const clean = value => typeof value === 'string'
-    ? value.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ').slice(0, 160) : '';
-try {
-    if (fs.statSync(file).size > 2 * 1024 * 1024) process.exit(0);
-    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (mode === 'session') {
-        const record = data.record ?? data;
-        const title = record.rows?.title?.val;
-        const text = clean(typeof title === 'string' ? title : title?.title);
-        if (text) process.stdout.write(`标题: ${text}`);
-    } else {
-        const fields = [];
-        const tool = clean(data.tool);
-        const session = clean(data.sessionId ?? data.session_id);
-        const request = clean(data.requestId ?? data.request_id);
-        if (tool) fields.push(`工具: ${tool}`);
-        fields.push(session ? `会话ID: ${session}` : '会话ID: 审批状态文件未提供');
-        if (request) fields.push(`审批ID: ${request}`);
-        process.stdout.write(fields.join(' | '));
-    }
-} catch {}
-FREEZER_METADATA_JS
+# 活动时间和工作状态只来自 Host；不枚举历史、不解析会话或记录命令。
+unsigned() {
+    case "$1" in ''|*[!0-9]*|0?*) return 1 ;; esac
+    [ "${#1}" -le 16 ]
+}
+
+proc_info() {
+    local line
+    unsigned "$1" && [ "${#1}" -le 7 ] && [ "$1" -gt 1 ] || return 1
+    IFS= read -r line 2>/dev/null < "/proc/$1/stat" || return 1
+    # comm 可能含空格和括号；最后一个右括号之后只包含状态和数字。
+    set -- ${line##*) }
+    PROC_STATE=$1 PROC_PARENT=$2 PROC_GROUP=$3 PROC_TTY=$5 PROC_FOREGROUND=$6 PROC_TICKS=${20}
+    unsigned "$PROC_TICKS" && [ "$PROC_TICKS" != 0 ] && [ "$PROC_STATE" != Z ]
+}
+
+same_exe() {
+    local exe
+    exe=$(stat -Lc '%d:%i' "/proc/$1/exe" 2>/dev/null) && [ -n "$exe" ] &&
+        [ "$exe" = "$(stat -Lc '%d:%i' "$ROOTFS$2" 2>/dev/null)" ]
+}
+
+same_main() {
+    [ "$(cat "$PID_FILE" 2>/dev/null)" = "$MAIN_PID" ] &&
+        proc_info "$MAIN_PID" && [ "$PROC_TICKS" = "$MAIN_TICKS" ]
+}
+
+read_main() {
+    MAIN_PID=$(cat "$PID_FILE" 2>/dev/null)
+    proc_info "$MAIN_PID" || return 1
+    MAIN_TICKS=$PROC_TICKS
+    same_exe "$MAIN_PID" /usr/local/bin/node &&
+        tr '\n' '\t' < "/proc/$MAIN_PID/cmdline" | tr '\0' '\n' | grep -Fxq '/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js'
+}
+
+snapshot() {
+    local format pid ticks rest value
+    [ -f "$GUARD/state" ] || return 1
+    read -r format pid ticks REV UPDATED READY ACTIVE LAST DUE VERSION ACK REASON NONCE TTYS rest < "$GUARD/state" || return 1
+    [ "$format" = 1 ] && [ "$pid" = "$MAIN_PID" ] && [ "$ticks" = "$MAIN_TICKS" ] && [ -z "$rest" ] || return 1
+    for value in "$REV" "$UPDATED" "$ACTIVE" "$LAST" "$DUE" "$VERSION" "$ACK"; do
+        unsigned "$value" || return 1
+    done
+    case "$READY" in 0|1) ;; *) return 1 ;; esac
+    case "$REASON" in ''|*[!a-z_]*) return 1 ;; esac
+    case "$NONCE" in ''|*[!a-zA-Z0-9_-]*) return 1 ;; esac
+    case "$TTYS" in -) ;; ''|*[!0-9,]*|,*|*,|*,,*) return 1 ;; esac
+    [ "$REV" != 0 ] && [ "${#UPDATED}" -le 10 ] && [ "${#LAST}" -le 10 ] && [ "${#DUE}" -le 10 ] || return 1
+    printf '%s\n' "1 $pid $ticks $REV $UPDATED $READY $ACTIVE $LAST $DUE $VERSION $ACK $REASON $NONCE $TTYS" | cmp -s - "$GUARD/state"
+}
+
+publish() {
+    printf '%s\n' "$2" > "$1.$$" && mv -f "$1.$$" "$1"
+}
+
+request_resume() {
+    [ -d "$GUARD" ] && publish "$GUARD/resume" "1 $MAIN_PID $MAIN_TICKS"
+}
+
+fresh() {
+    snapshot && [ "$UPDATED" -le "$NOW" ] && [ "$((NOW - UPDATED))" -le 360 ] &&
+        [ "$LAST" -gt 0 ] && [ "$LAST" -le "$NOW" ] && [ "$DUE" -ge 0 ]
+}
+
+read_resumed() {
+    local pid ticks
+    [ -f "$RESUMED" ] && read -r pid ticks RESUME_TIME < "$RESUMED" &&
+        [ "$pid:$ticks" = "$MAIN_PID:$MAIN_TICKS" ] && unsigned "$RESUME_TIME" && [ "${#RESUME_TIME}" -le 10 ]
+}
+
+check_policy() {
+    local limit="$1"
+    NOW=$(date +%s)
+    DENY=stale
+    fresh || return 1
+    DENY=$REASON
+    [ "$REASON" = ok ] || return 1
+    DENY=unknown
+    [ "$READY" = 1 ] && [ "$ACTIVE" = 0 ] || return 1
+    if [ "$DUE" != 0 ]; then
+        DENY=overdue; [ "$DUE" -gt "$NOW" ] || return 1
+        DENY=near; [ "$((DUE - NOW))" -gt 900 ] || return 1
+        DENY=unconfirmed; [ "$ACK" != 0 ] && [ "$ACK" = "$VERSION" ] || return 1
+    fi
+    if read_resumed && [ "$RESUME_TIME" -gt "$LAST" ]; then
+        # 时钟回拨后，从已校准的当前时刻重新计一次闲置，不能一直等到旧时间戳。
+        if [ "$RESUME_TIME" -gt "$NOW" ]; then
+            DENY=clock
+            publish "$RESUMED" "$MAIN_PID $MAIN_TICKS $NOW" || return 1
+            RESUME_TIME=$NOW
+        fi
+        LAST=$RESUME_TIME
+    fi
+    IDLE=$((NOW - LAST))
+    DENY=recent
+    [ "$IDLE" -ge "$limit" ]
+}
+
+log_denied() {
+    local why
+    case "$DENY" in
+        agent|job|interaction|schedule) why='任务仍在运行或等待交互' ;;
+        terminal) why='终端忙或状态未知' ;;
+        maintenance) why='会话维护中' ;;
+        near) why='15 分钟内有自动化任务' ;;
+        overdue) why='任务已到期，等待调度确认' ;;
+        unconfirmed|permission) why='静默唤醒尚未确认' ;;
+        stale|starting|disposed) why='任务状态缺失或过期' ;;
+        clock) why='时钟变化，等待重新校准' ;;
+        recent) why="闲置 $IDLE 秒，未满 $THRESHOLD 秒" ;;
+        timeout) why='任务复核超时' ;;
+        changed) why='复核时状态已变化' ;;
+        *) why='无法确认任务空闲' ;;
+    esac
+    log_msg CHECK "未冻结：$why | code=$DENY | PID=$MAIN_PID"
+}
+
+approval_pending() {
+    # 只接受明确非活跃的状态；文件缺失是正常的无审批状态。
+    local file="$DSH_DIR/.approval_status.json"
+    [ -e "$file" ] || return 1
+    [ -f "$file" ] && grep -Eq '"active"[[:space:]]*:[[:space:]]*false' "$file" &&
+        ! grep -Eq '"active"[[:space:]]*:[[:space:]]*true' "$file" && return 1
+    log_msg CHECK '未冻结：等待审批或状态异常 | code=approval'
+    return 0
 }
 
 # 每轮只加载一次自定义规则；整行首尾空白可省略，规则不作为 Shell 或正则执行。
@@ -198,6 +295,37 @@ FREEZER_WHITELIST_RULES
     return 1
 }
 
+resident_worker() {
+    local pid="$1" comm="$2" arg child
+    proc_info "$pid" && [ "$PROC_PARENT" = "$MAIN_PID" ] || return 1
+    case "$comm" in
+        agy|node)
+            # 仅认指定二进制和 argv[1]，不能以进程名、S 状态或参数子串豁免。
+            arg=$(tr '\n' '\t' < "/proc/$pid/cmdline" | tr '\0' '\n' | sed -n '2p')
+            case "$comm:$arg" in
+                agy:acp) same_exe "$pid" /root/.local/bin/agy || return 1 ;;
+                node:/opt/dsh-app/phone/relay.cjs) same_exe "$pid" /usr/local/bin/node || return 1 ;;
+                *) return 1 ;;
+            esac ;;
+        bash|sh|dash|zsh|fish)
+            case ",$TTYS," in *",$pid,"*) ;; *) return 1 ;; esac
+            [ "$PROC_TTY" != 0 ] && [ "$PROC_GROUP:$PROC_FOREGROUND" = "$pid:$pid" ] &&
+                same_exe "$pid" "/usr/bin/$comm" || return 1 ;;
+        *) return 1 ;;
+    esac
+    # 即使前台回到 shell，自建后台作业仍不能被当成空终端。
+    child=$(pgrep -P "$pid" 2>/dev/null)
+    [ "$?" = 1 ] && [ -z "$child" ]
+}
+
+control_worker() {
+    [ "$1" = "$$" ] && return 0
+    if [ "$1" = "$(cat "$RUN_DIR/lan-proxy.pid" 2>/dev/null)" ] && same_exe "$1" /usr/local/bin/node; then
+        [ "$(tr '\n' '\t' < "/proc/$1/cmdline" | tr '\0' '\n' | sed -n '2p')" = /root/.dsh/dsha-lan-proxy.js ] && return 0
+    fi
+    return 1
+}
+
 # 检测主进程是否有活跃的工作子进程（排除僵尸进程 Z 与自身白名单）
 has_active_workers() {
     ACTIVE_WORKER_COUNT=0
@@ -207,25 +335,19 @@ has_active_workers() {
     load_worker_whitelist
     local mpid="$1"
     [ -z "$mpid" ] && return 1
-    local lan_pid=""
-    [ -f "$RUN_DIR/lan-proxy.pid" ] && lan_pid=$(cat "$RUN_DIR/lan-proxy.pid" 2>/dev/null)
-    local freezer_pid=""
-    [ -f "$FREEZER_PID_FILE" ] && freezer_pid=$(cat "$FREEZER_PID_FILE" 2>/dev/null)
-
-    for cpid in $(pgrep -P "$mpid" 2>/dev/null); do
-        if [ "$cpid" = "$lan_pid" ] || [ "$cpid" = "$freezer_pid" ] || [ "$cpid" = "$$" ] || [ "$cpid" = "$PPID" ]; then
-            continue
-        fi
-        # 排除常驻 MCP stdio 桥接与中继守护 (如 phone relay.cjs)
-        local cmdline=$(cat "/proc/$cpid/cmdline" 2>/dev/null | tr '\0' ' ')
-        if echo "$cmdline" | grep -qE "relay\.cjs"; then
-            continue
-        fi
-
+    local children rc
+    children=$(pgrep -P "$mpid" 2>/dev/null); rc=$?
+    if [ "$rc" -gt 1 ]; then
+        ACTIVE_WORKER_DETAILS='无法查询子进程'
+        return 0
+    fi
+    for cpid in $children; do
+        control_worker "$cpid" && continue
         # comm 允许含空格/括号，从 stat 最后一个右括号后提取进程状态。
         local cstat=$(sed 's/.*) //' "/proc/$cpid/stat" 2>/dev/null | cut -d ' ' -f1)
-        if [ -n "$cstat" ] && [ "$cstat" != "Z" ]; then
+        if [ "$cstat" != "Z" ]; then
             local raw_comm=$(cat "/proc/$cpid/comm" 2>/dev/null)
+            resident_worker "$cpid" "$raw_comm" && continue
             local comm=$(printf '%s' "$raw_comm" | tr '\n\r\t|' '    ' | cut -c1-80)
             if worker_whitelist_match "$cpid" "$raw_comm"; then
                 IGNORED_WORKER_COUNT=$((IGNORED_WORKER_COUNT + 1))
@@ -246,21 +368,59 @@ has_active_workers() {
     [ "$ACTIVE_WORKER_COUNT" -gt 0 ]
 }
 
-# 挂起主进程及其残留休眠子进程
-freeze_process_tree() {
-    local mpid="$1"
-    [ -z "$mpid" ] && return 0
-    local lan_pid=""
-    [ -f "$RUN_DIR/lan-proxy.pid" ] && lan_pid=$(cat "$RUN_DIR/lan-proxy.pid" 2>/dev/null)
-    local freezer_pid=""
-    [ -f "$FREEZER_PID_FILE" ] && freezer_pid=$(cat "$FREEZER_PID_FILE" 2>/dev/null)
+workers_busy() {
+    local busy=0
+    has_active_workers "$MAIN_PID" && busy=1
+    if [ "$1" = report ]; then
+        [ -z "$WHITELIST_ERROR" ] || log_msg WHITELIST "$WHITELIST_ERROR | code=bad_rules"
+        [ "$IGNORED_WORKER_COUNT" = 0 ] || log_msg WHITELIST "白名单已忽略 $IGNORED_WORKER_COUNT 个子进程 | code=ignored | $IGNORED_WORKER_DETAILS"
+    fi
+    [ "$busy" = 1 ] || return 1
+    log_msg CHECK "未冻结：存在工作子进程 | code=worker | 数量: $ACTIVE_WORKER_COUNT | $ACTIVE_WORKER_DETAILS"
+    return 0
+}
 
-    kill -STOP "$mpid" 2>/dev/null
-
-    for cpid in $(pgrep -P "$mpid" 2>/dev/null); do
-        if [ "$cpid" != "$lan_pid" ] && [ "$cpid" != "$freezer_pid" ] && [ "$cpid" != "$$" ] && [ "$cpid" != "$PPID" ]; then
-            kill -STOP "$cpid" 2>/dev/null || true
+wait_main() {
+    local n=0
+    while same_main; do
+        if [ "$1" = stopped ]; then
+            [ "$PROC_STATE" = T ] && return 0
+        else
+            [ "$PROC_STATE" != T ] && [ "$PROC_STATE" != t ] && return 0
         fi
+        [ "$n" -lt 10 ] || break
+        sleep 0.04; n=$((n + 1))
+    done
+    return 1
+}
+
+# 挂起主进程及其残留休眠子进程。仅在 STOP 已确实生效后才发布冻结结果。
+freeze_process_tree() {
+    local mpid="$1" mode="$2" cpid children rc ticks n
+    same_main && [ "$PROC_STATE" != T ] && [ "$PROC_STATE" != t ] || return 1
+    : > "$CHILDREN" || return 1
+    kill -STOP "$mpid" 2>/dev/null || return 1
+    STOP_SENT=1
+    wait_main stopped || return 1
+    if [ "$mode" = auto ]; then
+        # 封闭从回复到 STOP 的窗口。变更、审批、新子进程均需恢复而不是误报成功。
+        permit_current && ! approval_pending && ! workers_busy quiet || return 1
+    fi
+    children=$(pgrep -P "$mpid" 2>/dev/null); rc=$?
+    [ "$rc" -le 1 ] || return 1
+    for cpid in $children; do
+        proc_info "$cpid" && [ "$PROC_PARENT" = "$mpid" ] || continue
+        control_worker "$cpid" && continue
+        [ "$PROC_STATE" != T ] && [ "$PROC_STATE" != t ] || continue
+        # 只恢复我们确实暂停过的子进程；保留原来就被用户暂停的作业。
+        ticks=$PROC_TICKS
+        printf '%s %s\n' "$cpid" "$ticks" >> "$CHILDREN" || return 1
+        kill -STOP "$cpid" 2>/dev/null || return 1
+        n=0
+        while proc_info "$cpid" && [ "$PROC_PARENT:$PROC_TICKS" = "$mpid:$ticks" ] && [ "$PROC_STATE" != T ]; do
+            n=$((n + 1)); [ "$n" -le 5 ] || return 1
+            sleep 0.04
+        done
     done
 
     # 放开压缩权限：允许系统在内存紧张时将闲置页面压缩进 zram
@@ -273,21 +433,68 @@ freeze_process_tree() {
             done
         fi
     fi
+    same_main && [ "$PROC_STATE" = T ] || return 1
+    [ "$mode" != auto ] || permit_current screen
 }
 
-# 解冻主进程及其直接子进程
-thaw_process_tree() {
-    local mpid="$1"
-    [ -z "$mpid" ] && return 0
-
-    kill -CONT "$mpid" 2>/dev/null
-
-    for cpid in $(pgrep -P "$mpid" 2>/dev/null); do
-        local cstat=$(awk '{print $3}' "/proc/$cpid/stat" 2>/dev/null)
-        if [ "$cstat" = "T" ]; then
-            kill -CONT "$cpid" 2>/dev/null || true
+# 仅重试同一主进程下、身份仍匹配且确实被挂起的子进程。退出或 PID 复用不发信号。
+resume_child() {
+    local n=0
+    unsigned "$1" && unsigned "$2" || return 1
+    while :; do
+        PROC_STATE=''
+        if ! proc_info "$1"; then
+            [ ! -d "/proc/$1" ] || [ "$PROC_STATE" = Z ]
+            return $?
         fi
+        [ "$PROC_PARENT:$PROC_TICKS" = "$MAIN_PID:$2" ] || return 0
+        case "$PROC_STATE" in
+            T) ;;
+            t) return 1 ;;
+            *)
+                # STOP 可能仍在等待不可中断的系统调用返回。回滚时用 CONT 抵消尚未生效
+                # 的 STOP；普通解冻则不能重复触碰已恢复的进程。
+                [ "$3" != rollback ] || [ "$n" != 0 ] || kill -CONT "$1" 2>/dev/null || return 1
+                return 0 ;;
+        esac
+        if [ "$n" = 0 ]; then
+            kill -CONT "$1" 2>/dev/null || return 1
+            n=1
+            continue
+        fi
+        n=$((n + 1)); [ "$n" -le 6 ] || return 1
+        sleep 0.04
     done
+}
+
+resume_children() {
+    local cpid ticks children rc failed=0
+    if [ -f "$CHILDREN" ]; then
+        while read -r cpid ticks; do
+            resume_child "$cpid" "$ticks" "$1" || failed=1
+        done < "$CHILDREN" || return 1
+    elif [ -f "$STATE_FILE" ]; then
+        # 兼容尚未记录子进程身份的旧版冻结。
+        children=$(pgrep -P "$MAIN_PID" 2>/dev/null); rc=$?
+        [ "$rc" -le 1 ] || return 1
+        for cpid in $children; do
+            proc_info "$cpid" && [ "$PROC_PARENT:$PROC_STATE" = "$MAIN_PID:T" ] || continue
+            resume_child "$cpid" "$PROC_TICKS" || failed=1
+        done
+    fi
+    [ "$failed" = 0 ]
+}
+
+# 主进程即使已运行也可能遗留失败的子进程；全部复核通过后调用方才可清理清单。
+thaw_process_tree() {
+    local mpid="$1" failed=0
+    same_main || return 1
+    resume_children "$2" || failed=1
+    same_main || return 1
+    if [ "$PROC_STATE" = T ] || [ "$2" = rollback ]; then
+        kill -CONT "$mpid" 2>/dev/null || return 1
+    fi
+    wait_main running || return 1
 
     # 异步恢复物理内存保护
     (
@@ -299,218 +506,323 @@ thaw_process_tree() {
                 echo "$cpid" > /dev/memcg/dsh/cgroup.procs 2>/dev/null || true
             done
         fi
-    ) &
+    ) 9>&- &
+    [ "$failed" = 0 ]
 }
 
 is_daemon_alive() {
-    if [ -f "$FREEZER_PID_FILE" ]; then
-        local fpid=$(cat "$FREEZER_PID_FILE" 2>/dev/null)
-        if [ -n "$fpid" ] && kill -0 "$fpid" 2>/dev/null; then
-            if grep -q "idle-freezer" "/proc/$fpid/cmdline" 2>/dev/null; then
-                return 0
-            fi
-        fi
+    DAEMON_PID=$(cat "$FREEZER_PID_FILE" 2>/dev/null)
+    proc_info "$DAEMON_PID" && [ "$PROC_STATE" != T ] &&
+        [ "$(tr '\n' '\t' < "/proc/$DAEMON_PID/cmdline" | tr '\0' '\n')" = "sh
+$SCRIPT_PATH
+daemon" ]
+}
+
+# 对稳定的同一 inode 加锁，不删锁文件。进程退出后内核自动回收，无需猜测 PID 或争抢清锁。
+# Android 工具集不含 flock 时，使用模块 rootfs 的 util-linux。后台任务一律关闭 fd 9。
+enter_control() {
+    local action="$1" n=0 retries=20
+    case "$action" in
+        wake|stop) retries=55 ;;
+        scheduled) retries=30 ;;
+        screen-off) retries=15 ;;
+    esac
+    if command -v flock >/dev/null 2>&1; then
+        set -- flock
+    elif [ -n "$ROOTFS" ] && [ -x "$ROOTFS/usr/bin/flock" ]; then
+        set -- chroot "$ROOTFS" /usr/bin/flock
+    else
+        log_msg ERROR '无法串行化冻结操作 | code=control_unavailable'
+        return 1
     fi
+    exec 9>>"$CONTROL_LOCK"
+    while ! "$@" -n 9 2>/dev/null; do
+        # 显式进入优先于正在排队的自动冻结。即使调用方等不到回执，事务也能看到这次活动。
+        if [ "$n" = 0 ] && [ "$action" = wake ] && read_main; then
+            publish "$RESUMED" "$MAIN_PID $MAIN_TICKS $(date +%s)" || true
+            is_daemon_alive && kill -USR1 "$DAEMON_PID" 2>/dev/null || true
+        fi
+        n=$((n + 1)); [ "$n" -le "$retries" ] || { leave_control; return 1; }
+        sleep 0.1
+    done
+}
+
+leave_control() {
+    exec 9>&-
+}
+
+start_daemon() {
+    local n=0 child
+    is_daemon_alive && return 0
+    [ -f "$ENABLED_FILE" ] && same_main && [ "$PROC_STATE" != T ] || return 1
+    sh "$SCRIPT_PATH" daemon 9>&- </dev/null >/dev/null 2>&1 &
+    child=$!
+    # 只有子进程装好事件处理器后才会发布 PID；不把后台启动返回当作接管成功。
+    while [ "$n" -lt 15 ]; do
+        is_daemon_alive && [ "$DAEMON_PID" = "$child" ] && return 0
+        sleep 0.05; n=$((n + 1))
+    done
     return 1
 }
 
-do_wake() {
-    local TRIGGER="${1:-手动执行或未指定来源}"
-    release_wakelock
-    if [ ! -f "$PID_FILE" ]; then return 0; fi
-    local MAIN_PID=$(cat "$PID_FILE" 2>/dev/null)
-    if [ -z "$MAIN_PID" ] || ! kill -0 "$MAIN_PID" 2>/dev/null; then
-        if [ -f "$STATE_FILE" ] || [ -f "$DSH_DIR/freezer.state" ]; then
-            rm -f "$STATE_FILE" "$DSH_DIR/freezer.state" 2>/dev/null
-            log_msg "DEAD" "唤醒失败：主进程 (PID: $MAIN_PID) 已不存在/死亡 | 唤醒源: [$TRIGGER]"
-            notify_core_state 4 "主进程已死亡"
-        fi
-        return 0
+stop_daemon() {
+    if is_daemon_alive; then
+        kill -TERM "$DAEMON_PID" 2>/dev/null || return 1
     fi
+    rm -f "$FREEZER_PID_FILE"
+}
 
-    local PROC_STAT=$(awk '{print $3}' "/proc/$MAIN_PID/stat" 2>/dev/null)
-    if [ "$PROC_STAT" = "T" ] || [ -f "$STATE_FILE" ] || [ -f "$DSH_DIR/freezer.state" ]; then
-        if ! mkdir "$WAKE_LOCK" 2>/dev/null; then
-            local W_AGE=$(( $(date +%s) - $(stat -c %Y "$WAKE_LOCK" 2>/dev/null || echo 0) ))
-            if [ "$W_AGE" -gt 3 ]; then
-                rm -rf "$WAKE_LOCK" 2>/dev/null
-                mkdir "$WAKE_LOCK" 2>/dev/null || return 0
-            else
-                return 0
-            fi
-        fi
+clear_frozen() {
+    rm -f "$STATE_FILE" "$DSH_DIR/freezer.state" "$CHILDREN"
+}
 
-        thaw_process_tree "$MAIN_PID"
-        rm -f "$STATE_FILE" "$DSH_DIR/freezer.state" 2>/dev/null
-        log_msg "WAKE" "主进程已原地解冻恢复 (PID: $MAIN_PID) | 唤醒源: [$TRIGGER]"
-        
-        notify_core_state 1 "解冻恢复"
-        
-        if [ -f "$ENABLED_FILE" ]; then
-            sh "$SCRIPT_PATH" start >/dev/null 2>&1 &
-        fi
+# 同一把内核锁优先交给已核对的静默闹钟，普通亮屏、巡检与重复 wake 不得提前释放。
+alarm_holds() {
+    local pid ticks version due until
+    [ -f "$ALARM" ] && read -r pid ticks version due until < "$ALARM" &&
+        [ "$pid:$ticks" = "$MAIN_PID:$MAIN_TICKS" ] && unsigned "$until" || return 1
+    ALARM_WAIT=$((until - $(date +%s) - 12))
+    [ "$ALARM_WAIT" -gt 0 ] && [ "$ALARM_WAIT" -le 378 ]
+}
 
-        rm -rf "$WAKE_LOCK" 2>/dev/null
+arm_handoff() {
+    local now hold until
+    now=$(date +%s)
+    [ -f "$ENABLED_FILE" ] && snapshot && [ "$VERSION:$DUE" = "$1:$2" ] &&
+        [ "$VERSION" != 0 ] && [ "$DUE" -gt 0 ] && [ "$((DUE - now))" -le 300 ] || return 1
+    if alarm_holds && grep -Fq " $VERSION $DUE " "$ALARM"; then return 0; fi
+    # 迟到的合法广播只提供短暂接管窗口，不由脚本补投任务。
+    hold=$((DUE - now + 90)); [ "$hold" -ge 60 ] || hold=60
+    until=$((now + hold))
+    # 广播已通过实例、时间和版本校验。即使内核拒绝持锁，也要尽力解冻并通知
+    # 官方调度器校准，但绝不能向 APK 确认已接管。
+    if ! acquire_wakelock "$hold" || ! publish "$ALARM" "$MAIN_PID $MAIN_TICKS $VERSION $DUE $until"; then
+        HANDOFF_FAILED=1
+        log_msg ERROR '定时唤醒锁不可用，尝试恢复核心 | code=lock_failed'
     fi
-
     return 0
 }
 
+do_wake() {
+    local mode="$1" thawed=0
+    HANDOFF_FAILED=0
+    if ! read_main; then
+        if [ ! -e "$PID_FILE" ] || { unsigned "$MAIN_PID" && [ ! -d "/proc/$MAIN_PID" ]; }; then
+            echo 'ERR: stopped'
+        fi
+        return 1
+    fi
+    if [ "$mode" = scheduled ]; then
+        arm_handoff "$2" "$3" || return 1
+    elif [ "$PROC_STATE" != T ] && [ ! -f "$STATE_FILE" ] && [ ! -f "$CHILDREN" ] && is_daemon_alive; then
+        # 运行中的重复唤醒不动锁、不重启守护，也不重新开始倒计时。
+        wait_main running || return 1
+        echo 'OK: wake'
+        return 0
+    fi
+    same_main || return 1
+    if [ "$PROC_STATE" = T ] || [ -f "$CHILDREN" ] || [ -f "$STATE_FILE" ]; then
+        thaw_process_tree "$MAIN_PID" || return 1
+        thawed=1
+    fi
+    wait_main running || return 1
+    clear_frozen
+    publish "$RESUMED" "$MAIN_PID $MAIN_TICKS $(date +%s)" || return 1
+    # 已运行也必须通知 Host 校准深睡后的时钟；旧版没有 Host 时不破坏显式唤醒。
+    if [ "$mode" = scheduled ]; then
+        request_resume || return 1
+    elif [ "$thawed" = 1 ] || ! is_daemon_alive; then
+        request_resume || true
+    fi
+    if [ -f "$ENABLED_FILE" ]; then
+        start_daemon && is_daemon_alive || return 1
+        kill -USR1 "$DAEMON_PID" 2>/dev/null || return 1
+    elif [ "$mode" = scheduled ]; then
+        return 1
+    fi
+    wait_main running || return 1
+    if [ "$thawed" = 1 ]; then
+        log_msg WAKE "核心已解冻 | code=wake | PID=$MAIN_PID | source=$mode"
+        notify_core_state 1 '解冻恢复'
+    fi
+    [ "$HANDOFF_FAILED" = 0 ] || return 1
+    [ "$mode" != scheduled ] || log_msg ALARM "已接管定时唤醒 | code=scheduled | due=$3"
+    echo "OK: $mode"
+}
+
 do_stop() {
+    stop_daemon || return 1
+    if read_main && { [ "$PROC_STATE" = T ] || [ -f "$CHILDREN" ] || [ -f "$STATE_FILE" ]; }; then
+        thaw_process_tree "$MAIN_PID" || return 1
+        request_resume || true
+    fi
     release_wakelock
-    if [ -f "$FREEZER_PID_FILE" ]; then
-        local fpid=$(cat "$FREEZER_PID_FILE" 2>/dev/null)
-        [ -n "$fpid" ] && kill -9 "$fpid" 2>/dev/null
-        rm -f "$FREEZER_PID_FILE" 2>/dev/null
+    rm -f "$ALARM" "$RESUMED"
+    clear_frozen
+}
+
+permit_current() {
+    local screen=0
+    [ -f "$ENABLED_FILE" ] && [ "${PENDING:-0}" = 0 ] && [ "${EXITING:-0}" = 0 ] &&
+        same_main && check_policy "$THRESHOLD" && [ "$REV:$NONCE" = "$WANT_REV:$WANT_NONCE" ] &&
+        [ "$NOW" -ge "$REQUEST_AT" ] && [ "$((NOW - REQUEST_AT))" -lt 4 ] &&
+        cmp -s "$GUARD/state" "$GUARD/reply" || return 1
+    [ "$1" = screen ] || return 0
+    if is_screen_on; then screen=1; else [ "$?" = 1 ] || return 1; fi
+    # dumpsys 可能阻塞；返回后重新校验许可、用户操作和审批。
+    [ "$screen" = "$SCREEN" ] && ! approval_pending && permit_current
+}
+
+request_permit() {
+    local n=0
+    WANT_REV=$REV
+    REQUEST_AT=$(date +%s)
+    WANT_NONCE=$(cat /proc/sys/kernel/random/uuid 2>/dev/null)
+    if [ -z "$WANT_NONCE" ] || ! publish "$GUARD/request" "1 $MAIN_PID $MAIN_TICKS $REV $WANT_NONCE"; then
+        DENY=unknown; log_denied; return 1
     fi
-    for pid in $(pgrep -f "idle-freezer.sh daemon" 2>/dev/null); do
-        if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ]; then
-            kill -9 "$pid" 2>/dev/null || true
+    while [ "$n" -lt 37 ]; do
+        if [ -f "$GUARD/reply" ] && grep -Fq " $WANT_NONCE " "$GUARD/reply"; then
+            permit_current && return 0
+            DENY=changed; log_denied; return 1
         fi
+        [ "${PENDING:-0}" = 0 ] && [ "${EXITING:-0}" = 0 ] || break
+        n=$((n + 1)); sleep 0.1
     done
-    rm -rf "$START_LOCK" "$WAKE_LOCK" 2>/dev/null
-    if [ -f "$PID_FILE" ]; then
-        local MAIN_PID=$(cat "$PID_FILE" 2>/dev/null)
-        if [ -n "$MAIN_PID" ] && kill -0 "$MAIN_PID" 2>/dev/null; then
-            local PROC_STAT=$(awk '{print $3}' "/proc/$MAIN_PID/stat" 2>/dev/null)
-            if [ "$PROC_STAT" = "T" ]; then
-                thaw_process_tree "$MAIN_PID"
-            fi
-        fi
+    DENY=timeout; log_denied; return 1
+}
+
+commit_freeze() {
+    local mode="$1" label='亮屏'
+    mkdir -p "$GUARD" || return 1
+    # LAN 代理或上轮回滚可能已经恢复主进程，不能覆盖尚未恢复的子进程记录。
+    if [ -f "$CHILDREN" ] && ! resume_children; then
+        log_msg ERROR '仍有子进程未恢复 | code=rollback_failed'
+        return 1
     fi
-    rm -f "$STATE_FILE" "$DSH_DIR/freezer.state" 2>/dev/null
+    STOP_SENT=0
+    # 不可逆的租期回收只能发生在 STOP 和最终复核都通过后。
+    if ! freeze_process_tree "$MAIN_PID" "$mode" || ! same_main || [ "$PROC_STATE" != T ] ||
+        ! echo FROZEN > "$STATE_FILE" || ! prepare_storage_for_freeze; then
+        if [ "$STOP_SENT" = 1 ] && ! thaw_process_tree "$MAIN_PID" rollback; then
+            log_msg ERROR '冻结异常，恢复未确认 | code=rollback_failed'
+            notify_core_state 4 '冻结恢复未确认'
+            return 1
+        fi
+        clear_frozen
+        log_msg ERROR '冻结失败，已撤销 | code=freeze_failed'
+        return 1
+    fi
+    # 若在等待存储锁时用户明确进入，立即恢复；普通亮屏的 PENDING 绝不能触发此路径。
+    if ! same_main || [ "$PROC_STATE" != T ] ||
+        { [ "$mode" = auto ] && read_resumed && [ "$RESUME_TIME" -ge "$REQUEST_AT" ]; }; then
+        if ! thaw_process_tree "$MAIN_PID"; then
+            log_msg ERROR '冻结期间接管失败 | code=rollback_failed'
+            return 1
+        fi
+        clear_frozen
+        request_resume || true
+        PENDING=1
+        log_msg CHECK '冻结期间用户已进入，核心已恢复 | code=changed'
+        return 1
+    fi
+    echo FROZEN > "$DSH_DIR/freezer.state" 2>/dev/null || true
+    if [ "$mode" = auto ]; then
+        [ "$SCREEN" = 1 ] || label='息屏'
+        log_msg FREEZE "${label}闲置，核心已冻结 | code=frozen | idle=$IDLE | PID=$MAIN_PID"
+    else
+        log_msg FREEZE_TEST "手动测试，核心已冻结 | code=manual | PID=$MAIN_PID"
+    fi
+    notify_core_state 2 '核心已冻结'
+    rm -f "$ALARM"
+    [ "$mode" = auto ] || release_wakelock
+}
+
+check_idle() {
+    local n=0
+    SCREEN=0 THRESHOLD=$IDLE_THRESHOLD_SCREEN_OFF NEXT=$CHECK_INTERVAL_SCREEN_OFF
+    if ! read_main || [ ! -f "$ENABLED_FILE" ] || [ "$PROC_STATE" = T ]; then
+        EXITING=1
+        return
+    fi
+    # 在脚本锁到期前再次判断，避免任务在交接窗口内完成却要等到系统下次自然唤醒。
+    if alarm_holds; then NEXT=$ALARM_WAIT; return; fi
+    if is_screen_on; then
+        SCREEN=1 THRESHOLD=$IDLE_THRESHOLD_SCREEN_ON NEXT=$CHECK_INTERVAL_SCREEN_ON
+    elif [ "$?" != 1 ]; then
+        log_msg CHECK '未冻结：无法确认屏幕状态 | code=screen_unknown'
+        return
+    fi
+    if [ "$SCREEN" = 0 ]; then
+        # 仅覆盖本轮复核。故障路径不会续成长锁，进程异常退出时由内核超时回收。
+        acquire_wakelock 12 || log_msg ERROR '未取得息屏临时锁 | code=lock_failed'
+    fi
+    NOW=$(date +%s)
+    if { ! fresh && request_resume; } || { [ "$SCREEN" = 0 ] && [ "$REASON" = agent ]; }; then
+        # 任务完成和息屏广播可能略早于 Host 的去抖发布，仅在此交接窗口限时等待。
+        while [ "$n" -lt 15 ]; do
+            sleep 0.1; n=$((n + 1)); NOW=$(date +%s)
+            fresh && [ "$REASON" != starting ] && [ "$REASON" != agent ] && break
+        done
+    fi
+    approval_pending && return
+    if ! check_policy "$THRESHOLD"; then
+        log_denied
+        if [ "$DENY" = recent ] && [ "$IDLE" -ge 0 ]; then
+            [ "$((THRESHOLD - IDLE))" -ge "$NEXT" ] || NEXT=$((THRESHOLD - IDLE))
+            if [ "$SCREEN" = 0 ] && acquire_wakelock "$((NEXT + 12))"; then KEEP_LOCK=1; fi
+        fi
+        return
+    fi
+    workers_busy report && return
+    # 亮屏冻结也可能跨越深睡。无法取得限时内核锁时不要把未来的调度交给
+    # 一个无法保证走时的唤醒流程；无计划时仍保留原有的主动冻结能力。
+    if [ "$DUE" != 0 ] && ! acquire_wakelock 12; then
+        log_msg CHECK '未冻结：无法确认定时唤醒锁可用 | code=lock_failed'
+        return
+    fi
+    request_permit && ! approval_pending && ! workers_busy quiet && permit_current screen &&
+        commit_freeze auto && EXITING=1
+}
+
+# 后台 sleep + 前台 wait：mksh 可在 wait 中立即响应 trap，且事件发生在
+# wait 之前也会设置 PENDING。仅终止此守护自己的计时子进程。
+interrupt_wait() {
+    PENDING=1
+    if [ -n "$WAITER" ] && proc_info "$WAITER" && [ "$PROC_PARENT" = "$$" ]; then
+        kill -TERM "$WAITER" 2>/dev/null || true
+    fi
+}
+
+wait_event() {
+    [ "$PENDING" = 0 ] || return 0
+    sleep "$1" & WAITER=$!
+    [ "$PENDING" = 0 ] || interrupt_wait
+    wait "$WAITER" 2>/dev/null || true
+    WAITER=''
 }
 
 do_daemon() {
-    echo "$$" > "$FREEZER_PID_FILE"
-    trap 'release_wakelock' EXIT INT TERM
-
-    while true; do
-        local screen_on=1
-        local check_interval=$CHECK_INTERVAL_SCREEN_ON
-        local idle_threshold=$IDLE_THRESHOLD_SCREEN_ON
-
-        if is_screen_on; then
-            screen_on=1
-            check_interval=$CHECK_INTERVAL_SCREEN_ON
-            idle_threshold=$IDLE_THRESHOLD_SCREEN_ON
-            # 亮屏正常使用，不持锁
-            release_wakelock
-        else
-            screen_on=0
-            check_interval=$CHECK_INTERVAL_SCREEN_OFF
-            idle_threshold=$IDLE_THRESHOLD_SCREEN_OFF
-            # 息屏持锁，保障 5 分钟走时不被系统硬件挂起打断
-            acquire_wakelock
-        fi
-
-        sleep $check_interval
-
-        if [ ! -f "$ENABLED_FILE" ]; then
-            rm -f "$FREEZER_PID_FILE" 2>/dev/null
-            release_wakelock
-            exit 0
-        fi
-
-        if [ ! -f "$PID_FILE" ]; then
-            notify_core_state 4 "PID文件不存在/主进程异常终止"
-            rm -f "$FREEZER_PID_FILE" 2>/dev/null
-            release_wakelock
-            exit 0
-        fi
-        local MAIN_PID=$(cat "$PID_FILE" 2>/dev/null)
-        if [ -z "$MAIN_PID" ] || ! kill -0 "$MAIN_PID" 2>/dev/null; then
-            notify_core_state 4 "主进程已死亡/意外关闭"
-            rm -f "$FREEZER_PID_FILE" 2>/dev/null
-            release_wakelock
-            exit 0
-        fi
-
-        local PROC_STAT=$(awk '{print $3}' "/proc/$MAIN_PID/stat" 2>/dev/null)
-        if [ "$PROC_STAT" = "T" ]; then
-            echo "FROZEN" > "$STATE_FILE"
-            rm -f "$FREEZER_PID_FILE" 2>/dev/null
-            release_wakelock
-            exit 0
-        fi
-
-        if [ -f "$DSH_DIR/.approval_status.json" ]; then
-            if grep -q '"active":true' "$DSH_DIR/.approval_status.json" 2>/dev/null; then
-                local approval_details=$(describe_json_source approval "$DSH_DIR/.approval_status.json")
-                log_msg "CHECK" "未冻结: 等待活跃审批 | 主进程PID: $MAIN_PID | ${approval_details:-审批元数据不可读} | 状态文件: $DSH_DIR/.approval_status.json"
-                continue
+    PENDING=0 EXITING=0 WAITER=''
+    trap 'interrupt_wait' USR1
+    trap 'EXITING=1; interrupt_wait' TERM INT
+    publish "$FREEZER_PID_FILE" "$$" || return 1
+    log_msg START '闲置冻结守护已启动 | code=start | 巡检 10 分钟，息屏 5 分钟，亮屏 30 分钟'
+    while [ "$EXITING" = 0 ]; do
+        PENDING=0 KEEP_LOCK=0 NEXT=$CHECK_INTERVAL_SCREEN_ON
+        if enter_control; then
+            if [ "$(cat "$FREEZER_PID_FILE" 2>/dev/null)" != "$$" ]; then
+                leave_control
+                break
             fi
+            check_idle
+            [ "$KEEP_LOCK" = 1 ] || alarm_holds || release_wakelock
+            [ "$EXITING" = 0 ] || rm -f "$FREEZER_PID_FILE"
+            leave_control
         fi
-
-        local workers_active=0
-        has_active_workers "$MAIN_PID" && workers_active=1
-        if [ -n "$WHITELIST_ERROR" ]; then
-            log_msg "WHITELIST" "$WHITELIST_ERROR | 配置: $WHITELIST_FILE"
-        fi
-        if [ "$IGNORED_WORKER_COUNT" -gt 0 ]; then
-            log_msg "WHITELIST" "自定义白名单忽略 $IGNORED_WORKER_COUNT 个工作子进程 (最多列8个，冻结时仍会挂起) | $IGNORED_WORKER_DETAILS"
-        fi
-        if [ "$workers_active" = "1" ]; then
-            log_msg "CHECK" "未冻结: 存在非白名单且非僵尸的工作子进程 (等待/挂起态也会阻止冻结) | 数量: $ACTIVE_WORKER_COUNT (最多列8个) | $ACTIVE_WORKER_DETAILS"
-            continue
-        fi
-
-        local NOW=$(date +%s)
-        local LAST_WRITE=0
-        local activity_source=""
-
-        local LATEST_SESSION=$(ls -t "$DSH_DIR/storages/session_projcache/sessions/session-"*.json \
-                               "$DSH_DIR/storages/session_projcache/sessions/"*.json 2>/dev/null | head -1)
-        if [ -n "$LATEST_SESSION" ] && [ -f "$LATEST_SESSION" ]; then
-            LAST_WRITE=$(stat -c %Y "$LATEST_SESSION" 2>/dev/null || echo 0)
-            [ "${LAST_WRITE:-0}" -gt 0 ] && activity_source="session"
-        fi
-
-        if [ "${LAST_WRITE:-0}" -le 0 ] && [ -f "$DSH_DIR/agy/agy-recent.json" ]; then
-            LAST_WRITE=$(stat -c %Y "$DSH_DIR/agy/agy-recent.json" 2>/dev/null || echo 0)
-            [ "${LAST_WRITE:-0}" -gt 0 ] && activity_source="agy"
-        fi
-
-        if [ "${LAST_WRITE:-0}" -le 0 ]; then
-            # 保留原有保守策略，但明确说明无法计时，避免误报“刚有对话活动”。
-            log_msg "CHECK" "未冻结: 无法取得有效活动时间戳，按原策略保持运行 | 主进程PID: $MAIN_PID | 会话目录: $DSH_DIR/storages/session_projcache/sessions | 回退账本: $DSH_DIR/agy/agy-recent.json"
-            continue
-        fi
-
-        local IDLE_SEC=$((NOW - LAST_WRITE))
-
-                # 只要达到对应闲置阈值（息屏 5 分钟 / 亮屏 30 分钟），坚决执行冻结！不做任何多余拦截！
-        if [ $IDLE_SEC -ge $idle_threshold ]; then
-            prepare_storage_for_freeze
-            freeze_process_tree "$MAIN_PID"
-            echo "FROZEN" > "$STATE_FILE"
-            echo "FROZEN" > "$DSH_DIR/freezer.state" 2>/dev/null || true
-            rm -f "$FREEZER_PID_FILE" 2>/dev/null
-
-            if [ "$screen_on" = "0" ]; then
-                log_msg "FREEZE" "闲置检测: 息屏且会话已闲置 $IDLE_SEC 秒 (达息屏阈值 5分钟)，已执行深度休眠冻结 (PID: $MAIN_PID)"
-            else
-                log_msg "FREEZE" "闲置检测: 会话已闲置 $IDLE_SEC 秒 (满30分钟)，满足冻结条件，已执行深度休眠冻结 (PID: $MAIN_PID)"
-            fi
-
-            notify_core_state 2 "会话闲置达标冻结"
-            release_wakelock
-            exit 0
-        else
-            local source_details=""
-            if [ "$activity_source" = "session" ]; then
-                local session_id="${LATEST_SESSION##*/}"
-                session_id="${session_id%.json}"
-                local session_title=$(describe_json_source session "$LATEST_SESSION")
-                source_details="会话ID: $session_id | ${session_title:-标题不可用} | 文件: $LATEST_SESSION"
-            else
-                source_details="活动来源: agy 调用账本 (无会话时间戳，无法归属具体对话) | 文件: $DSH_DIR/agy/agy-recent.json"
-            fi
-            local screen_label="亮屏"
-            [ "$screen_on" = "0" ] && screen_label="息屏"
-            log_msg "CHECK" "未冻结: $screen_label 闲置 $IDLE_SEC 秒，未满阈值 $idle_threshold 秒 | 最近写入时间戳: $LAST_WRITE | $source_details"
-        fi
+        [ "$EXITING" = 0 ] && wait_event "$NEXT"
     done
+    return 0
 }
 
 prepare_storage_for_freeze() {
@@ -518,80 +830,60 @@ prepare_storage_for_freeze() {
     [ -f "$sg" ] || sg="$(cd "$(dirname "$0")" && pwd)/storage-guard.sh"
     [ -f "$sg" ] || return 0
     local out action
-    out=$(sh "$sg" freeze-prep 2>/dev/null || true)
+    out=$(sh "$sg" freeze-prep 9>&- 2>/dev/null) || {
+        log_msg STORAGE '共享存储回收未确认 | code=storage_failed'
+        return 1
+    }
     action=$(printf '%s\n' "$out" | sed -n 's/^ACTION=//p' | head -n 1)
     if [ -n "$action" ]; then
-        log_msg "STORAGE" "冻结前共享存储处理: $action"
+        log_msg "STORAGE" "冻结时共享存储处理: $action"
     fi
 }
 
 do_freeze_now() {
-    local TRIGGER="${1:-手动测试}"
-    if [ ! -f "$PID_FILE" ]; then
-        echo "ERR: No pid file"
-        exit 1
-    fi
-    local MAIN_PID=$(cat "$PID_FILE" 2>/dev/null)
-    if [ -z "$MAIN_PID" ] || ! kill -0 "$MAIN_PID" 2>/dev/null; then
-        echo "ERR: Process $MAIN_PID is not alive"
-        exit 1
-    fi
-    prepare_storage_for_freeze
-    freeze_process_tree "$MAIN_PID"
-    echo "FROZEN" > "$STATE_FILE"
-    echo "FROZEN" > "$DSH_DIR/freezer.state" 2>/dev/null || true
-    log_msg "FREEZE_TEST" "主进程已执行深度休眠冻结 (PID: $MAIN_PID) | 触发源: [$TRIGGER]"
-
-    notify_core_state 2 "测试冻结触发源: $TRIGGER"
-    release_wakelock
+    read_main && [ "$PROC_STATE" != T ] || return 1
+    commit_freeze manual || return 1
+    stop_daemon
     echo "OK: Frozen PID $MAIN_PID"
 }
 
+do_command() {
+    case "$1" in
+        start|screen-off|screen-on)
+            [ -f "$ENABLED_FILE" ] && read_main && [ "$PROC_STATE" != T ] || return 0
+            if [ "$1" = screen-off ] && ! alarm_holds; then
+                # 在 APK 的广播/任务锁交还之前先接管；最终期限由守护按实际闲置重设。
+                acquire_wakelock 12 || log_msg ERROR '未取得息屏临时锁 | code=lock_failed'
+            fi
+            if [ "$1" != start ] && is_daemon_alive; then
+                kill -USR1 "$DAEMON_PID" 2>/dev/null
+                return $?
+            fi
+            start_daemon ;;
+        stop) do_stop ;;
+        wake|scheduled) do_wake "$@" ;;
+        freeze-now) do_freeze_now ;;
+        *) echo "Usage: $0 {start|stop|screen-off|screen-on|wake|scheduled version due|freeze-now|daemon}"; return 1 ;;
+    esac
+}
+
 case "$1" in
-    start)
-        release_wakelock
-        if [ ! -f "$ENABLED_FILE" ]; then exit 0; fi
-
-        if ! mkdir "$START_LOCK" 2>/dev/null; then
-            local L_AGE=$(( $(date +%s) - $(stat -c %Y "$START_LOCK" 2>/dev/null || echo 0) ))
-            if [ "$L_AGE" -gt 3 ]; then
-                rm -rf "$START_LOCK" 2>/dev/null
-                mkdir "$START_LOCK" 2>/dev/null || exit 0
-            else
-                exit 0
-            fi
-        fi
-
-        if is_daemon_alive; then
-            rm -rf "$START_LOCK" 2>/dev/null
-            exit 0
-        fi
-
-        for pid in $(pgrep -f "idle-freezer.sh daemon" 2>/dev/null); do
-            if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ]; then
-                kill -9 "$pid" 2>/dev/null || true
-            fi
-        done
-
-        log_msg "START" "闲置冻结守护已拉起 (检查周期: 10分钟, 阈值: 息屏5分钟/亮屏30分钟，达标后在检查时冻结)"
-        sh "$SCRIPT_PATH" daemon >/dev/null 2>&1 &
-        echo "$!" > "$FREEZER_PID_FILE"
-
-        rm -rf "$START_LOCK" 2>/dev/null
-        ;;
-    stop)
-        do_stop
-        ;;
-    wake)
-        do_wake "$2"
-        ;;
-    freeze-now)
-        do_freeze_now "$2"
-        ;;
-    daemon)
-        do_daemon
-        ;;
-    *)
-        echo "Usage: $0 {start|stop|wake [trigger]|freeze-now [trigger]|daemon}"
-        ;;
+    daemon) do_daemon; exit $? ;;
+    screen-on)
+        # 提前使复核失效，避免亮屏事件卡在冻结事务之后。仅通知守护，绝不解冻。
+        if is_daemon_alive && kill -USR1 "$DAEMON_PID" 2>/dev/null; then exit 0; fi ;;
 esac
+rc=1
+if enter_control "$1"; then
+    do_command "$@"; rc=$?
+    leave_control
+elif [ "$1" = screen-off ] && is_daemon_alive; then
+    kill -USR1 "$DAEMON_PID" 2>/dev/null; rc=$?
+fi
+if [ "$rc" != 0 ]; then
+    case "$1" in
+        wake) log_msg ERROR '解冻接管失败 | code=wake_failed' ;;
+        scheduled) log_msg ERROR '定时唤醒接管失败 | code=alarm_failed' ;;
+    esac
+fi
+exit "$rc"
