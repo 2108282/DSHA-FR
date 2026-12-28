@@ -535,20 +535,20 @@ enter_control() {
         log_msg ERROR '无法串行化冻结操作 | code=control_unavailable'
         return 1
     fi
-    exec 9>>"$CONTROL_LOCK"
-    while ! "$@" -n 9 2>/dev/null; do
+    # mksh 的 exec 9>> 默认对外部命令关闭 fd，且 exec 9>&- 可能留下持锁副本。
+    # 由调用方按事务作用域打开，显式传给 flock，离开作用域即释放。
+    while ! "$@" -n 9 9>&9 2>/dev/null; do
         # 显式进入优先于正在排队的自动冻结。即使调用方等不到回执，事务也能看到这次活动。
         if [ "$n" = 0 ] && [ "$action" = wake ] && read_main; then
             publish "$RESUMED" "$MAIN_PID $MAIN_TICKS $(date +%s)" || true
             is_daemon_alive && kill -USR1 "$DAEMON_PID" 2>/dev/null || true
         fi
-        n=$((n + 1)); [ "$n" -le "$retries" ] || { leave_control; return 1; }
+        n=$((n + 1)); [ "$n" -le "$retries" ] || {
+            log_msg ERROR '冻结控制锁未取得 | code=control_timeout'
+            return 1
+        }
         sleep 0.1
     done
-}
-
-leave_control() {
-    exec 9>&-
 }
 
 start_daemon() {
@@ -818,15 +818,11 @@ do_daemon() {
     while [ "$EXITING" = 0 ]; do
         PENDING=0 KEEP_LOCK=0 NEXT=$CHECK_INTERVAL_SCREEN_ON
         if enter_control; then
-            if [ "$(cat "$FREEZER_PID_FILE" 2>/dev/null)" != "$$" ]; then
-                leave_control
-                break
-            fi
+            [ "$(cat "$FREEZER_PID_FILE" 2>/dev/null)" = "$$" ] || break
             check_idle
             [ "$KEEP_LOCK" = 1 ] || alarm_holds || release_wakelock
             [ "$EXITING" = 0 ] || rm -f "$FREEZER_PID_FILE"
-            leave_control
-        fi
+        fi 9>>"$CONTROL_LOCK"
         [ "$EXITING" = 0 ] && wait_event "$NEXT"
     done
     return 0
@@ -848,7 +844,8 @@ prepare_storage_for_freeze() {
 }
 
 do_freeze_now() {
-    read_main && [ "$PROC_STATE" != T ] || return 1
+    read_main || { log_msg ERROR '测试冻结未执行：无法确认核心进程 | code=main_unverified'; return 1; }
+    [ "$PROC_STATE" != T ] || { log_msg CHECK '测试冻结未执行：核心已暂停 | code=already_frozen'; return 1; }
     commit_freeze manual || return 1
     stop_daemon
     echo "OK: Frozen PID $MAIN_PID"
@@ -874,19 +871,23 @@ do_command() {
     esac
 }
 
+run_controlled() {
+    if enter_control "$1"; then
+        do_command "$@"
+    elif [ "$1" = screen-off ] && is_daemon_alive; then
+        kill -USR1 "$DAEMON_PID" 2>/dev/null
+    else
+        return 1
+    fi 9>>"$CONTROL_LOCK"
+}
+
 case "$1" in
     daemon) do_daemon; exit $? ;;
     screen-on)
         # 提前使复核失效，避免亮屏事件卡在冻结事务之后。仅通知守护，绝不解冻。
         if is_daemon_alive && kill -USR1 "$DAEMON_PID" 2>/dev/null; then exit 0; fi ;;
 esac
-rc=1
-if enter_control "$1"; then
-    do_command "$@"; rc=$?
-    leave_control
-elif [ "$1" = screen-off ] && is_daemon_alive; then
-    kill -USR1 "$DAEMON_PID" 2>/dev/null; rc=$?
-fi
+run_controlled "$@"; rc=$?
 if [ "$rc" != 0 ]; then
     case "$1" in
         wake) log_msg ERROR '解冻接管失败 | code=wake_failed' ;;

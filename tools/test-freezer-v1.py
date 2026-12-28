@@ -2,10 +2,16 @@
 """Host + Android contract regressions; no device calls, real signals, or real sleeps."""
 from pathlib import Path
 import runpy
+import shlex
 import shutil
 import unittest
 
 FreezerFixture = runpy.run_path(str(Path(__file__).with_name('test-idle-freezer.py')))['FreezerFixture']
+SHELLS = [('sh',)]
+if shutil.which('busybox'):
+    SHELLS.append(('busybox', 'sh'))
+if shutil.which('mksh'):
+    SHELLS.append((shutil.which('mksh'),))
 
 
 class FreezerProtocol(FreezerFixture):
@@ -110,19 +116,38 @@ class FreezerProtocol(FreezerFixture):
 
     def test_control_lock_excludes_competing_shell_and_recovers_on_exit(self):
         # Real advisory locks only on this test's temporary regular file. Never touch device locks.
-        for shell in [('sh',)] + ([('busybox', 'sh')] if shutil.which('busybox') else []):
+        for shell in SHELLS:
             with self.subTest(shell=shell):
                 self.run_shell('''
                     (
                         enter_control || exit 1
-                        (exec 9>&-; ! enter_control) || exit 1
+                        ( ! enter_control 9>>"$CONTROL_LOCK" ) || exit 1
                         # Keep the holder alive; a final nested command may be run in-place.
                         :
-                    ) || exit 1
-                    # No leave_control in the first subshell: simulate its unexpected termination.
-                    enter_control && leave_control && enter_control && leave_control
+                    ) 9>>"$CONTROL_LOCK" || exit 1
+                    enter_control 9>>"$CONTROL_LOCK" && enter_control 9>>"$CONTROL_LOCK"
                 ''', shell=shell)
                 self.assertTrue((self.root / 'control.lock').is_file())
+
+    def test_manual_buttons_through_control_lock(self):
+        # mksh closes descriptors opened by exec when it launches external flock.
+        # Exercise the actual APK command path, not just do_freeze_now / do_wake.
+        tools = ['']
+        if shutil.which('toybox'):
+            tools.append('flock() { ' + shlex.quote(shutil.which('toybox')) + ' flock "$@"; }')
+        for shell in SHELLS:
+            for tool in tools:
+                with self.subTest(shell=shell, tool=tool):
+                    self.events.write_text('')
+                    self.run_shell(tool + '''
+                        run_controlled freeze-now && run_controlled wake &&
+                        run_controlled freeze-now && run_controlled wake
+                    ''', shell=shell)
+                    self.assertEqual(self.stdout, 'OK: Frozen PID 55555\nOK: wake\n' * 2)
+                    actions = self.events.read_text().splitlines()
+                    self.assertEqual(actions.count('-STOP 55555'), 2)
+                    self.assertEqual(actions.count('-CONT 55555'), 2)
+                    self.assertFalse((self.root / 'freezer.state').exists())
 
     def test_lock_fallback_uses_rootfs_tool_or_fails_closed(self):
         # No real chroot: verify the selected executable and its inherited descriptor only.
@@ -135,13 +160,13 @@ class FreezerProtocol(FreezerFixture):
                 /usr/bin/flock "$3" "$4"
             }
             PATH="$RUN_DIR/no-path-tools"
-            enter_control && leave_control
+            enter_control 9>>"$CONTROL_LOCK"
         ''')
         utility.unlink()
         self.run_shell('''
             log_msg() { record "$@"; }
             PATH="$RUN_DIR/no-path-tools"
-            ! enter_control
+            ! enter_control 9>>"$CONTROL_LOCK"
         ''')
         self.assertIn('code=control_unavailable', self.events.read_text())
 
@@ -156,7 +181,7 @@ class FreezerProtocol(FreezerFixture):
     def test_explicit_wake_interrupts_pending_freeze_before_storage(self):
         self.run_shell('''
             request_permit() {
-                (exec 9>&-; ! enter_control wake) || exit 1
+                ( ! enter_control wake 9>>"$CONTROL_LOCK" ) || exit 1
                 check_policy "$THRESHOLD"
             }
             do_daemon
@@ -170,7 +195,7 @@ class FreezerProtocol(FreezerFixture):
         self.run_shell('''
             prepare_storage_for_freeze() {
                 record storage
-                (exec 9>&-; ! enter_control wake) || exit 1
+                ( ! enter_control wake 9>>"$CONTROL_LOCK" ) || exit 1
             }
             do_daemon
         ''')
