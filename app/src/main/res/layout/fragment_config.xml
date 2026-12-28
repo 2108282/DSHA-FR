@@ -205,7 +205,7 @@
                 android:layout_marginStart="66dp"
                 android:background="@color/line_soft" />
 
-            <!-- 1.2 休眠模式 (30分钟无任务自动冻结) -->
+            <!-- 1.2 休眠模式：达到闲置阈值后仍须通过任务复核 -->
             <LinearLayout
                 android:id="@+id/config_row_idle_freeze"
                 android:layout_width="match_parent"
@@ -251,7 +251,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="1dp"
-                        android:text="无任务30分钟后冻结DSH核心"
+                        android:text="息屏闲置 5 分钟、亮屏闲置 30 分钟后检查冻结。自动化任务前 15 分钟不冻结，提前 5 分钟静默唤醒。"
                         android:textColor="@color/text_muted"
                         android:textSize="12sp" />
                 </LinearLayout>

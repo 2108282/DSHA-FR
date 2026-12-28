@@ -378,6 +378,7 @@ public final class HttpShellService {
         });
         mainHandler.post(approvalPump);
         Thread t = new Thread(() -> {
+            FreezeAlarmReceiver.recover(ctx);
             try {
                 // 安全：仅绑定回环（loopback），外部网络无法访问！
                 // 关键：必须显式绑 IPv4 127.0.0.1 —— InetAddress.getLoopbackAddress()
@@ -546,6 +547,8 @@ public final class HttpShellService {
             if (line == null) return;
             String[] parts = line.split(" ");
             String path = parts.length > 1 ? parts[1] : "/";
+            String endpoint = path.split("\\?", 2)[0];
+            boolean freezePlan = endpoint.equals("/app/freeze/plan") || endpoint.equals("/app/freeze/status");
             // 鉴权：token 必须匹配（通过 ?token= 或 X-Token header）
             boolean authed = false;
             String t = "";
@@ -554,7 +557,7 @@ public final class HttpShellService {
             // 会先命中 xtoken= 取到 junk 而误拒。两处各写一套判断正是本项目
             // 反复栽的模式，合并后由 tools/pure-logic-test.sh 一起覆盖。
             String qt = LanAuth.queryTokenFromTarget(path);
-            if (qt != null && !qt.isEmpty()) {
+            if (!freezePlan && qt != null && !qt.isEmpty()) {
                 try { qt = URLDecoder.decode(qt, "UTF-8"); } catch (Exception ignored) { }
                 t = qt;
                 authed = tokenMatch(qt.trim());
@@ -580,13 +583,16 @@ public final class HttpShellService {
             }
             String result;
             String responseJson = null;
-            String endpoint = path.split("\\?", 2)[0];
             if (!authed) {
                 result = "[UNAUTHORIZED]";
             } else if (endpoint.equals("/confirm/submit") || endpoint.equals("/confirm/status")
                     || endpoint.equals("/confirm/cancel")) {
                 result = "";
                 responseJson = commandApprovalProtocol(endpoint, path);
+            } else if (freezePlan) {
+                // 新协议只接受 X-Token，避免密钥出现在请求行中。回执是顶层 JSON。
+                result = "";
+                responseJson = FreezeAlarmReceiver.request(ctx, "GET".equals(parts[0]) ? path : "");
             } else if (endpoint.equals("/app/storage/status")) {
                 result = appStorageStatus();
             } else if (endpoint.equals("/app/storage/execute")) {
@@ -2228,6 +2234,8 @@ public final class HttpShellService {
             String q = queryOf(path);
             String title = getParam(q, "title", "正在执行");
             String text = getParam(q, "text", "智能体正在执行自动化任务...");
+            isTaskActive = true;
+            HarnessService.onTaskStateChanged(ctx, true);
             showRunningNotification(title, text);
             return "OK";
         } catch (Throwable e) {

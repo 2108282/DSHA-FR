@@ -17,6 +17,7 @@ import com.deepseekharness.app.HttpShellService;
 import com.deepseekharness.app.core.ConfigStore;
 import com.deepseekharness.app.core.GuardSettings;
 import com.deepseekharness.app.core.FreezeLogRepository;
+import com.deepseekharness.app.core.FreezeLogTimeline;
 import com.deepseekharness.app.core.FreezeWhitelistRepository;
 import com.deepseekharness.app.core.HarnessController;
 import com.deepseekharness.app.ui.dialog.OverlayStyleDialog;
@@ -29,7 +30,7 @@ public class ConfigPresenter implements ConfigActions {
         void onGoBack();
         void onRequestLocationPermission();
         void onFreezeLogBusy(boolean busy);
-        void onShowFreezeLog(String text);
+        void onShowFreezeLog(FreezeLogTimeline log);
         void onFreezeLogDeleted();
         void onOpenFreezeLocation(String path);
         void onFreezeWhitelistBusy(boolean busy);
@@ -334,7 +335,16 @@ public class ConfigPresenter implements ConfigActions {
     @Override
     public void onToggleIdleFreeze(boolean enabled) {
         HarnessController.get(context).applyIdleFreeze(enabled);
-        toast(enabled ? "已开启休眠模式（30分钟无任务自动冻结）" : "已关闭休眠模式");
+        boolean exact = false;
+        if (enabled) {
+            try {
+                android.app.AlarmManager alarms = context.getSystemService(android.app.AlarmManager.class);
+                exact = alarms != null && alarms.canScheduleExactAlarms();
+            } catch (RuntimeException ignored) { /* 无法确认权限时不承诺按计划唤醒。 */ }
+        }
+        if (!enabled) toast("已关闭休眠模式");
+        else if (!exact) toast("已开启休眠。未获“闹钟和提醒”权限时，有自动化计划就保持运行");
+        else toast("已开启休眠模式，息屏闲置 5 分钟、亮屏闲置 30 分钟后检查");
         refreshState();
     }
 
@@ -579,6 +589,7 @@ public class ConfigPresenter implements ConfigActions {
         callback.onFreezeLogBusy(true);
         new Thread(() -> {
             String text = null;
+            FreezeLogTimeline log = null;
             String error = null;
             try {
                 if (operation == 1) FreezeLogRepository.delete(context.getCacheDir());
@@ -586,12 +597,13 @@ public class ConfigPresenter implements ConfigActions {
                     text = FreezeLogRepository.location(context.getCacheDir());
                     if (!disposed && com.deepseekharness.app.util.RootFileLocation.openWithRoot(context.getCacheDir(), text)) text = null;
                 }
-                else text = FreezeLogRepository.read(context.getCacheDir());
+                else log = new FreezeLogTimeline(FreezeLogRepository.read(context.getCacheDir()));
             } catch (Exception failure) {
                 if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
                 error = failure.getMessage() != null ? failure.getMessage() : "请检查 Root 权限";
             }
             final String result = text;
+            final FreezeLogTimeline timeline = log;
             final String failure = error;
             mainHandler.post(() -> {
                 freezeLogBusy = false;
@@ -604,7 +616,7 @@ public class ConfigPresenter implements ConfigActions {
                     toast("日志已删除，后续检查会重新生成");
                 } else if (operation == 2) {
                     if (result != null) callback.onOpenFreezeLocation(result);
-                } else callback.onShowFreezeLog(result);
+                } else callback.onShowFreezeLog(timeline);
             });
         }, "freeze-log-operation").start();
     }

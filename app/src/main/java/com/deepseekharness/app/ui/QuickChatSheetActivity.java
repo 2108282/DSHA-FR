@@ -452,6 +452,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
 
         sCurrentInstance = this;
         controller = HarnessController.get(this);
+        if (savedInstanceState == null) controller.resumeIfFrozen("快捷抽屉拉出");
         HttpShellService.ensureStarted(this);
         ConfigStore initCfg = new ConfigStore(this);
         isDarkMode = initCfg.isSheetInvertColor();
@@ -603,6 +604,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         sCurrentInstance = this;
+        if (controller != null && !sIsRemoteActive) controller.resumeIfFrozen("快捷抽屉拉出");
         boolean dark = new ConfigStore(this).isSheetInvertColor();
         boolean monet = new ConfigStore(this).isSheetMonetColor();
         boolean monetInvert = new ConfigStore(this).isSheetMonetInvert();
@@ -2054,6 +2056,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         } else {
             // 当前为远端模式，切换回本机模式
             sIsRemoteActive = false;
+            if (controller != null) controller.resumeIfFrozen("快捷抽屉切回本机");
             if (sLocalWebView == null) {
                 sLocalWebView = createConfiguredWebView();
                 loadInitialLocalWeb();
@@ -3363,15 +3366,22 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         return null;
     }
 
+    // 解锁也会触发 onResume；恢复已有抽屉时，等用户真正触碰本地界面再唤醒。
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && !sIsRemoteActive
+                && controller != null && controller.shouldCheckTouchWake()) {
+            controller.resumeIfFrozen("快捷抽屉交互");
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
         if (isFinishing()) return;
         sCurrentInstance = this;
         isDismissing = false;
-        if (controller != null && controller.isFrozen()) {
-            controller.resumeIfFrozen("快捷抽屉拉出");
-        }
         HttpShellService.ensureStarted(this);
         if (sheetCard != null) {
             // 若卡片当前处于屏幕外（平移距离大于 0 或不可见），可靠执行进场动画恢复显示

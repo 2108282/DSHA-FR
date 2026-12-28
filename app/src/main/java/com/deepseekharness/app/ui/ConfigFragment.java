@@ -17,6 +17,7 @@ import androidx.annotation.Nullable;
 import androidx.fragment.app.Fragment;
 
 import com.deepseekharness.app.R;
+import com.deepseekharness.app.core.FreezeLogTimeline;
 import com.deepseekharness.app.ui.contract.ConfigActions;
 import com.deepseekharness.app.ui.contract.ConfigPresenter;
 import com.deepseekharness.app.ui.contract.ConfigUiState;
@@ -63,7 +64,6 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
     private Button btnFreezeWhitelist;
     private androidx.appcompat.app.AlertDialog freezeActionDialog;
     private View freezeLogRoot;
-    private TextView freezeLogContent;
     private Button freezeLogDelete;
     private Button freezeLogLocation;
 
@@ -252,7 +252,6 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         if (storageConfirmDialog != null) storageConfirmDialog.dismiss();
         storageConfirmDialog = null;
         freezeLogRoot = null;
-        freezeLogContent = null;
         freezeLogDelete = null;
         freezeLogLocation = null;
         btnFreezeWhitelist = null;
@@ -368,19 +367,19 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
     }
 
     @Override
-    public void onShowFreezeLog(String text) {
+    public void onShowFreezeLog(FreezeLogTimeline log) {
         if (!isAdded() || getView() == null) return;
         if (freezeLogDialog != null) freezeLogDialog.dismiss();
         View root = getLayoutInflater().inflate(R.layout.dialog_freeze_log, null);
-        TextView content = root.findViewById(R.id.freeze_log_content);
-        content.setText(text);
+        MonetEngine.PaletteInfo palette = MonetEngine.resolveCurrentPalette(requireContext());
+        FreezeLogAdapter.bind(root, log, palette.primaryColor);
+        FreezeLogAdapter.fitShortWindow(root);
         Button delete = root.findViewById(R.id.freeze_log_delete);
         Button location = root.findViewById(R.id.freeze_log_location);
         Button close = root.findViewById(R.id.freeze_log_close);
         androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(requireContext()).setView(root).create();
         freezeLogDialog = dialog;
         freezeLogRoot = root;
-        freezeLogContent = content;
         freezeLogDelete = delete;
         freezeLogLocation = location;
         delete.setOnClickListener(v -> confirmFreezeLogDeletion());
@@ -390,12 +389,11 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
             if (freezeLogDialog == dialog) {
                 freezeLogDialog = null;
                 freezeLogRoot = null;
-                freezeLogContent = null;
                 freezeLogDelete = null;
                 freezeLogLocation = null;
             }
         });
-        MonetEngine.applyToViewTree(root, MonetEngine.resolveCurrentPalette(requireContext()));
+        MonetEngine.applyToViewTree(root, palette);
         dialog.show();
         if (dialog.getWindow() != null) {
             android.graphics.Rect bounds = requireActivity().getWindowManager().getCurrentWindowMetrics().getBounds();
@@ -405,8 +403,6 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
             dialog.getWindow().setGravity(android.view.Gravity.CENTER);
             dialog.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, height);
         }
-        android.widget.ScrollView scroll = root.findViewById(R.id.freeze_log_scroll);
-        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
     }
 
     private void confirmFreezeLogDeletion() {
@@ -455,7 +451,10 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
 
     @Override
     public void onFreezeLogDeleted() {
-        if (freezeLogContent != null) freezeLogContent.setText("日志已删除，后续检查会重新生成。");
+        if (freezeLogRoot != null) {
+            FreezeLogAdapter.bind(freezeLogRoot, new FreezeLogTimeline("日志已删除，后续检查会重新生成。"),
+                    MonetEngine.resolveCurrentPalette(requireContext()).primaryColor);
+        }
     }
 
     @Override

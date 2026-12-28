@@ -40,6 +40,7 @@ public class LaunchPresenter implements LaunchActions {
     private final HarnessController.StatusListener statusListener = () -> uiHandler.post(this::recalculateState);
 
     private boolean isDestroyed = false;
+    private boolean entering;
     private long startAtMs = 0;
     private String customStatusMsg = "";
     private long currentLogRevision = -1;
@@ -203,7 +204,7 @@ public class LaunchPresenter implements LaunchActions {
         if (!customStatusMsg.isEmpty()) {
             statusDesc = customStatusMsg;
         } else if (isFrozen) {
-            statusDesc = "闲置满30分钟已挂起省电，点击「进入」即刻秒级唤醒";
+            statusDesc = "核心已暂停运行以省电，点击「进入」唤醒";
         } else if (ready) {
             statusDesc = "环境完整，核心进程运行正常（端口：" + getSavedPort() + "）";
         } else if (running) {
@@ -242,15 +243,31 @@ public class LaunchPresenter implements LaunchActions {
 
     @Override
     public void onPrimaryActionClick() {
+        if (entering || controller.isStarting() || controller.isStopping()) return;
         boolean isFrozen = controller.isFrozen();
-        if (isFrozen) {
-            controller.resumeIfFrozen("启动页主按钮点击");
-            openExternalBrowser();
-            return;
-        }
-
         boolean running = controller.isWebRunning();
         boolean hasUrl = !controller.getWebAuthUrl().isEmpty();
+        if ((isFrozen || running || hasUrl) && controller.shouldCheckWake()) {
+            entering = true;
+            long generation = controller.getWebGeneration();
+            controller.resumeIfFrozen("启动页主按钮点击", result -> {
+                entering = false;
+                if (generation != controller.getWebGeneration()) return;
+                if (isDestroyed || activity.isFinishing() || activity.isDestroyed()) return;
+                if (result == HarnessController.WakeResult.OK) {
+                    openExternalBrowser();
+                } else if (result == HarnessController.WakeResult.NO_RECEIPT && hasUrl) {
+                    com.deepseekharness.app.util.ToastHelper.show(context, "模块未返回唤醒回执，尝试按原方式连接");
+                    openExternalBrowser();
+                } else if (result == HarnessController.WakeResult.STOPPED) {
+                    if (!isFrozen && !running && !controller.isUserStopped()) doStart();
+                    else recalculateState();
+                } else {
+                    com.deepseekharness.app.util.ToastHelper.show(context, "未确认唤醒，请检查模块版本或 Root 授权");
+                }
+            });
+            return;
+        }
 
         if (running && hasUrl) {
             openExternalBrowser();

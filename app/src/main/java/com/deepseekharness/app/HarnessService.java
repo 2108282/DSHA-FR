@@ -36,32 +36,24 @@ public class HarnessService extends Service {
     private HarnessController c;
     public static volatile HarnessService currentInstance;
     private android.content.BroadcastReceiver screenReceiver;
+    private static android.content.BroadcastReceiver freezerReceiver;
 
     /** 动态休眠与任务保活使用的锁。 */
     private android.os.PowerManager.WakeLock wakeLock;
+    private long heldTaskDeadline;
     private android.net.wifi.WifiManager.WifiLock wifiLock;
     private static volatile long sLastTaskActiveTime = 0L;
+    private static final long TASK_LOCK_LIMIT_MS = 10 * 60 * 1000L;
+    private static final java.util.concurrent.atomic.AtomicLong taskLockDeadline =
+            new java.util.concurrent.atomic.AtomicLong();
 
-    /** 熄屏超时兜底定时器：防止网络或异常场景下锁死整夜 */
+    /** 同一轮任务的固定预算，重复进度、亮屏、解锁均不重新计时。Wi-Fi 锁也要有上限。 */
     private final android.os.Handler screenOffTimeoutHandler = new android.os.Handler(android.os.Looper.getMainLooper());
-    private final Runnable screenOffTimeoutRunnable = new Runnable() {
-        @Override
-        public void run() {
-            try {
-                if (wakeLock != null && wakeLock.isHeld()) {
-                    long idleTime = System.currentTimeMillis() - sLastTaskActiveTime;
-                    if (idleTime >= 600_000L) {
-                        android.util.Log.w("DSHA", "[保活] 熄屏超时兜底触发 (600秒无刷新)，强制释放唤醒锁防整夜耗电");
-                        HttpShellService.isTaskActive = false;
-                        releaseLocks();
-                    } else {
-                        // 期间有新进度刷新，顺延剩余时间
-                        screenOffTimeoutHandler.postDelayed(this, Math.max(10_000L, 600_000L - idleTime));
-                    }
-                }
-            } catch (Throwable ignored) {}
-        }
-    };
+    private final Runnable screenOffTimeoutRunnable = this::expireTaskLocks;
+
+    private synchronized void expireTaskLocks() {
+        if (taskLockDeadline.get() <= android.os.SystemClock.elapsedRealtime()) releaseLocks();
+    }
 
     @Override
     public void onCreate() {
@@ -109,6 +101,7 @@ public class HarnessService extends Service {
         }
 
         ensureBridgeRunning();
+        watchFreezerScreen(getApplicationContext());
         startScreenWatcher();
         return START_STICKY;
     }
@@ -132,16 +125,29 @@ public class HarnessService extends Service {
                 // 无后台长任务正在运行：不持锁，允许系统自由深睡
                 return;
             }
-            sLastTaskActiveTime = System.currentTimeMillis();
+            long deadline = taskLockDeadline.get();
+            long remaining = deadline - android.os.SystemClock.elapsedRealtime();
+            if (remaining <= 0) {
+                releaseLocks();
+                return;
+            }
+            screenOffTimeoutHandler.removeCallbacks(screenOffTimeoutRunnable);
+            screenOffTimeoutHandler.postDelayed(screenOffTimeoutRunnable, remaining);
             android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
-            if (pm != null && (wakeLock == null || !wakeLock.isHeld())) {
-                wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "DSHA:task");
-                wakeLock.setReferenceCounted(false);
-                wakeLock.acquire(10 * 60 * 1000L); // 单次任务最多持锁 10 分钟防死锁
+            if (pm != null && (wakeLock == null || !wakeLock.isHeld() || heldTaskDeadline != deadline)) {
+                // 息屏复核回调可能还在路上。新一轮先接管，再放旧锁，避免旧超时释放新任务的锁。
+                android.os.PowerManager.WakeLock next = pm.newWakeLock(
+                        android.os.PowerManager.PARTIAL_WAKE_LOCK, "DSHA:task");
+                next.setReferenceCounted(false);
+                next.acquire(remaining); // 单次任务最多持锁 10 分钟防死锁
+                android.os.PowerManager.WakeLock previous = wakeLock;
+                wakeLock = next;
+                heldTaskDeadline = deadline;
+                if (previous != null && previous.isHeld()) previous.release();
             }
             // 仅在局域网模式下才需要申请 WifiLock；本机回环 127.0.0.1 绝不占用 Wi-Fi 硬件，彻底消除射频待机耗电
             boolean isLan = new com.deepseekharness.app.core.ConfigStore(this).isLanMode();
-            if (isLan) {
+            if (isLan && pm != null && pm.isInteractive()) {
                 android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
                         getApplicationContext().getSystemService(WIFI_SERVICE);
                 if (wm != null && (wifiLock == null || !wifiLock.isHeld())) {
@@ -171,6 +177,7 @@ public class HarnessService extends Service {
         }
         releaseWifiLock();
         wakeLock = null;
+        heldTaskDeadline = 0;
     }
 
     private void startScreenWatcher() {
@@ -184,20 +191,13 @@ public class HarnessService extends Service {
                     if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                         // 熄屏：无论是否有任务，本机回环均无须占用物理 Wi-Fi 射频芯片，立即放锁让网卡休眠
                         releaseWifiLock();
-                        long idleTime = System.currentTimeMillis() - sLastTaskActiveTime;
+                        long idleTime = android.os.SystemClock.elapsedRealtime() - sLastTaskActiveTime;
                         // 若无任务在跑，或任务已超过 5 分钟无任何刷新（防假活/丢包死锁），立即释放 WakeLock 进入系统 Deep Sleep
                         if (!isTaskRunning() || idleTime > 5 * 60 * 1000L) {
-                            screenOffTimeoutHandler.removeCallbacks(screenOffTimeoutRunnable);
-                            HttpShellService.isTaskActive = false;
                             releaseLocks();
-                            android.util.Log.i("DSHA", "[保活] 屏幕熄灭且无活跃任务，已彻底释放全部锁进入深睡");
-                        } else {
-                            // 熄屏时仍有任务活跃：启动 600 秒超时兜底，防止网络或异常场景下锁死整夜
-                            screenOffTimeoutHandler.removeCallbacks(screenOffTimeoutRunnable);
-                            screenOffTimeoutHandler.postDelayed(screenOffTimeoutRunnable, 600_000L);
+                            android.util.Log.i("DSHA", "[保活] 息屏后已释放任务锁");
                         }
                     } else if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
-                        screenOffTimeoutHandler.removeCallbacks(screenOffTimeoutRunnable);
                         if (isTaskRunning()) {
                             acquireLocks();
                         }
@@ -224,11 +224,40 @@ public class HarnessService extends Service {
         }
     }
 
+    // 息屏通知与前台服务的任务锁分开：关闭常驻通知不应关闭已开启的闲置冻结。
+    // 只注册到 Application，进程退出后由系统注销。解锁与亮屏均不发送 wake。
+    private static synchronized void watchFreezerScreen(Context app) {
+        if (freezerReceiver != null) return;
+        android.content.BroadcastReceiver receiver = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(Context context, Intent intent) {
+                String action = intent == null ? null : intent.getAction();
+                boolean on = Intent.ACTION_SCREEN_ON.equals(action);
+                if (!on && !Intent.ACTION_SCREEN_OFF.equals(action)) return;
+                HarnessController controller = HarnessController.get(app);
+                if (!controller.shouldReportScreen()) return;
+                PendingResult result = goAsync();
+                controller.reportScreen(on, result::finish);
+            }
+        };
+        android.content.IntentFilter filter = new android.content.IntentFilter(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                app.registerReceiver(receiver, filter);
+            }
+            freezerReceiver = receiver;
+        } catch (RuntimeException error) {
+            android.util.Log.w("DSHA", "屏幕事件注册失败，暂用守护脚本巡检");
+        }
+    }
+
     private boolean isTaskRunning() {
         return HttpShellService.isTaskActive;
     }
 
-    public void checkAndReleaseLocksIfIdle() {
+    public synchronized void checkAndReleaseLocksIfIdle() {
         try {
             if (!isTaskRunning()) {
                 releaseLocks();
@@ -237,12 +266,45 @@ public class HarnessService extends Service {
         } catch (Throwable ignored) {}
     }
 
+    /** 返回值仅标记忙转闲；超时后即使再次上报同一轮进度，也不重置截止时间。 */
+    static boolean updateTaskBudget(boolean running, long now) {
+        if (!running) return taskLockDeadline.getAndSet(0) != 0;
+        sLastTaskActiveTime = now;
+        taskLockDeadline.compareAndSet(0, now + TASK_LOCK_LIMIT_MS);
+        return false;
+    }
+
+    /** 只由实际停服流程调用，不因通知开关、进程重建或迟到的 UI 广播而中断真实任务。 */
+    public static void onCoreStopping() {
+        taskLockDeadline.set(0);
+        HttpShellService.isTaskActive = false;
+        HarnessService service = currentInstance;
+        if (service != null) service.releaseLocks();
+    }
+
     public static void onTaskStateChanged(Context ctx, boolean running) {
         HarnessService s = currentInstance;
+        // 息屏时首次检查若仍在工作，实际结束后需要重新按剩余时间计时，不能再等一轮巡检。
+        // 只在忙转闲时通知一次；传递期间沿用已有任务锁，不创建新锁或增加超时时间。
+        boolean handingOff = false;
+        if (updateTaskBudget(running, android.os.SystemClock.elapsedRealtime()) && ctx != null) {
+            try {
+                android.os.PowerManager pm = ctx.getSystemService(android.os.PowerManager.class);
+                HarnessController controller = HarnessController.get(ctx);
+                if (pm != null && !pm.isInteractive() && controller.shouldReportScreen()) {
+                    controller.reportScreen(false, () -> {
+                        if (s != null) s.checkAndReleaseLocksIfIdle();
+                    });
+                    handingOff = true;
+                }
+            } catch (RuntimeException error) {
+                android.util.Log.w("DSHA", "任务结束后的息屏复核通知失败");
+            }
+        }
         if (s != null) {
             if (running) {
                 s.acquireLocks();
-            } else {
+            } else if (!handingOff) {
                 s.checkAndReleaseLocksIfIdle();
             }
         }
@@ -379,6 +441,8 @@ public class HarnessService extends Service {
         if (ctx == null) return;
 
         try {
+            // 通知开关只影响显示。状态提示在 APK 进程重建后仍用于避免被动探活。
+            HarnessController.get(ctx).setFrozenState(state == Constants.CORE_STATE_FROZEN);
             ConfigStore cfg = new ConfigStore(ctx);
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
 
@@ -397,29 +461,16 @@ public class HarnessService extends Service {
                     title = "大肥鱼运行中";
                     text = "Deepseek Harness核心运行中";
                     ongoing = true;
-                    // 同步内存休眠状态
-                    try {
-                        HarnessController hc = HarnessController.get(ctx);
-                        if (hc != null) hc.setFrozenState(false);
-                    } catch (Throwable ignored) {}
                     break;
                 case Constants.CORE_STATE_FROZEN:
                     title = "大肥鱼休眠";
                     text = "Deepseek Harness已冻结";
                     ongoing = true;
-                    try {
-                        HarnessController hc = HarnessController.get(ctx);
-                        if (hc != null) hc.setFrozenState(true);
-                    } catch (Throwable ignored) {}
                     break;
                 case Constants.CORE_STATE_STOPPED:
                     title = "大肥鱼已关闭";
                     text = "Deepseek Harness未运行";
                     ongoing = false; // 允许用户划掉关闭状态通知
-                    try {
-                        HarnessController hc = HarnessController.get(ctx);
-                        if (hc != null) hc.setFrozenState(false);
-                    } catch (Throwable ignored) {}
                     if (currentInstance != null) {
                         currentInstance.stopForeground(false);
                     }
@@ -429,10 +480,6 @@ public class HarnessService extends Service {
                     title = "大肥鱼异常";
                     text = "Deepseek Harness未运行";
                     ongoing = false;
-                    try {
-                        HarnessController hc = HarnessController.get(ctx);
-                        if (hc != null) hc.setFrozenState(false);
-                    } catch (Throwable ignored) {}
                     if (currentInstance != null) {
                         currentInstance.stopForeground(false);
                     }
@@ -457,6 +504,7 @@ public class HarnessService extends Service {
     public static void checkAndSyncService(Context ctx) {
         if (ctx == null) return;
         Context appCtx = ctx.getApplicationContext();
+        watchFreezerScreen(appCtx);
         ConfigStore cfg = new ConfigStore(appCtx);
         boolean enabled = cfg.isPersistentNotificationEnabled();
         HarnessController controller = HarnessController.get(appCtx);

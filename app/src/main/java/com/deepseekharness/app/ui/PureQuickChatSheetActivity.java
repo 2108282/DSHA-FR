@@ -298,6 +298,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
 
         sCurrentInstance = this;
         controller = HarnessController.get(this);
+        if (savedInstanceState == null) controller.resumeIfFrozen("快捷抽屉拉出");
         HttpShellService.ensureStarted(this);
         isDarkTheme = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
@@ -1536,6 +1537,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
             ensureRemoteWebViewLoaded(activeRemoteUrl);
             mountWebViewToContainer(sRemoteWebView);
         } else {
+            if (controller != null) controller.resumeIfFrozen("快捷抽屉切回本机");
             ToastHelper.makeText(this, "已切回本机 DSH", Toast.LENGTH_SHORT).show();
         }
         updateWebViewSlotVisibility();
@@ -1955,14 +1957,21 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
         }
     }
 
+    // 解锁也会触发 onResume；恢复已有抽屉时，等用户真正触碰本地界面再唤醒。
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && !sIsRemoteActive
+                && controller != null && controller.shouldCheckTouchWake()) {
+            controller.resumeIfFrozen("快捷抽屉交互");
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
         if (isFinishing()) return;
         sCurrentInstance = this;
-        if (controller != null && controller.isFrozen()) {
-            controller.resumeIfFrozen("快捷抽屉拉出");
-        }
         HttpShellService.ensureStarted(this);
         sWebLifecycle.setForeground(getActiveWebView());
         // 首次启动与 onNewIntent 已执行入场动画，仅补上系统直接恢复已收起的抽屉。
@@ -2031,6 +2040,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         sCurrentInstance = this;
+        if (controller != null && !sIsRemoteActive) controller.resumeIfFrozen("快捷抽屉拉出");
 
         if (com.deepseekharness.app.HttpShellService.isApprovalWaiting && com.deepseekharness.app.HttpShellService.sCurrentApprovalInfo != null) {
             displayApprovalBanner(com.deepseekharness.app.HttpShellService.sCurrentApprovalInfo, com.deepseekharness.app.HttpShellService.sCurrentApprovalEpoch);

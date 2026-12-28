@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""不编译 Java：提取真实命令表达式，验证临时夹具中的 Root 日志读/定位/删除。"""
+"""不编译 Java：提取命令表达式，在临时夹具中验证日志读/定位/删除目标（模拟删除）。"""
 import json
 from pathlib import Path
 import re
@@ -32,8 +32,14 @@ def log_commands():
 
 def main():
     commands = log_commands()
+    # 仅运行目标选择逻辑。不要在开发机执行宿主 rm，避免触发设备命令确认。
+    delete_suffix = 'rm -f -- "$LOG"'
+    assert commands['delete'].endswith(delete_suffix)
+    commands['delete'] = commands['delete'].removesuffix(delete_suffix) + '''mock_delete() {
+        printf '%s' "$1";
+    }; mock_delete "$LOG"'''
     with tempfile.TemporaryDirectory(prefix='dsha-freeze-log-test-') as directory:
-        root = Path(directory)
+        root = Path(directory).resolve()
         primary = root / 'run/idle-freezer.log'
         fallback = root / 'rootfs/root/.dsh/idle-freezer.log'
         primary.parent.mkdir()
@@ -41,8 +47,15 @@ def main():
 
         def shell(mode, ok=True):
             command = commands[mode].replace('/data/adb/dsha', str(root))
+            assert 'rm -' not in command and '/data/adb/dsha' not in command
             result = subprocess.run(['sh', '-c', command], capture_output=True)
             assert (result.returncode == 0) == ok, result.stderr
+            if mode == 'delete' and ok:
+                # 只模拟已解析到两个已知临时文件的操作；异常输出不作为文件名使用。
+                target = Path(result.stdout.decode())
+                if target not in (primary, fallback) or target.is_symlink() or target.resolve() != target:
+                    raise AssertionError('unexpected fixture target')
+                target.unlink(missing_ok=True)
             return result
 
         assert shell('read').stdout.decode() == '暂无冻结日志'
@@ -82,7 +95,7 @@ def main():
         primary.unlink()  # exact temporary fixture
         primary.mkdir()
         shell('delete', ok=False)
-        print('PASS 日志主/回退/软链接定位、64KiB读取、真实删除、保留软链接、追加重建、异常目标拒绝')
+        print('PASS 日志主/回退/软链接定位、64KiB读取、模拟删除、保留软链接、追加重建、异常目标拒绝')
 
     helper = (REPO / 'app/src/main/java/com/deepseekharness/app/util/RootFileLocation.java').read_text()
     assert 'StrictMode.setVmPolicy(previous)' in helper and 'finally {' in helper

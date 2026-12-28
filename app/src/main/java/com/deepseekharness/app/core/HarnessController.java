@@ -4,10 +4,13 @@ import com.deepseekharness.app.util.Compat;
 import android.content.Context;
 import android.util.Log;
 
+import com.deepseekharness.app.FreezeAlarmReceiver;
 import com.deepseekharness.app.runtime.ProotBootstrap;
 import com.deepseekharness.app.runtime.WebProcessManager;
+import com.deepseekharness.app.util.Constants;
 import com.deepseekharness.app.util.DshAuthUrl;
 import com.deepseekharness.app.util.Fmt;
+import com.deepseekharness.app.util.ShellQuote;
 import com.deepseekharness.app.util.WebLifecycle;
 import com.deepseekharness.app.util.WebProcSel;
 
@@ -18,6 +21,8 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
@@ -49,23 +54,39 @@ public class HarnessController {
      */
     private static volatile String webAuthUrl = "";
 
-    /** 核心休眠冻结状态（内存态，由 3095 桥通知与手动测试直接驱动，零开销无权限陷阱）。 */
+    private static final String FREEZER = "sh /data/adb/dsha/scripts/idle-freezer.sh ";
+    private static final String IDLE_FLAG = "/data/adb/dsha/run/idle_freeze_enabled";
+    private static final String FROZEN_HINT = "freezer_frozen_hint";
+    // 仅作显示和禁止主动探活的提示。宿主文件对普通 APK 不一定可读，每次明确进入仍须核验。
+    private static boolean hintLoaded;
     private static volatile boolean isFrozen = false;
+    private static volatile long nextTouchCheckMs;
 
     public boolean isFrozen() {
         return isFrozen;
     }
 
     public void setFrozenState(boolean frozen) {
-        if (isFrozen != frozen) {
+        synchronized (HarnessController.class) {
+            if (isFrozen == frozen) return;
             isFrozen = frozen;
-            uiHandler.post(this::notifyStatusChanged);
+            if (frozen) nextTouchCheckMs = 0;
+            ctx.getSharedPreferences(Constants.PREFS, Context.MODE_PRIVATE)
+                    .edit().putBoolean(FROZEN_HINT, frozen).apply();
         }
+        notifyStatusChanged();
     }
 
     public HarnessController(Context ctx) {
         this.ctx = ctx.getApplicationContext();
         this.config = new ConfigStore(this.ctx);
+        synchronized (HarnessController.class) {
+            if (!hintLoaded) {
+                isFrozen = this.ctx.getSharedPreferences(Constants.PREFS, Context.MODE_PRIVATE)
+                        .getBoolean(FROZEN_HINT, false);
+                hintLoaded = true;
+            }
+        }
         this.proot = new ProotBootstrap(this.ctx);
         this.webProc = new WebProcessManager(proot);
         this.startupDiagnostics = new StartupDiagnostics(this.ctx);
@@ -165,10 +186,7 @@ public class HarnessController {
             } catch (Throwable ignored) {}
 
             if (frozen || stateFileFrozen) {
-                if (!isFrozen) {
-                    isFrozen = true;
-                    notifyStatusChanged();
-                }
+                if (stateFileFrozen) setFrozenState(true);
                 lastKnownWebRunning = true;
                 return;
             }
@@ -192,24 +210,11 @@ public class HarnessController {
                 socketAlive = true;
             } catch (Throwable ignored) {}
 
-            if (socketAlive) {
-                running = true;
-                if (!isFrozen && !stateFileFrozen) {
-                    frozen = false;
-                }
-            } else if (frozen || isFrozen || stateFileFrozen) {
-                // 处于休眠冻结态，进程被 SIGSTOP 挂起，端口不通属于正常现象
-                running = true;
-                frozen = true;
-            } else if (foundUrl != null && !foundUrl.isEmpty()) {
-                running = false;
-            }
+            // 处于休眠冻结态，进程被 SIGSTOP 挂起，端口不通属于正常现象。
+            running = socketAlive || isFrozen;
 
             boolean changed = false;
-            if (isFrozen != frozen) {
-                isFrozen = frozen;
-                changed = true;
-            }
+            // Socket 握手仅表示端口可达，不得覆盖在探活期间收到的冻结广播。
             if (lastKnownWebRunning != running) {
                 lastKnownWebRunning = running;
                 changed = true;
@@ -243,7 +248,7 @@ public class HarnessController {
     public boolean isWebRunning() {
         // 0. 休眠冻结判定：若处于休眠中，主进程只是被 SIGSTOP 挂起，绝对视为运行态
         if (isFrozen || new java.io.File("/data/adb/dsha/run/freezer.state").exists()) {
-            if (!isFrozen) isFrozen = true;
+            if (!isFrozen) setFrozenState(true);
             return true;
         }
 
@@ -503,7 +508,10 @@ public class HarnessController {
             if (!lifecycle.isCurrent(generation)) return;
             startupDiagnostics.begin(generation);
             com.deepseekharness.app.LanProxyService.stop();
+            allowAlarm(false);
+            com.deepseekharness.app.HarnessService.onCoreStopping();
             webProc.stop(); // 先清掉可能残留的 dsh，否则新进程撞 EADDRINUSE
+            setFrozenState(false);
             if (!lifecycle.isCurrent(generation)) return;
             startupDiagnostics.stage(generation, "检查环境与依赖");
 
@@ -539,14 +547,19 @@ public class HarnessController {
             String tasksetVal = config.getTaskset();
             boolean isGlobal = config.isBlockGuardGlobal();
             boolean isStorageGlobal = config.isStorageGlobalMount();
-            try {
-                String tsCmd = "mkdir -p /data/adb/dsha/run 2>/dev/null; "
-                        + "echo '" + tasksetVal + "' > /data/adb/dsha/run/taskset 2>/dev/null; "
-                        + "echo '" + (isGlobal ? "1" : "0") + "' > /data/adb/dsha/run/block_guard_global 2>/dev/null; "
-                        + "echo '" + (isStorageGlobal ? "1" : "0") + "' > /data/adb/dsha/run/storage_global_enabled 2>/dev/null";
-                Runtime.getRuntime().exec(new String[]{"su", "-c", tsCmd}).waitFor();
-            } catch (Throwable ignored) {}
+            boolean idleEnabled = config.isIdleFreezeEnabled();
+            String tsCmd = "mkdir -p /data/adb/dsha/run 2>/dev/null; "
+                    + "echo " + ShellQuote.arg(tasksetVal) + " > /data/adb/dsha/run/taskset 2>/dev/null; "
+                    + "echo '" + (isGlobal ? "1" : "0") + "' > /data/adb/dsha/run/block_guard_global 2>/dev/null; "
+                    + "echo '" + (isStorageGlobal ? "1" : "0") + "' > /data/adb/dsha/run/storage_global_enabled 2>/dev/null; "
+                    + idleFlagCommand(idleEnabled);
+            if (runFreezer(tsCmd, 15, false) != WakeResult.OK) {
+                throw new java.io.IOException("闲置冻结开关同步失败，请检查模块和 Root 授权");
+            }
 
+            // start.sh 自己按开关拉起守护；必须在 Host 首次发计划之前解除停服门禁。
+            if (!lifecycle.isCurrent(generation)) return;
+            if (idleEnabled) allowAlarm(true);
             String startCmd = "/data/adb/dsha/scripts/start.sh " + config.getPortInt()
                     + (tasksetVal.isEmpty() ? "" : " " + com.deepseekharness.app.util.ShellQuote.arg(tasksetVal));
             Process p = Runtime.getRuntime().exec(new String[]{
@@ -569,6 +582,7 @@ public class HarnessController {
             }, 45, TimeUnit.SECONDS);
             draining = true;
         } catch (Exception e) {
+            if (lifecycle.isCurrent(generation) && !draining) allowAlarm(false);
             Log.e("DSHA", "startWeb failed", e);
             lifecycle.finishStart(generation);
             reportStatus(generation, onStatus, "启动失败：" + e.getMessage());
@@ -613,9 +627,6 @@ public class HarnessController {
                         com.deepseekharness.app.LanProxyService.start(ctx);
                         reportStatus(generation, onStatus, "局域网服务已就绪：同网段设备可访问，启动页可复制地址");
                     }
-                    if (config.isIdleFreezeEnabled()) {
-                        execRootCmd("touch /data/adb/dsha/run/idle_freeze_enabled && sh /data/adb/dsha/scripts/idle-freezer.sh start");
-                    }
                 }
             }
         } catch (Exception ignored) {
@@ -655,6 +666,9 @@ public class HarnessController {
             boolean hadAuth = !webAuthUrl.isEmpty();
             webAuthUrl = "";
             lastKnownWebRunning = false;
+            io.execute(() -> {
+                if (lifecycle.isCurrent(generation)) allowAlarm(false);
+            });
             lifecycle.finishStart(generation);
             com.deepseekharness.app.LanProxyService.stop(generation);
             String exitReason = "dsh 进程已退出" + (hadAuth ? "（鉴权后）" : "（鉴权前）");
@@ -811,9 +825,12 @@ public class HarnessController {
             }
             stopTask = io.submit(() -> {
                 try {
+                    allowAlarm(false);
+                    com.deepseekharness.app.HarnessService.onCoreStopping();
                     webProc.stop(); // 委托原生模块 stop.sh 停止 Web。
                     com.deepseekharness.app.LanProxyService.stop(previous);
-                    execRootCmd("sh /data/adb/dsha/scripts/idle-freezer.sh stop");
+                    runFreezer(FREEZER + "stop", 8, false);
+                    setFrozenState(false);
                 } finally {
                     synchronized (lifecycle) {
                         lastKnownWebRunning = false;
@@ -872,47 +889,123 @@ public class HarnessController {
         return proot.smokeTest();
     }
 
-    /** 保存休眠开关，并异步同步模块标记和 idle-freezer.sh 状态。 */
-    public void applyIdleFreeze(boolean enabled) {
-        config.setIdleFreezeEnabled(enabled);
-        new Thread(() -> {
-            try {
-                if (enabled) {
-                    execRootCmd("touch /data/adb/dsha/run/idle_freeze_enabled && sh /data/adb/dsha/scripts/idle-freezer.sh start");
-                } else {
-                    execRootCmd("rm -f /data/adb/dsha/run/idle_freeze_enabled && sh /data/adb/dsha/scripts/idle-freezer.sh stop");
-                }
-            } catch (Throwable ignored) {}
-        }, "dsha-idle-freeze-toggle").start();
+    private static String idleFlagCommand(boolean enabled) {
+        return enabled ? "touch " + IDLE_FLAG
+                : "rm -f " + IDLE_FLAG + " /data/adb/dsha/rootfs/root/.dsh/idle_freeze_enabled";
     }
 
-    private static final java.util.concurrent.atomic.AtomicBoolean isWaking = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private void allowAlarm(boolean enabled) {
+        try {
+            if (enabled) FreezeAlarmReceiver.enable(ctx);
+            else FreezeAlarmReceiver.disable(ctx);
+        } catch (RuntimeException error) {
+            Log.w("DSHA", "未能同步静默唤醒开关");
+        }
+    }
+
+    /** 与核心启停共用串行队列。连续切换时，过时的任务不能重启守护或覆盖新设置。 */
+    public void applyIdleFreeze(boolean enabled) {
+        config.setIdleFreezeEnabled(enabled);
+        io.execute(() -> {
+            if (config.isIdleFreezeEnabled() != enabled) return;
+            boolean active = enabled && !isStopping() && !isUserStopped();
+            allowAlarm(active);
+            String command = idleFlagCommand(enabled);
+            if (active) command += " && " + FREEZER + "start";
+            if (!enabled) command += " && " + FREEZER + "stop";
+            if (runFreezer(command, 8, false) == WakeResult.OK) {
+                if (!enabled) setFrozenState(false);
+            } else {
+                Log.w("DSHA", "闲置冻结开关未同步至模块，请检查 Root 授权");
+            }
+        });
+    }
+
+    private static final ExecutorService screenIo = Executors.newSingleThreadExecutor(r ->
+            new Thread(r, "dsha-screen"));
+    private static final java.util.concurrent.atomic.AtomicLong screenSequence =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    public boolean shouldReportScreen() {
+        return config.isIdleFreezeEnabled() && !isFrozen && !isUserStopped() && !isStopping()
+                && (lastKnownWebRunning || !webAuthUrl.isEmpty());
+    }
+
+    /** 屏幕广播或息屏期间任务结束时，短时后台通知脚本，不在 APK 申请准备锁。 */
+    public void reportScreen(boolean on, Runnable finished) {
+        // 不能假设下一次进入前一定会收到脚本的冻结广播。
+        if (!on) nextTouchCheckMs = 0;
+        long sequence = screenSequence.incrementAndGet();
+        screenIo.execute(() -> {
+            try {
+                if (sequence != screenSequence.get() || !shouldReportScreen()) return;
+                if (runFreezer(FREEZER + (on ? "screen-on" : "screen-off"), 3, false) != WakeResult.OK) {
+                    Log.w("DSHA", "屏幕状态通知失败，暂用守护脚本巡检");
+                }
+            } finally {
+                finished.run();
+            }
+        });
+    }
+
+    public enum WakeResult { OK, STOPPED, NO_RECEIPT, FAILED }
+    private static final Object wakeMonitor = new Object();
+    private static CompletableFuture<WakeResult> waking;
+
+    public boolean shouldCheckWake() {
+        return (isFrozen || config.isIdleFreezeEnabled()) && !isStopping() && !isUserStopped();
+    }
+
+    /** 仅限流已打开抽屉的连续触摸；显式进入、重新拉出和切回本机不受此缓存影响。 */
+    public boolean shouldCheckTouchWake() {
+        return android.os.SystemClock.elapsedRealtime() >= nextTouchCheckMs && shouldCheckWake();
+    }
 
     public void resumeIfFrozen() {
         resumeIfFrozen("App界面交互唤醒");
     }
 
     public void resumeIfFrozen(String trigger) {
-        // 核心铁律守卫 1：如果未处于休眠冻结状态，坚决直接返回，绝对禁止执行 su！
-        if (!isFrozen) {
-            return;
-        }
-        // 核心铁律守卫 2：防抖并发锁，同一时刻仅允许一个线程发起唤醒，杜绝抽屉进场并发 4 次 su
-        if (!isWaking.compareAndSet(false, true)) {
-            return;
-        }
-        String safeTrigger = (trigger != null && !trigger.isEmpty()) ? trigger.replace("\"", "") : "App交互";
-        new Thread(() -> {
-            try {
-                execRootCmd("sh /data/adb/dsha/scripts/idle-freezer.sh wake \"" + safeTrigger + "\"");
-                isFrozen = false;
-                uiHandler.post(this::notifyStatusChanged);
-            } catch (Throwable ignored) {
-            } finally {
-                // 唤醒完成 2 秒后释放锁
-                io.schedule(() -> isWaking.set(false), 2000, TimeUnit.MILLISECONDS);
+        resumeIfFrozen(trigger, null);
+    }
+
+    /** 仅供明确的进入操作；重复请求共用同一次脚本复核，不靠 su 返回或缓存推断成功。 */
+    public void resumeIfFrozen(String trigger, Consumer<WakeResult> complete) {
+        long generation = getWebGeneration();
+        CompletableFuture<WakeResult> result;
+        synchronized (wakeMonitor) {
+            if (waking == null || waking.isDone()) {
+                if (!shouldCheckWake()) {
+                    if (complete != null) uiHandler.post(() -> complete.accept(
+                            isStopping() || isUserStopped() ? WakeResult.STOPPED : WakeResult.OK));
+                    return;
+                }
+                // 来源仅用于日志，不允许多行内容或 Shell 展开。
+                String label = trigger == null ? "App交互" : trigger.replaceAll("[\\p{Cntrl}|]", " ");
+                String arg = ShellQuote.arg(label.substring(0, Math.min(64, label.length())));
+                // 不设轮询。亮屏期间即使冻结广播丢失，保留在前台的抽屉也能在触摸时重新核验。
+                nextTouchCheckMs = android.os.SystemClock.elapsedRealtime() + 60_000L;
+                waking = CompletableFuture.supplyAsync(() -> {
+                    if (isUserStopped() || isStopping() || generation != getWebGeneration()) return WakeResult.FAILED;
+                    WakeResult outcome = runFreezer(FREEZER + "wake " + arg, 8, true);
+                    if (generation != getWebGeneration()) return WakeResult.FAILED;
+                    if (outcome == WakeResult.OK || outcome == WakeResult.STOPPED) {
+                        lastKnownWebRunning = outcome == WakeResult.OK;
+                        setFrozenState(false);
+                    } else {
+                        // 旧脚本没有 stdout，只允许原本的显式打开流程，不据此清除冻结提示。
+                        if (outcome == WakeResult.FAILED || isFrozen) {
+                            nextTouchCheckMs = Math.min(nextTouchCheckMs, android.os.SystemClock.elapsedRealtime() + 5_000L);
+                        }
+                        Log.w("DSHA", "未确认冻结脚本的唤醒回执");
+                    }
+                    return outcome;
+                });
             }
-        }, "dsha-idle-wake").start();
+            result = waking;
+        }
+        if (complete != null) result.whenComplete((value, error) -> uiHandler.post(() ->
+                complete.accept(error == null && generation == getWebGeneration() ? value : WakeResult.FAILED)));
     }
 
     /**
@@ -934,15 +1027,8 @@ public class HarnessController {
     /** 手动触发休眠测试 (执行 freeze-now) */
     public void testFreeze(java.util.function.Consumer<Boolean> callback) {
         new Thread(() -> {
-            boolean success = false;
-            try {
-                Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "sh /data/adb/dsha/scripts/idle-freezer.sh freeze-now \"详细配置页测试休眠按钮\""});
-                success = (p.waitFor() == 0);
-            } catch (Throwable ignored) {}
-            if (success) {
-                isFrozen = true;
-            }
-            final boolean finalSuccess = success;
+            boolean finalSuccess = runFreezer(FREEZER + "freeze-now 详细配置页测试休眠按钮", 15, false) == WakeResult.OK;
+            if (finalSuccess) setFrozenState(true);
             uiHandler.post(() -> {
                 notifyStatusChanged();
                 if (callback != null) callback.accept(finalSuccess);
@@ -953,15 +1039,9 @@ public class HarnessController {
     /** 手动触发解冻测试 (执行 wake) */
     public void testWake(java.util.function.Consumer<Boolean> callback) {
         new Thread(() -> {
-            boolean success = false;
-            try {
-                Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "sh /data/adb/dsha/scripts/idle-freezer.sh wake \"详细配置页测试解冻按钮\""});
-                success = (p.waitFor() == 0);
-            } catch (Throwable ignored) {}
-            if (success) {
-                isFrozen = false;
-            }
-            final boolean finalSuccess = success;
+            WakeResult result = runFreezer(FREEZER + "wake 详细配置页测试解冻按钮", 8, true);
+            if (result == WakeResult.OK || result == WakeResult.STOPPED) setFrozenState(false);
+            boolean finalSuccess = result == WakeResult.OK;
             uiHandler.post(() -> {
                 notifyStatusChanged();
                 if (callback != null) callback.accept(finalSuccess);
@@ -969,11 +1049,35 @@ public class HarnessController {
         }, "dsha-test-wake").start();
     }
 
-    private void execRootCmd(String cmd) {
+    static WakeResult wakeReceipt(int exit, String text) {
+        String receipt = text.trim();
+        if (exit == 0 && "OK: wake".equals(receipt)) return WakeResult.OK;
+        if (exit == 0 && receipt.isEmpty()) return WakeResult.NO_RECEIPT;
+        if (exit != 0 && "ERR: stopped".equals(receipt)) return WakeResult.STOPPED;
+        return WakeResult.FAILED;
+    }
+
+    private WakeResult runFreezer(String command, int seconds, boolean needReceipt) {
+        Process process = null;
+        File output = null;
         try {
-            Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
-            p.waitFor();
-        } catch (Throwable ignored) {}
+            // 守护进程可能继承描述符；读短回执文件，不等后台进程关闭 stdout。
+            File discard = new File("/dev/null");
+            if (needReceipt) output = File.createTempFile("freezer-", ".ack", ctx.getCacheDir());
+            process = new ProcessBuilder("su", "-c", command)
+                    .redirectOutput(needReceipt ? output : discard).redirectError(discard).start();
+            if (!process.waitFor(seconds, TimeUnit.SECONDS)) return WakeResult.FAILED;
+            int exit = process.exitValue();
+            if (!needReceipt) return exit == 0 ? WakeResult.OK : WakeResult.FAILED;
+            if (output.length() > 128) return WakeResult.FAILED;
+            return wakeReceipt(exit, new String(Compat.readAllBytes(output), StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            return WakeResult.FAILED;
+        } finally {
+            if (process != null && process.isAlive()) process.destroyForcibly();
+            if (output != null) output.delete();
+        }
     }
 
     public static String getLanAddress() {
