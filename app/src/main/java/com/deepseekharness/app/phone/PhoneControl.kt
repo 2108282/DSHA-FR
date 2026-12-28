@@ -630,8 +630,10 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
 
 
     /**
-     * Starts the MCP bridge for DSHA Native chroot and writes bridge.json + relay.cjs + phone.patch.yml
-     * into both app private storage and /data/adb/dsha/rootfs so chroot DSH can connect at any time.
+     * Starts the MCP bridge for DSHA Native chroot and syncs bridge.json plus run flags into
+     * /data/adb/dsha/rootfs. `relay.cjs` and `phone.patch.yml` are only seeded when missing or
+     * empty so runtime sync never clobbers `start.sh`'s probed `toolLoading: on-demand` patch
+     * or triggers a spurious DSH HMR reload.
      */
     @Synchronized
     fun ensureChrootBridge(): Boolean {
@@ -663,21 +665,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             } else {
                 File(localDir, "bridge.json").delete()
             }
-            val cmd = if (enabled && ep != null) {
-                val srcDir = localDir.absolutePath
-                "mkdir -p /data/adb/dsha/run /data/adb/dsha/rootfs/opt/dsh-app/phone /data/adb/dsha/rootfs/var/lib/dsh-app/phone 2>/dev/null; " +
-                    "rm -f /data/adb/dsha/run/phone_control_disabled 2>/dev/null; " +
-                    "echo 1 > /data/adb/dsha/run/phone_control_enabled; " +
-                    "cp -f '$srcDir/relay.cjs' /data/adb/dsha/rootfs/opt/dsh-app/phone/relay.cjs; " +
-                    "cp -f '$srcDir/phone.patch.yml' /data/adb/dsha/rootfs/opt/dsh-app/phone/phone.patch.yml; " +
-                    "cp -f '$srcDir/bridge.json' /data/adb/dsha/rootfs/var/lib/dsh-app/phone/bridge.json; " +
-                    "chmod 644 /data/adb/dsha/rootfs/opt/dsh-app/phone/relay.cjs /data/adb/dsha/rootfs/opt/dsh-app/phone/phone.patch.yml 2>/dev/null; " +
-                    "chmod 600 /data/adb/dsha/rootfs/var/lib/dsh-app/phone/bridge.json 2>/dev/null"
-            } else {
-                "mkdir -p /data/adb/dsha/run 2>/dev/null; " +
-                    "echo 1 > /data/adb/dsha/run/phone_control_disabled; " +
-                    "rm -f /data/adb/dsha/run/phone_control_enabled /data/adb/dsha/rootfs/var/lib/dsh-app/phone/bridge.json 2>/dev/null"
-            }
+            val cmd = PhoneGuest.chrootSyncCommand(enabled && ep != null, localDir.absolutePath)
             Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor()
         } catch (_: Throwable) {
         }

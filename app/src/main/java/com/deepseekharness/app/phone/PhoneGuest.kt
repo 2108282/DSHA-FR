@@ -1,5 +1,6 @@
 package com.deepseekharness.app.phone
 
+import com.deepseekharness.app.util.ShellQuote
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -24,6 +25,8 @@ object PhoneGuest {
     const val PATCH = "$GUEST_DIR/phone.patch.yml"
     const val STATE_DIR = "/var/lib/dsh-app/phone"
     const val CONFIG = "$STATE_DIR/bridge.json"
+    const val CHROOT_ROOT_DIR = "/data/adb/dsha/rootfs"
+    const val CHROOT_RUN_DIR = "/data/adb/dsha/run"
 
     /** Where the overlay goes in the launch command: right after the app's own overlay, else after `dsh web`. */
     private const val WEB_PATCH_ARG = "--patch /etc/dsh-app/dsh-web.patch.yml"
@@ -92,6 +95,47 @@ object PhoneGuest {
             "token" to endpoint.token,
         ),
     ) + "\n"
+
+    /**
+     * Builds the host-side root shell command that syncs phone bridge state into DSHA Native chroot.
+     *
+     * `start.sh` owns `/opt/dsh-app/phone/phone.patch.yml` (probing `@deepseek-ai/dsh-mcp-client`
+     * for `toolLoading: on-demand` and honoring `phone_tools_eager`) and `/opt/dsh-app/phone/relay.cjs`.
+     * Overwriting `phone.patch.yml` while DSH is running triggers `@deepseek-ai/dsh-hmr` to hot-reload
+     * `dsh-app-phone` back to eager mode, so the APK only seeds `relay.cjs` and `phone.patch.yml` when
+     * missing or empty and otherwise updates only `bridge.json` and the run flags.
+     */
+    fun chrootSyncCommand(
+        enabled: Boolean,
+        srcDir: String?,
+        rootDir: String = CHROOT_ROOT_DIR,
+        runDir: String = CHROOT_RUN_DIR,
+    ): String {
+        val qRun = ShellQuote.arg(runDir)
+        val qDisabled = ShellQuote.arg("$runDir/phone_control_disabled")
+        val qEnabled = ShellQuote.arg("$runDir/phone_control_enabled")
+        val qStateDir = ShellQuote.arg("$rootDir$STATE_DIR")
+        val qBridgeDst = ShellQuote.arg("$rootDir$CONFIG")
+        val qBridgeTmp = ShellQuote.arg("$rootDir$STATE_DIR/.bridge.json.tmp")
+        if (!enabled || srcDir.isNullOrEmpty()) {
+            return "mkdir -p $qRun 2>/dev/null; " +
+                "echo 1 > $qDisabled; " +
+                "rm -f $qEnabled $qBridgeDst $qBridgeTmp 2>/dev/null"
+        }
+        val qGuestDir = ShellQuote.arg("$rootDir$GUEST_DIR")
+        val qRelaySrc = ShellQuote.arg("$srcDir/relay.cjs")
+        val qRelayDst = ShellQuote.arg("$rootDir$RELAY")
+        val qPatchSrc = ShellQuote.arg("$srcDir/phone.patch.yml")
+        val qPatchDst = ShellQuote.arg("$rootDir$PATCH")
+        val qBridgeSrc = ShellQuote.arg("$srcDir/bridge.json")
+        return "mkdir -p $qRun $qGuestDir $qStateDir 2>/dev/null; " +
+            "chmod 700 $qStateDir 2>/dev/null; " +
+            "rm -f $qDisabled 2>/dev/null; " +
+            "echo 1 > $qEnabled; " +
+            "if [ ! -f $qRelayDst ] || [ ! -s $qRelayDst ]; then cp -f $qRelaySrc $qRelayDst && chmod 644 $qRelayDst 2>/dev/null; fi; " +
+            "if [ ! -f $qPatchDst ] || [ ! -s $qPatchDst ]; then cp -f $qPatchSrc $qPatchDst && chmod 644 $qPatchDst 2>/dev/null; fi; " +
+            "(umask 077; rm -f $qBridgeTmp 2>/dev/null && cp -f $qBridgeSrc $qBridgeTmp && chmod 600 $qBridgeTmp && mv -f $qBridgeTmp $qBridgeDst) || { rm -f $qBridgeTmp 2>/dev/null; exit 1; }"
+    }
 
     /** Writes the relay and the overlay (world-readable, no secrets). */
     fun writeFiles(rootfs: File) {
