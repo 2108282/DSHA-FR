@@ -22,6 +22,10 @@ on:
         description: "是否标记为预发布 (Pre-release)"
         type: boolean
         default: false
+      replace_assets_only:
+        description: "仅替换已有 Release 中的 Lite 与 APK 产物（保留原有 Release 标题、说明、Tag 与预发布标记不变）"
+        type: boolean
+        default: false
 
 concurrency:
   group: pkg-lite-${{ github.ref }}
@@ -219,8 +223,45 @@ jobs:
           fi
           echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
 
+      - name: 仅替换已有 Release 产物（保留标题、说明与状态不变）
+        if: steps.release_tag.outputs.tag != '' && github.event_name == 'workflow_dispatch' && inputs.replace_assets_only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ steps.release_tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # 1. 校验目标 Release 已存在（绝不创建新 Release 或修改标题/说明/预发布状态）
+          gh release view "$TAG_NAME" --repo "$GH_REPO" --json tagName,name,isPrerelease > /dev/null
+
+          # 2. 直接在云端上传新产物（同名资产 --clobber 原地覆盖，不修改 Release body/name）
+          gh release upload "$TAG_NAME" \
+            --repo "$GH_REPO" \
+            "dist/DSHA-FR.${APK_VERSION}.apk" \
+            "dist/DSHA-FR.${APK_VERSION}.apk.sha256" \
+            "dist/dsha_ksu_native_lite.zip" \
+            "dist/dsha_ksu_native_lite.zip.sha256" \
+            --clobber
+
+          # 3. 清理该 Release 中被新版本替代的旧版 DSHA-FR.*.apk / .sha256，保留其他资产不动
+          NEW_APK="DSHA-FR.${APK_VERSION}.apk"
+          NEW_APK_SHA="${NEW_APK}.sha256"
+          gh release view "$TAG_NAME" --repo "$GH_REPO" --json assets --jq '.assets[].name' | while IFS= read -r asset; do
+            case "$asset" in
+              DSHA-FR.*.apk|DSHA-FR.*.apk.sha256)
+                if [ "$asset" != "$NEW_APK" ] && [ "$asset" != "$NEW_APK_SHA" ]; then
+                  echo "删除旧版 APK 资产: $asset"
+                  gh release delete-asset "$TAG_NAME" "$asset" --repo "$GH_REPO" --yes
+                fi
+                ;;
+            esac
+          done
+
+          echo "✓ 云端替换 Release ($TAG_NAME) 产物完成（标题与说明未作任何改动）："
+          gh release view "$TAG_NAME" --repo "$GH_REPO" --json assets --jq '.assets[] | "\(.name)  \(.size) bytes"'
+
       - name: 发布至 GitHub Releases
-        if: steps.release_tag.outputs.tag != ''
+        if: steps.release_tag.outputs.tag != '' && !(github.event_name == 'workflow_dispatch' && inputs.replace_assets_only)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release_tag.outputs.tag }}
@@ -231,8 +272,8 @@ jobs:
             ## DSHA Native for Root 轻量级联合更新发布 (Lite Release)
 
             本版本交付前端控制客户端（`magisk-apk`）与 Lite 轻量更新包（`dsh-magisk`），Full 完整包保持不变。
-            - Lite 模块版本：`0.4.0-rc.1-u1`（versionCode 169）
-            - 前端 APK 版本：`${{ env.APK_VERSION }}`（versionCode 165）
+            - Lite 模块版本：`0.4.0-rc.1-u2`（versionCode 170）
+            - 前端 APK 版本：`${{ env.APK_VERSION }}`（versionCode 166）
             - Release 标识：`${{ steps.release_tag.outputs.tag }}`
 
             ### 产物清单：
