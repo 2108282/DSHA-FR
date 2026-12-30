@@ -1,6 +1,8 @@
 # Lite 热更新载荷
 
-当前容器更新包含 Smooth Stream、QuickChat Gesture、设备指南、原生局域网登录适配、Mobile Lite 和插件导出修复。
+当前容器更新包含状态悬浮条、任务通知、Smooth Stream、QuickChat Gesture、设备指南、原生局域网登录适配、Mobile Lite 和插件导出修复。
+
+- `/root/dsha-status-overlay/` 0.2.0 与 `/root/dsha-task-notifier/` 0.3.0：兼容传统与 PTC 工具、新旧流式事件、提问、审批结果和多会话结束判定。只更新容器即可，不改变启用状态、默认模式或 APK。重启后端后生效。旧 APK 的决定文件没有请求 ID，手机一次只承接一个审批，并发的其他审批走原 Web 链。回退时需恢复升级前备份的两个插件目录，仅刷不含这些文件的旧 Lite 不会撤销覆盖。
 
 - `/root/dsh-smooth-stream/` 从 `0.12.4` 更新到 `0.12.5`（仅包含干净发行文件，不含 `node_modules`、`dist` 或开发测试文件），适配 DSH `0.4.0-alpha.2` 的新旧 DOM 追加标记与空行间距兼容、监听收敛与长历史折叠回归。升级原地覆盖 `/root/dsh-smooth-stream/`，保留原有 `node_modules/@deepseek-ai/schemastery` 软链、`dsh-smooth-stream-installed` 标记、`dsha-builtin.txt` 及用户配置；若设备此前通过插件管理器在 profile 中另行安装了外部副本，需由用户按需切回内置 `link:/root/dsh-smooth-stream`。
 

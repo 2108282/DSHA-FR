@@ -1,0 +1,294 @@
+import assert from 'node:assert/strict'
+import { readFileSync, readdirSync } from 'node:fs'
+import { registerHooks } from 'node:module'
+import { setImmediate as flush } from 'node:timers/promises'
+import test from 'node:test'
+
+const root = new URL('../rootfs-overlay/root/', import.meta.url)
+const lite = new URL('../lite-update/rootfs-overlay/root/', import.meta.url)
+const overlay = 'dsha-status-overlay'
+const notifier = 'dsha-task-notifier'
+
+// 在导入生产入口前隔离 node:fs；严禁触碰实际桥令牌、取消标志和审批文件。
+const files = globalThis.__taskTestFiles = new Map()
+const hooks = registerHooks({
+  resolve(name, context, next) {
+    if (name !== 'node:fs' || !context.parentURL?.startsWith(root.href)) return next(name, context)
+    const mock = `
+      const files = globalThis.__taskTestFiles
+      export const readFileSync = key => files.get(key)
+      export const writeFileSync = (key, value) => files.set(key, value)
+      export const existsSync = key => files.has(key)
+      export const unlinkSync = key => files.delete(key)
+    `
+    return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(mock) }
+  },
+})
+const { apply: mountOverlay } = await import(new URL(`${overlay}/lib/index.js`, root))
+const { apply: mountNotifier } = await import(new URL(`${notifier}/lib/index.js`, root))
+hooks.deregister()
+
+test('Full / Lite: 两个独立发行包结构、注册、版本和适配器完全一致', () => {
+  for (const [dir, name, version] of [[overlay, 'dsh-status-overlay', '0.2.0'], [notifier, 'dsh-task-notifier', '0.3.0']]) {
+    for (const base of [root, lite]) {
+      const folder = new URL(`${dir}/`, base)
+      assert.deepEqual(readdirSync(folder, { recursive: true }).sort(),
+        ['cordis.patch.yml', 'lib', 'lib/events.js', 'lib/index.js', 'package.json'])
+      const pkg = JSON.parse(readFileSync(new URL('package.json', folder)))
+      assert.equal(pkg.version, version)
+      assert.equal(pkg.name, name)
+      assert.equal(pkg.main, 'lib/index.js')
+      assert.ok(readFileSync(new URL(pkg.dsh.bundle.patch, folder), 'utf8').includes(`name: '${name}'`))
+      for (const file of ['lib/index.js', 'lib/events.js', 'package.json', 'cordis.patch.yml']) {
+        assert.deepEqual(readFileSync(new URL(file, folder)), readFileSync(new URL(`${dir}/${file}`, root)))
+      }
+    }
+  }
+  assert.deepEqual(readFileSync(new URL(`${overlay}/lib/events.js`, root)), readFileSync(new URL(`${notifier}/lib/events.js`, root)))
+})
+
+function mount(t, response = () => 'OK') {
+  files.clear()
+  files.set('/root/.dsh/.bridge_token', 'fixture')
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 })
+  const sent = [], hooks = new Map(), agents = new Map(), projections = new Map()
+  t.mock.method(globalThis, 'fetch', async url => {
+    const { pathname: path, searchParams: params } = new URL(url)
+    assert.equal(params.get('token') ?? 'fixture', 'fixture')
+    const data = { path, ...Object.fromEntries(params) }
+    sent.push(data)
+    return { ok: true, text: async () => response(data) }
+  })
+  const ctx = {
+    agents: { get: id => agents.get(id), list: () => [...agents.values()] },
+    sessionProjections: { stateOf: (session, key) => projections.get(session.id)?.[key] },
+    registry: new Map([['a', { name: 'active', fibers: new Set([{ isReady: true }]) }],
+      ['b', { name: 'failed', fibers: new Set([{ isReady: false, state: 3 }]) }],
+      ['c', { name: 'legacy', fibers: [{ state: 2 }] }]]),
+    on(name, listener) {
+      if (!hooks.has(name)) hooks.set(name, [])
+      hooks.get(name).push(listener)
+    },
+    inject(_keys, fn) { fn(this) },
+  }
+  mountOverlay(ctx)
+  mountNotifier(ctx)
+  function emit(name, ...args) { return (hooks.get(name) ?? []).map(fn => fn(...args)).at(-1) }
+  function dispose() { emit('dispose'); hooks.clear() }
+  t.after(async () => { dispose(); await flush() })
+  function session(id = 'root', header = {}) {
+    const session = { id, header }
+    const agent = { id, session, status: 'idle' }
+    agents.set(id, agent)
+    const projection = {}
+    projections.set(id, projection)
+    let seq = 0, turn = 0
+    const event = (type, data = {}) => emit('session/event', session, { type, data, seq: ++seq })
+    const start = () => event('turn/start', { turn: ++turn })
+    const frame = (type, data = {}) => emit('agent/assistant-stream', { agent, frame: { type, attemptId: `id${turn}`, ...data } })
+    const text = text => event('assistant/chunk', { chunk: { type: 'text-delta', text } })
+    const message = text => event('assistant/message', { turn, message: { content: [{ type: 'text', text }] } })
+    const end = (kind = 'completed', error) => event('turn/end', { turn, reason: { kind, error } })
+    start()
+    return { start, agent, event, frame, text, message, end, projection }
+  }
+  const by = path => sent.filter(item => item.path === `/app/${path}`)
+  const lines = () => by('overlay')
+  const results = () => by('notify')
+  const tick = async ms => { await flush(); t.mock.timers.tick(ms); await flush() }
+  return { sent, emit, dispose, session, by, lines, results, tick }
+}
+
+test('旧模式分片保留分词空格，短消息在 120ms 内结束也先发最终正文再淡出', async t => {
+  const h = mount(t), s = h.session()
+  s.text('hello '); s.text('world')
+  await h.tick(120)
+  assert.equal(h.lines().at(-1).text, 'hello world')
+  s.message('最终正文'); s.end(); s.end()
+  await h.tick(1500)
+  assert.deepEqual(h.lines().slice(-2).map(x => [x.kind, x.text]), [['text', '最终正文'], ['done', '']])
+  assert.deepEqual(h.results().map(x => x.text), ['最终正文'])
+})
+
+test('新流按 attempt/index 去重，兼容双发，思考不污染正文，最终内容覆盖增量', async t => {
+  const h = mount(t), s = h.session()
+  s.frame('start', { turn: 1, step: 1 })
+  const chunk = (index, text, type = 'text-delta') => s.frame('chunk', { index, chunk: { type, text } })
+  chunk(0, '思考', 'reasoning-delta'); await h.tick(120)
+  assert.equal(h.lines().at(-1).kind, 'reasoning')
+  chunk(1, '哈'); s.text('哈'); chunk(1, '哈'); chunk(2, '哈')
+  await h.tick(2000)
+  assert.equal(h.lines().at(-1).text, '哈哈')
+  assert.equal(h.by('task/running').at(-1).text, '正在生成回复: 哈哈')
+  s.message('正确'); s.frame('end', { outcome: { kind: 'committed' } }); chunk(3, '迟到'); s.end()
+  await h.tick(2000)
+  assert.deepEqual(h.results().map(r => r.text), ['正确'])
+})
+
+test('PTC 多层并行只计叶子，工具参数、代码、图片和返回体不外发', async t => {
+  const h = mount(t), s = h.session()
+  const call = (id, parent, name) => s.event('tool/ptc-dispatch-start', { rootCallId: 'r', parentCallId: parent, subCallId: id, name, arguments: { token: 'SECRET' } })
+  const done = (id, isError = false) => s.event('tool/ptc-dispatch', { subCallId: id, isError, content: 'data:image/jpeg;base64,SECRET' })
+  s.event('tool/call', { callId: 'r', name: 'run_code', arguments: '{"code":"SECRET"}' }); await h.tick(1)
+  call('c', 'r', 'run_code'); call('a', 'c', 'read'); call('a', 'c', 'read'); await h.tick(1)
+  assert.match(h.lines().at(-1).text, /正在读取文件/)
+  call('b', 'r', 'mcp__phone__screen'); await h.tick(2000)
+  assert.match(h.by('task/running').at(-1).text, /2 项/)
+  done('a', true); done('c'); await h.tick(2000)
+  assert.match(h.lines().at(-1).text, /手机/)
+  done('b'); done('b'); s.event('tool/result', { message: { toolCallId: 'r' } })
+  s.message('成功'); s.end(); await h.tick(1500)
+  assert.equal(h.results().length, 1)
+  assert.doesNotMatch(JSON.stringify(h.sent), /SECRET|base64/)
+})
+
+for (const ptc of [false, true]) test(`${ptc ? 'PTC' : '传统'}提问只发一次、清屏，待回答时其他工具或会话不能盖掉提问`, async t => {
+  const h = mount(t), s = h.session()
+  s.text('旧的正文')
+  const ask = { name: 'ask_user_question', arguments: { questions: [{ question: '继续吗？' }] } }
+  if (ptc) { ask.subCallId = 'ask'; ask.parentCallId = 'r' }
+  else { ask.callId = 'ask'; ask.arguments = JSON.stringify(ask.arguments) }
+  for (let i = 0; i < 2; i++) s.event(ptc ? 'tool/ptc-dispatch-start' : 'tool/call', ask)
+  await h.tick(200)
+  assert.deepEqual(h.by('task/ask').map(x => x.text), ['继续吗？'])
+  assert.equal(h.lines().at(-1).kind, 'clear')
+  const other = h.session('other')
+  other.text('不能顶掉'); s.event('tool/call', { name: 'read', callId: 'a' })
+  await h.tick(2100)
+  assert.equal(h.by('task/running').length, 0)
+  s.event('tool/result', { message: { toolCallId: 'a' } })
+  s.event(ptc ? 'tool/ptc-dispatch' : 'tool/result', ptc ? { subCallId: 'ask' } : { message: { toolCallId: 'ask' } })
+  s.message('已回答'); s.end(); await h.tick(2000)
+  assert.deepEqual(h.results().map(r => r.text), ['已回答'])
+})
+
+test('审批只展示一个可操作请求，按实际 outcome 报告，短回复等冷却后仍可完成', async t => {
+  const h = mount(t), s = h.session()
+  for (const [id, label] of [['rejected', '已拒绝'], ['cancelled', '已取消'], ['unavailable', '不可用'], ['unknown', '未确认'], ['allowed-once', '已通过']]) {
+    s.event('approval/asked', { id, toolName: 'bash' })
+    const actual = await h.emit('approval/request', { agent: s.agent, toolName: 'bash' }, async () => { await flush(); return id })
+    assert.equal(actual, id === 'unknown' ? 'unavailable' : id)
+    s.event('approval/decided', { id, outcome: id }); s.event('approval/decided', { id, outcome: 'allowed-once' })
+    await h.tick(1)
+    assert.ok(h.by('task/running').at(-1).text.includes(label))
+  }
+  assert.equal(h.by('task/confirm').length, 5)
+  assert.equal(h.by('task/confirm/cancel').length, 5)
+  s.message('审批后短回复'); s.end(); await h.tick(2000)
+  assert.equal(h.results().length, 0)
+  await h.tick(6000)
+  assert.deepEqual(h.results().map(r => r.text), ['审批后短回复'])
+})
+
+test('单个手机决定不可被同时等待的第二个审批消费；取消释放轮询', async t => {
+  const h = mount(t), s = h.session(), b = h.session('b')
+  const pending = () => new Promise(() => {})
+  const req = h.emit('approval/request', { agent: s.agent }, pending)
+  assert.equal(await h.emit('approval/request', { agent: b.agent }, async () => 'rejected'), 'rejected')
+  files.set('/root/.dsh/.approval_decision', 'allowed-once'); await h.tick(100)
+  assert.equal(await req, 'allowed-once')
+  const ctrl = new AbortController()
+  const abort = h.emit('approval/request', { agent: s.agent, signal: ctrl.signal }, pending)
+  await h.tick(1)
+  ctrl.abort(); assert.equal(await abort, 'cancelled')
+  assert.equal(JSON.parse(files.get('/root/.dsh/.approval_status.json')).active, false)
+  assert.equal(h.by('task/confirm').length, 2)
+})
+
+test('两个相同短后缀会话独立，子代理不发完成，等待活跃子代理结束', async t => {
+  const h = mount(t), a = h.session('A-12345678'), b = h.session('B-12345678')
+  const sub = h.session('child', { parentSession: a.agent.id })
+  a.message('甲'); b.message('乙'); a.end(); b.end(); await h.tick(2000)
+  assert.deepEqual(h.results().map(x => x.text), ['乙'])
+  sub.message('不能当作主回答'); sub.end(); await h.tick(1500)
+  assert.deepEqual(h.results().map(x => x.text), ['乙', '甲'])
+  assert.deepEqual(new Set(h.lines().map(x => x.session)), new Set(['A-12345678', 'B-12345678', 'child']))
+})
+
+test('队列、活跃目标、后续轮次、未结束的内层调用和审批均可阻止误报', async t => {
+  const h = mount(t), s = h.session()
+  for (const setup of [
+    () => { s.agent.inbox = { nextTurn: [{}], nextStep: [] } },
+    () => { s.agent.inbox = { nextTurn: [], nextStep: [{}] } },
+    () => { s.projection.inbox = { 'next-turn': [{}] } },
+    () => { s.projection.inbox = { queues: { 'next-step': [{}] } } },
+    () => { s.projection.goal = { goal: { phase: 'active' } } },
+    () => { s.projection.goal = { current: { goal: { phase: 'active' } } } },
+    () => { s.agent.status = 'running' },
+    () => s.start(),
+  ]) {
+    s.start(); s.text('排队中'); s.end(); setup(); await h.tick(1700)
+    assert.equal(h.results().length, 0)
+    delete s.projection.inbox; delete s.projection.goal; delete s.agent.inbox; s.agent.status = 'idle'
+  }
+  s.start(); s.event('approval/asked', { id: 'a' }); s.message('审批中'); s.end(); await h.tick(2000)
+  s.start(); s.event('tool/ptc-dispatch-start', { subCallId: 'a', name: 'read' }); s.message('处理中'); s.end(); await h.tick(2000)
+  assert.equal(h.results().length, 0)
+  s.start(); s.text('最终答案'); s.end(); await h.tick(1500)
+  assert.deepEqual(h.results().map(x => x.text), ['最终答案'])
+})
+
+test('重试不误报，agent/error 与 turn/end 去重；失败淡出不覆盖下一轮', async t => {
+  const h = mount(t), s = h.session()
+  const failure = { code: 'OVERLOADED', status: 503 }
+  s.text('上次的内容'); s.event('assistant/attempt', { stream: [{ chunk: { type: 'finish', reason: { kind: 'error', failure } } }] })
+  await h.tick(2000); assert.equal(h.results().length, 0)
+  s.text('重试成功'); s.end(); await h.tick(1600)
+  assert.equal(h.results()[0].text, '重试成功')
+  s.start(); h.emit('agent/error', { agent: s.agent, turn: 2, error: failure }); s.end('error', failure)
+  await h.tick(100); assert.match(h.lines().at(-1).text, /503/)
+  s.start(); s.text('新轮'); await h.tick(3600)
+  assert.equal(h.lines().at(-1).text, '新轮')
+  assert.equal(h.results().length, 2)
+  s.end('aborted'); await h.tick(1500)
+  assert.match(h.results().at(-1).title, /终止/)
+  assert.equal(h.results().length, 3)
+})
+
+test('Web 已先作出决定时，不能再弹过期卡或撤回无关卡片', async t => {
+  let release
+  const h = mount(t, r => r.path === '/app/task/running' ? new Promise(resolve => { release = resolve }) : 'OK')
+  const s = h.session()
+  await flush()
+  s.event('approval/asked', { id: 'fast' })
+  assert.equal(await h.emit('approval/request', { agent: s.agent }, async () => 'rejected'), 'rejected')
+  s.event('approval/decided', { id: 'fast', outcome: 'rejected' })
+  release('OK'); await flush()
+  assert.equal(h.by('task/confirm').length + h.by('task/confirm/cancel').length, 0)
+})
+
+test('紧急停止只消费一次，保留队列，不重复发 APK 的终止卡', async t => {
+  const h = mount(t), s = h.session()
+  const calls = []
+  s.agent.cancel = (...args) => { calls.push(args); s.end('aborted') }
+  files.set('/root/.dsh/.cancel_requested', '')
+  await h.tick(3000); await h.tick(3000)
+  assert.deepEqual(calls, [[{ kind: 'user' }, { keepInbox: true }]])
+  assert.equal(h.results().length, 0)
+})
+
+test('未收到持久终态时补报失败，agent 释放后取消所有滞后事件', async t => {
+  const h = mount(t), s = h.session()
+  h.emit('agent/error', { agent: s.agent, turn: 1, error: { status: 429 } })
+  await h.tick(1500)
+  assert.match(h.results()[0].text, /429/)
+  s.start(); s.message('等待停稳'); s.end()
+  h.emit('agent/disposed', { agent: s.agent }); await h.tick(5000)
+  assert.equal(h.results().length, 1)
+})
+
+test('冷却、思考过滤、isReady 与旧枚举兼容，卸载不再发定时消息', async t => {
+  const h = mount(t, r => r.kind === 'reasoning' ? 'SKIP_REASONING' : 'OK'), s = h.session()
+  const think = () => s.event('assistant/chunk', { chunk: { type: 'reasoning-delta', text: '思考' } })
+  think(); await h.tick(150); think(); await h.tick(150)
+  assert.equal(h.lines().length, 1)
+  await h.tick(8000)
+  assert.equal(h.by('plugins')[0].loaded, 'active,legacy')
+  assert.match(h.by('plugins')[0].failed, /failed:3/)
+  await h.tick(60000); think(); await h.tick(150); assert.equal(h.lines().length, 2)
+  s.text('未结束'); s.end(); h.dispose(); await h.tick(0)
+  const count = h.sent.length
+  await h.tick(10000)
+  assert.equal(h.sent.length, count)
+  assert.equal(h.results().length, 0)
+})

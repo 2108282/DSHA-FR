@@ -336,6 +336,12 @@ timeout() { shift; "$@"; }
                 expected.add(entry)
                 self.assertIn(entry, coordinated)
                 self.assertEqual(archive.read(entry), (REPO / entry).read_bytes(), name)
+            for plugin in ('dsha-status-overlay', 'dsha-task-notifier'):
+                for name in ('lib/index.js', 'lib/events.js', 'package.json', 'cordis.patch.yml'):
+                    entry = f'rootfs-overlay/root/{plugin}/{name}'
+                    expected.add(entry)
+                    self.assertNotIn(entry, coordinated)
+                    self.assertEqual(archive.read(entry), (REPO / entry).read_bytes(), entry)
             for name in ("lib/index.js", "lib/client.js", "lib/types/index.d.ts", "package.json", "cordis.patch.yml", "README.md"):
                 expected.add("rootfs-overlay/root/dsh-quickchat-gesture/" + name)
             smooth_payload = project / "lite-update/rootfs-overlay/root/dsh-smooth-stream"
@@ -398,6 +404,11 @@ timeout() { shift; "$@"; }
         self.assertEqual("existing backup", sentinel.read_text())
         self.assertEqual((REPO / "rootfs-overlay/root/.dsh/plugin-manager.py").read_bytes(),
                          (data / "rootfs/root/.dsh/plugin-manager.py").read_bytes())
+        for plugin in ('dsha-status-overlay', 'dsha-task-notifier'):
+            for name in ('lib/index.js', 'lib/events.js', 'package.json', 'cordis.patch.yml'):
+                rel = Path('root') / plugin / name
+                self.assertEqual((REPO / 'rootfs-overlay' / rel).read_bytes(),
+                                 (data / 'rootfs' / rel).read_bytes(), rel)
         # Native LAN migration must not install half of its protocol when scripts were skipped.
         for name in ("dsha-lan-proxy.js", "dsha-lan-config.js", "dsha-lan-runtime.js", "dsha-lan.patch.yml",
                      "dsha-freezer.patch.yml", "dsha-freezer.cjs", "freezer-activity.cjs", "freezer-bridge.cjs"):

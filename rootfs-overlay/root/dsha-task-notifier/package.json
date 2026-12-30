@@ -1,0 +1,19 @@
+{
+  "name": "dsh-task-notifier",
+  "description": "DSHA builtin server plugin: task progress, questions, approvals and results via the Android bridge",
+  "version": "0.3.0",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js"
+  },
+  "cordis": {
+    "entry": "lib/index.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT"
+}

@@ -40,6 +40,7 @@ jobs:
           python3 -B tools/test-idle-freezer.py
           python3 -B tools/test-freezer-v1.py
           node --test tools/test-device-guide.mjs
+          node --test tools/test-task-plugins.mjs
           python3 -B tools/test-approval-source.py ApprovalSourceTest.test_guide_uses_node_path_only_for_fallback
           python3 -B scripts/test-ordinary-plugin-migration.py
           for script in scripts/*.sh magisk-module/*.sh magisk-module/scripts/*.sh; do bash -n "$script"; done
