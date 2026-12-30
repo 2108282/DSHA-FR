@@ -12,7 +12,7 @@
 
 `ready` 为 0/1，`active` 为非负保护数，`last` 为最近活动，`due` 为最近 active 时刻（无则 0），`version` 计划版本，`ack` 已确认版本（未知为 0）。`reason` 为 `ok/starting/agent/job/terminal/interaction/maintenance/schedule/overdue/near/unconfirmed/permission/clock/unknown/disposed` 等固定码。`ttys` 是已核实空闲的终端 shell PID 逗号列表，无法核实或空为 `-`；不能仅凭名称忽略 shell。日常 `nonce` 为 `-`。缓存有效期 360 秒，仅供预判。
 
-Host 对 `compaction/start`、`compaction/end` 同步撤销许可。在已核实的 0.4.0-rc.1 中，空闲 Agent 的 `nextStep` 里仅用来提示改期、目录变化的通知不算待执行任务；`nextTurn` 中的实际投递、其他未知来源仍保护。最终复核还会比对该版本的调度写队列 `chain` 和当前 `operation`，拒绝尚未提交或复核中入队的更改，不等待、不修改队列。以上私有字段不作为跨版本 API。
+Host 对 `compaction/start`、`compaction/end` 同步撤销许可。空闲 Agent 的 `nextStep` 仅忽略 `schedule` 和 `working-directory` 通知；`nextTurn` 的全部投递、其他未知来源仍保护。最终复核始终读取两次计划目录；若调度器提供写队列 `chain` 和当前 `operation`，还会拒绝尚未提交或复核中入队的更改，不等待、不修改队列。终端独立核对本地归属、实例身份、创建与关闭状态及活动修订号；信息不足时不给 shell PID 豁免。
 
 脚本将 `1 pid ticks rev nonce` 写到 `request`（nonce 限 `[A-Za-z0-9_-]{1,80}`），Host 监听 rename，重新核验全部服务与计划回执，先发布 `state` 再发布同内容 `reply`（均含 nonce）。仅在 4 秒内收到同请求、实例、修订号、当前 state 等于 reply 且仍满足条件时允许自动冻结；检查近期活动、屏幕、进程、审批及 `ready=1 active=0 reason=ok`，有计划还须 `due-now>900 && version=ack>0`。状态变动或超时拒绝。解冻后脚本写 `resume`（内容 `1 pid ticks`），触发重新校准；不由 Host 解冻。
 
@@ -44,6 +44,6 @@ Android 单静默 RTC_WAKEUP 闹钟于 `due_ms-300000` 触发，广播核对持�
 
 `[YYYY-MM-DD HH:mm:ss] [ACTION] 简短中文结果及原因 | code=固定小写原因码 | 其他已脱敏技术详情`。兼容 CHECK、FREEZE、WAKE、DEAD、START、WHITELIST、STORAGE、FREEZE_TEST，新增 PLAN、ALARM、ERROR。不得记录 token、任务正文、原始命令或完整会话。
 
-## 时钟和版本边界
+## 时钟校准与能力检测
 
-0.4.0-rc.1 的 libuv 计时器在系统挂起时可能落后。恢复信号或检测到墙钟与单调钟偏移时，仅对此版本调用 `ScheduleRuntime.requestDrive()`：这是实现内部的时间输入，不是公开服务接口。官方调度器串行重算定时器及到期检查，仍由其决定是否投递。升级后找不到已核对的版本或方法时，只要存在计划即以 `clock` 拒绝新增自动冻结。该保护不等于验证厂商 Doze、系统杀进程或精确闹钟权限被撤销后的投递时效。仅通过已检查的代理入口或 APK 明确进入时唤醒；不再通过本地端口 TCP 队列推测用户意图。
+系统挂起时 libuv 计时器可能落后。Host 不读取 DSH 或调度器包版本，在恢复、检测到时钟偏移及签发许可时检查当前服务的 `schedule.runtime.requestDrive`。该内部方法只请求官方调度器重算定时器和检查到期任务，不自行投递。若有未来计划但缺少可调用的方法，仍以 `clock` 阻止自动冻结；没有未来计划时不依赖该方法。协议版本、闹钟计划版本和回执校验保持不变。此检查不能保证厂商 Doze、系统杀进程或精确闹钟权限被撤销后的投递时效。仅通过已检查的代理入口或 APK 明确进入时唤醒；不再通过本地端口 TCP 队列推测用户意图。

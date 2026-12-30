@@ -139,7 +139,7 @@ function host(t, initial, opts = {}) {
   }
   f.schedule = ctx.schedule
   f.dispose = monitor(ctx, {
-    dir, known: opts.known !== false, now: () => f.time,
+    dir, now: () => f.time,
     observe(_ctx, invalidate) {
       f.invalidate = invalidate
       return { dispose: noop, async inspect(final) {
@@ -232,10 +232,34 @@ test('time jumps re-arm only the official clock; near/overdue and a new-session 
   assert.equal(f.state()[8], '0')
 })
 
-test('unsupported scheduler, offline bridge and absence of future tasks are distinct', async t => {
-  await host(t, [task(30)], { known: false }).reason('clock')
+test('clock protection follows the live scheduler, including provider loss and recovery', async t => {
+  const f = host(t, [task(30)])
+  const runtime = f.schedule.runtime
+  await f.reason('ok')
+  delete f.schedule.runtime
+  f.request('lost-clock')
+  const denied = await f.wait(s => s[12] === 'lost-clock')
+  assert.equal(denied[11], 'clock')
+  assert.equal(denied[5], '0')
+  f.schedule.runtime = { requestDrive: true }
+  f.change()
+  await f.reason('clock')
+  f.schedule.runtime = runtime
+  f.change()
+  await f.reason('ok')
+  f.time += 20 * 60_000
+  f.change()
+  await f.reason('near')
+  assert.equal(f.rearmed, 1)
+})
+
+test('no clock hook is needed without a future task; a live hook cannot replace the APK receipt', async t => {
   await host(t, [task(30)], { offline: true }).reason('unconfirmed')
-  await host(t, [], { offline: true }).reason('ok')
+  const f = host(t, [], { offline: true })
+  delete f.schedule.runtime
+  await f.reason('ok')
+  f.request('empty')
+  assert.equal((await f.wait(s => s[12] === 'empty'))[11], 'ok')
 })
 
 test('offline cancellation of the last alarm blocks a permit, unlike an initially empty catalog', async t => {
@@ -288,10 +312,10 @@ test('Host launcher and all coordinated Lite files match the full overlay', () =
 
 // Optional on a build runner without DSH. Load only the published runtime class,
 // with a fresh synthetic domain, fake agent/inbox and no reference to a live Host.
-test('0.4.0-rc.1 scheduler re-arms from wall time and consumes a simulated occurrence once', async t => {
-  const base = '/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-schedule'
-  if (!fs.existsSync(`${base}/package.json`) || require(`${base}/package.json`).version !== '0.4.0-rc.1') {
-    return t.skip('requires the pinned DSH scheduler package')
+test('published scheduler re-arms from wall time and consumes a simulated occurrence once', async t => {
+  const base = process.env.DSHA_TEST_SCHEDULE_DIR || '/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-schedule'
+  if (!process.env.DSHA_TEST_SCHEDULE_DIR && !fs.existsSync(`${base}/lib/types/runtime.js`)) {
+    return t.skip('published DSH scheduler runtime not installed')
   }
   const { ScheduleRuntime } = await import(`${base}/lib/types/runtime.js`)
   let time = start, deliveries = 0
@@ -303,7 +327,7 @@ test('0.4.0-rc.1 scheduler re-arms from wall time and consumes a simulated occur
     deliveryHistory: { records: [], earlierRecordsUnavailable: false, earlierRecordsPruned: false }
   }
   const warnings = []
-  const ctx = { agents: { withoutInitiator: fn => fn() }, sessions: { flush: async () => true },
+  const ctx = { fiber: { isDisposed: false }, agents: { withoutInitiator: fn => fn() }, sessions: { flush: async () => true },
     get: noop, waterfall: (_name, _id, next) => next(), logger: { warn: message => warnings.push(message) } }
   const runtime = new ScheduleRuntime(ctx, () => [row], fn => fn(), async item => { row = item }, noop,
     { retention: { days: 1, records: 1 } }, async () => ({ session: {}, followup() { deliveries++ },

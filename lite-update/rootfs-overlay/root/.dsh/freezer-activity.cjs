@@ -8,18 +8,20 @@ function list(items) {
   return items
 }
 
-// WebTerminalInfo intentionally has no PID. Only the pinned Host may supply this
-// optional hint via its matching BrowserTerminal. Never infer a PID from a title,
+// WebTerminalInfo intentionally has no PID. Only use a matching local
+// BrowserTerminal when its owner exposes the guards. Never infer a PID from a title,
 // a command line, or the order of two independently maintained terminal lists.
 function localTerminal(agent, info, owner) {
-  const terminal = owner?.terminals?.get(info.id)
-  if (!terminal || terminal.info !== info || owner.closedIds.has(info.id)) return
+  if (owner?.pending?.size !== 0 || owner.allocations?.size !== 0) return
+  const terminal = owner.terminals?.get?.(info.id)
+  if (!terminal || terminal.info !== info || owner.closedIds?.has?.(info.id) !== false) return
+  if (!Number.isSafeInteger(terminal.revision)) return
   const wd = agent.ctx.get('workingDirectory')
   if (typeof wd?.host !== 'function' || wd.host(agent.session) !== undefined) return
   if (Number.isSafeInteger(terminal.pid) && terminal.pid > 1) return terminal
 }
 
-exports.watchActivity = function watchActivity(ctx, invalidate, knownVersion = false) {
+exports.watchActivity = function watchActivity(ctx, invalidate) {
   const { agents, jobs, terminalController: panel, typertGateway } = ctx
   const disposers = []
   const pauses = new Map()
@@ -116,9 +118,8 @@ exports.watchActivity = function watchActivity(ctx, invalidate, knownVersion = f
   }
 
   function pendingStep(message) {
-    // In the pinned Host these are inject() notices, not deliveries. A real
-    // schedule followup goes to nextTurn, even though it has the same source.
-    if (knownVersion !== true) return true
+    // Only ignore passive nextStep notices on idle agents. A real schedule
+    // followup goes to nextTurn, which always blocks even with the same source.
     const kind = message?.source?.kind
     return kind !== 'schedule' && kind !== 'working-directory'
   }
@@ -181,7 +182,7 @@ exports.watchActivity = function watchActivity(ctx, invalidate, knownVersion = f
     const terminals = agent.ctx.get('terminals')
     const owned = terminals ? list(terminals.list(agent)) : []
     if (!owned.length && terminals?.hasOwnerActivity(agent)) return null // unpublished spawn
-    const owner = knownVersion === true ? panel.owners?.get(agent.id) : undefined
+    const owner = panel.owners?.get?.(agent.id)
     if (owner?.pending?.size || owner?.allocations?.size) return null
     const web = list(panel.list(agent.id)).filter(info => info.state !== 'exited')
     const idle = new Set()

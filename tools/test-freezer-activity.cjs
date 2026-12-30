@@ -13,7 +13,7 @@ function agent(id) {
   }
 }
 
-function fixture(t, knownVersion = true) {
+function fixture(t) {
   const root = agent('root')
   const live = [root]
   const events = new Map()
@@ -61,7 +61,7 @@ function fixture(t, knownVersion = true) {
   }
   const lookup = root.ctx.get
   root.ctx.get = key => key === 'terminals' ? ctx.terminals : lookup(key)
-  const watcher = watchActivity(ctx, () => { calls.invalidations++ }, knownVersion)
+  const watcher = watchActivity(ctx, () => { calls.invalidations++ })
   t.after(watcher.dispose)
   function tty() {
     const info = { id: 'panel-id', state: 'running' }
@@ -135,9 +135,9 @@ test('idle next-step notices do not mask real deliveries or unknown inputs', asy
   f.root.status = 'idle'
   f.root.inbox.nextStep.push(notice('user'))
   assert.equal((await f.inspect(true)).reason, 'agent')
-  const other = fixture(t, false)
-  other.root.inbox.nextStep.push(notice('schedule'))
-  assert.equal((await other.inspect(true)).reason, 'agent')
+  f.root.inbox.nextStep.pop()
+  f.root.inbox.nextStep.push(notice('unknown-source'))
+  assert.equal((await f.inspect(true)).reason, 'agent')
 })
 
 test('idle compaction revokes a permit synchronously and invalidates a racing probe', async t => {
@@ -220,11 +220,24 @@ test('idle panel PID only with exact local identity; unknown, busy and non-panel
   assert.equal((await f.inspect(false)).reason, 'terminal')
 })
 
-test('unrecognized build never touches internals or exempts shell PIDs', async t => {
-  const f = fixture(t, false)
-  f.tty()
-  Object.defineProperty(f.ctx.terminalController, 'owners', { get() { assert.fail('internal access') } })
+test('only complete live owner information can exempt an idle shell PID', async t => {
+  const f = fixture(t)
+  const terminal = f.tty()
+  const panel = f.ctx.terminalController
+  const owners = panel.owners
+  delete panel.owners
   assert.deepEqual(await f.inspect(true), { active: 0, reason: 'ok', ttys: [] })
+  panel.owners = owners
+  for (const key of ['pending', 'allocations', 'closedIds', 'terminals']) {
+    const value = f.owner[key]
+    delete f.owner[key]
+    assert.deepEqual((await f.inspect(true)).ttys, [], key)
+    f.owner[key] = value
+  }
+  delete terminal.revision
+  assert.deepEqual((await f.inspect(true)).ttys, [])
+  terminal.revision = 1
+  assert.deepEqual((await f.inspect(true)).ttys, [321])
 })
 
 test('maintenance with public idle times out and cannot accumulate waiters', async t => {

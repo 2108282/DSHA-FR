@@ -43,7 +43,7 @@ const t = 2000000000000
 const ctx = { on: () => () => {}, schedule: { runtime: { requestDrive() {} },
   catalog: async () => [{ id: 'test', status: 'active', scheduledAt: new Date(t + 1800000).toISOString() }] } }
 let write, reads = 0
-const dispose = monitor(ctx, { dir, known: true, now: () => t,
+const dispose = monitor(ctx, { dir, now: () => t,
   observe: () => ({ inspect: () => ({ active: 0, reason: 'ok', ttys: [] }), dispose() {} }),
   send: async (action, p) => {
     const base = `/app/freeze/${action}?v=1&request_id=${p.request_id}`

@@ -12,14 +12,6 @@ const stat = fs.readFileSync('/proc/self/stat', 'utf8')
 const ticks = stat.slice(stat.lastIndexOf(') ') + 2).split(' ')[19]
 const instance = `1 ${pid} ${ticks}`
 
-function knownRuntime() {
-  // The module launcher fixes the DSH installation path, not the user's profile.
-  try {
-    const pkg = require('/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-schedule/package.json')
-    return pkg.name === '@deepseek-ai/dsh-schedule' && pkg.version === '0.4.0-rc.1'
-  } catch { return false }
-}
-
 async function bounded(work, ms) {
   let timer
   try {
@@ -30,13 +22,13 @@ async function bounded(work, ms) {
 }
 
 // A SIGCONT does not advance libuv's CLOCK_MONOTONIC through Android suspend.
-// This version's *internal* time input only recomputes the official scheduler's
-// timer/scan in its serialized transaction. Never run, edit or recreate a task.
-function canRearm(schedule, known) {
-  return known && typeof schedule.runtime?.requestDrive === 'function'
+// Probe the live scheduler, not the installed package. Only request a clock
+// rescan; the official scheduler still owns all delivery and persistence.
+function canRearm(schedule) {
+  return typeof schedule.runtime?.requestDrive === 'function'
 }
 
-function monitor(ctx, { dir, known, observe = watchActivity, send, now = Date.now }) {
+function monitor(ctx, { dir, observe = watchActivity, send, now = Date.now }) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const plans = new Plans(dir, send, now)
   const sec = () => seconds(now())
@@ -93,16 +85,16 @@ function monitor(ctx, { dir, known, observe = watchActivity, send, now = Date.no
 
   async function sample(req, checkBridge) {
     const epoch = generation, catalogEpoch = policy
-    // In rc.1 catalog() reads committed rows and does not join the write FIFO.
+    // Recheck the catalog even if the optional write FIFO is not exposed.
     // Never await that FIFO here: its operation may itself need an idle agent.
     const schedule = ctx.schedule
-    const chain = req && known ? schedule.chain : undefined
+    const chain = req ? schedule.chain : undefined
     const catalog = async () => summarize(await bounded(ctx.schedule.catalog(), 700))
     const tasks = await catalog()
     if (closed || policy !== catalogEpoch) return
     const clock = now() - performance.now()
     if (Math.abs(clock - drift) > 2000) {
-      if (tasks.due && canRearm(ctx.schedule, known)) ctx.schedule.runtime.requestDrive()
+      if (tasks.due && canRearm(schedule)) schedule.runtime.requestDrive()
       drift = clock
       // Suspend does not count as activity. Only clamp a wall clock rollback.
       last = Math.min(last, sec())
@@ -135,10 +127,10 @@ function monitor(ctx, { dir, known, observe = watchActivity, send, now = Date.no
     if (active && work.reason !== 'unknown') last = sec()
     let reason = work.reason
     if (reason === 'ok') {
-      if (tasks.running || (req && known && (schedule.operation || schedule.chain !== chain))) reason = 'schedule'
+      if (tasks.running || (req && (schedule.operation || schedule.chain !== chain))) reason = 'schedule'
       else if (due && due <= sec()) reason = 'overdue'
       else if (due && due <= sec() + 900) reason = 'near'
-      else if (due && !canRearm(ctx.schedule, known)) reason = 'clock'
+      else if (due && !canRearm(schedule)) reason = 'clock'
       else if ((due || plans.plan.cancelPending) && plans.ack !== version) reason = plans.reason
     }
     publish(reason, active, work.ttys, req?.nonce, plans.ack)
@@ -177,7 +169,7 @@ function monitor(ctx, { dir, known, observe = watchActivity, send, now = Date.no
         generation++
         last = Math.min(last, sec())
         publish('starting')
-        if (canRearm(ctx.schedule, known)) {
+        if (canRearm(ctx.schedule)) {
           ctx.schedule.runtime.requestDrive()
           drift = now() - performance.now()
         }
@@ -198,7 +190,7 @@ function monitor(ctx, { dir, known, observe = watchActivity, send, now = Date.no
   watcher.on('error', () => { watchFailed = true; publish('unknown') })
   let off
   try {
-    activity = observe(ctx, () => invalidate(), known)
+    activity = observe(ctx, () => invalidate())
     off = ctx.on('schedule/changed', () => invalidate(true), { global: true })
   } catch (err) {
     watcher.close()
@@ -223,7 +215,7 @@ function monitor(ctx, { dir, known, observe = watchActivity, send, now = Date.no
 exports.name = 'dsha-freezer'
 exports.apply = function apply(ctx) {
   ctx.inject(['agents', 'jobs', 'schedule', 'typertGateway', 'terminalController'], child => {
-    child.effect(() => monitor(child, { dir: '/root/.dsh/freezer-v1', known: knownRuntime() }))
+    child.effect(() => monitor(child, { dir: '/root/.dsh/freezer-v1' }))
   })
 }
 exports.monitor = monitor
