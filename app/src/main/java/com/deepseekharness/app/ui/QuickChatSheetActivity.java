@@ -162,7 +162,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
 
         void setForeground(WebView next) {
             if (foreground == next) return;
-            viewport.cancel();
+            viewport.reset();
             WebView previous = foreground;
             foreground = next;
             if (previous != null) {
@@ -185,6 +185,10 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             if (remote != null && remote == foreground) viewport.bind(remote, sheet);
         }
 
+        void onManualResize(View sheet) {
+            viewport.onManualResize(sheet);
+        }
+
         static void detach(WebView view, ViewGroup container, Context owner) {
             if (view == null) return;
             if (container != null && view.getParent() == container) container.removeView(view);
@@ -196,6 +200,22 @@ public class QuickChatSheetActivity extends AppCompatActivity {
     }
 
     private static final SheetWebLifecycle sWebLifecycle = new SheetWebLifecycle();
+
+    // 仅在远端长按切换键时取一次尺寸，不收集地址、正文或输入内容，不落盘。
+    static boolean showViewportMetrics(View button, SheetWebLifecycle lifecycle, WebView remote) {
+        if (remote == null || remote != lifecycle.foreground || !remote.isShown()) return false;
+        String nativeSize = "R3 " + lifecycle.viewport.measurement() + "→" + remote.getHeight()
+                + " Y" + remote.getScrollY();
+        remote.evaluateJavascript("(() => {const v=window.visualViewport, k=devicePixelRatio*(v?.scale||1);"
+                + "return [v?.height??innerHeight,document.scrollingElement?.scrollHeight??0,"
+                + "scrollY+(v?.offsetTop||0)].map(n=>Math.round(n*k));})()", result -> {
+            if (!button.isAttachedToWindow() || remote != lifecycle.foreground || !remote.isShown()) return;
+            String page = result != null && result.matches("\\[[0-9]{1,8},[0-9]{1,8},-?[0-9]{1,8}\\]")
+                    ? result : "不可用";
+            ToastHelper.show(button.getContext(), nativeSize + "\n网页[可视,总高,Y] " + page, Toast.LENGTH_LONG);
+        });
+        return true;
+    }
 
     private static boolean sLocalWebLoaded = false;
     private static boolean sInitialLoadTimedOut;
@@ -1196,6 +1216,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
             toggleDshConnectionTarget();
         });
+        btnSettings.setOnLongClickListener(v -> sIsRemoteActive && showViewportMetrics(v, sWebLifecycle, sRemoteWebView));
         leftGroup.addView(btnSettings);
 
         // [②+ 📁 工作区文件管理按钮]
@@ -1759,6 +1780,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         View.OnTouchListener gestureListener = (v, event) -> {
             switch (event.getAction()) {
                 case MotionEvent.ACTION_DOWN:
+                    sWebLifecycle.onManualResize(sheetCard);
                     initialTouchY = event.getRawY();
                     initialHeightOnTouch = currentHeight;
                     return true;

@@ -504,6 +504,8 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
             v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
             toggleDshConnectionTarget();
         });
+        btnSettings.setOnLongClickListener(v -> sIsRemoteActive
+                && QuickChatSheetActivity.showViewportMetrics(v, sWebLifecycle, sRemoteWebView));
         leftGroup.addView(btnSettings);
 
         btnFiles = QuickChatSheetActivity.createHeaderIconButton(this, ICON_FILES, currentTheme.textPrimary, "切换工作区文件树");
@@ -1731,6 +1733,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
         View.OnTouchListener gestureListener = (v, event) -> {
             switch (event.getAction()) {
                 case MotionEvent.ACTION_DOWN:
+                    sWebLifecycle.onManualResize(sheetCard);
                     initialTouchY = event.getRawY();
                     initialHeightOnTouch = currentHeight;
                     return true;

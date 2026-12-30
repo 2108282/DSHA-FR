@@ -72,6 +72,10 @@ class NativeRemoteTests(unittest.TestCase):
             self.assertLess(switch.index("sRemoteWebView.setVisibility("), switch.index("sWebLifecycle.switchSlot("))
             resume = block(text, "protected void onResume()")
             self.assertIn("if (sIsRemoteActive && sRemoteWebLoaded) " + shown, resume)
+            drag = block(text, "private void setupGesture()")
+            self.assertLess(drag.index("sWebLifecycle.onManualResize(sheetCard)"),
+                            drag.index("initialHeightOnTouch = currentHeight"))
+            self.assertIn("showViewportMetrics(v, sWebLifecycle, sRemoteWebView)", text)
             for entry in ("protected void onPause()", "protected void onDestroy()"):
                 self.assertIn("sWebLifecycle.pause()", block(text, entry))
 

@@ -6,21 +6,33 @@ import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
 import android.webkit.WebView;
 
-/** 已加载的远端抽屉重新可见时，给复用的 WebView 一次真实的尺寸变化。仅在主线程使用。 */
+/** 复用横条拖动的卡片布局变化，保留 WebView 缓存和用户选择的高度档位。仅在主线程使用。 */
 final class RemoteSheetViewport implements ViewTreeObserver.OnPreDrawListener,
         ViewTreeObserver.OnWindowFocusChangeListener, View.OnAttachStateChangeListener {
+    // 仅用于异常兜底，不以定时器作为绘制成功的依据。
+    private static final int RESTORE_LIMIT_MS = 350;
     private WebView web;
     private View sheet;
-    private ViewGroup.MarginLayoutParams adjusted;
-    private int originalMargin;
+    private ViewGroup.LayoutParams adjusted;
+    private int originalHeight, temporaryHeight;
+    private Runnable frameCommitted;
     private long visualRequestId;
     private boolean visualReady;
+    private String measurement = "未触发";
+
+    String measurement() { return measurement; }
+
+    void reset() {
+        cancel();
+        measurement = "未触发";
+    }
 
     void bind(WebView web, View cachedRemoteSheet) {
         cancel();
         if (web == null || cachedRemoteSheet == null) return;
         this.web = web;
         this.sheet = cachedRemoteSheet;
+        measurement = "等窗口";
         web.addOnAttachStateChangeListener(this);
         if (web.isAttachedToWindow()) onViewAttachedToWindow(web);
     }
@@ -34,6 +46,7 @@ final class RemoteSheetViewport implements ViewTreeObserver.OnPreDrawListener,
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         if (hasFocus && web != null) web.invalidate();
+        if (!hasFocus && adjusted != null) cancel();
     }
 
     @Override public void onViewDetachedFromWindow(View view) {
@@ -42,64 +55,128 @@ final class RemoteSheetViewport implements ViewTreeObserver.OnPreDrawListener,
 
     @Override public boolean onPreDraw() {
         if (web == null) return true;
-        if (adjusted != null) {
-            // WebView 已收到 onSizeChanged。跳过临时尺寸的绘制，下一帧按父容器的最新高度布局。
+        if (!web.isShown() || (adjusted != null && !ownsHeight())) {
             cancel();
-            return false;
-        }
-        if (!web.isShown()) {
-            cancel();
-            return true;
-        }
-        // 本机切远端时窗口通常早已获焦，不能把窗口就绪当成网页渲染就绪。
-        if (!web.hasWindowFocus() || sheet.getTranslationY() != 0f || web.isLayoutRequested()) {
             return true;
         }
         WindowInsets insets = web.getRootWindowInsets();
-        int delta = (int) Math.ceil(web.getResources().getDisplayMetrics().density);
-        if (insets == null || insets.isVisible(WindowInsets.Type.ime()) || web.getHeight() <= delta
-                || !(web.getLayoutParams() instanceof ViewGroup.MarginLayoutParams lp)
-                || lp.height != ViewGroup.LayoutParams.MATCH_PARENT) {
+        if (insets != null && insets.isVisible(WindowInsets.Type.ime())) {
+            measurement = "键盘";
             cancel();
             return true;
         }
-        if (!visualReady) {
-            // 先让恢复后的远端按正常尺寸显示。等待 Chromium 的绘制信号，不反复监听每帧。
-            web.getViewTreeObserver().removeOnPreDrawListener(this);
-            web.postVisualStateCallback(++visualRequestId, new WebView.VisualStateCallback() {
-                @Override public void onComplete(long requestId) {
-                    // 切回本机、退后台或再次切入同一个 WebView 后，旧回调不再有效。
-                    if (web == null || requestId != visualRequestId) return;
-                    visualReady = true;
-                    web.getViewTreeObserver().addOnPreDrawListener(RemoteSheetViewport.this);
-                    web.invalidate();
-                }
-            });
+        if (!web.hasWindowFocus() || Math.abs(sheet.getTranslationY()) > 0.5f || insets == null
+                || web.isLayoutRequested() || sheet.isLayoutRequested() || web.getHeight() <= 0) {
             return true;
         }
-        // 同尺寸 requestLayout 不触发 Chromium 视口更新。只缩短远端子视图约 1dp，
-        // 不改抽屉档位、键盘占位、网页 DOM 或聊天记录的滚动位置。
-        adjusted = lp;
-        originalMargin = lp.bottomMargin;
-        lp.bottomMargin += delta;
-        web.requestLayout();
+        if (adjusted != null && sheet.getHeight() != temporaryHeight) return true;
+        if (!visualReady) {
+            // 在原高和缩短后的高度分别等一次 Chromium，窗口获焦不等于网页已可绘制。
+            if (adjusted == null) measurement = "等网页";
+            waitForVisual();
+        } else if (adjusted == null) {
+            shrinkSheet();
+        } else {
+            waitForFrame();
+        }
         return true;
     }
 
-    void cancel() {
+    private void waitForVisual() {
+        web.getViewTreeObserver().removeOnPreDrawListener(this);
+        // 失去视口的渲染器可能要等尺寸发生变化才返回首个回调，不能互相等待。
+        if (adjusted == null) sheet.postDelayed(startWithoutSignal, RESTORE_LIMIT_MS);
+        web.postVisualStateCallback(++visualRequestId, new WebView.VisualStateCallback() {
+            @Override public void onComplete(long id) {
+                if (web == null || id != visualRequestId) return;
+                sheet.removeCallbacks(startWithoutSignal);
+                resumePreDraw();
+            }
+        });
+    }
+
+    private final Runnable startWithoutSignal = () -> {
+        if (web == null || adjusted != null) return;
+        visualRequestId++;
+        resumePreDraw();
+    };
+
+    private void resumePreDraw() {
+        visualReady = true;
+        web.getViewTreeObserver().addOnPreDrawListener(this);
+        web.invalidate();
+    }
+
+    private void waitForFrame() {
+        // 不在 pre-draw 撤销尺寸或跳帧。硬件加速等帧提交；软件绘制等下一次动画帧。
+        ViewTreeObserver observer = web.getViewTreeObserver();
+        observer.removeOnPreDrawListener(this);
+        int resized = web.getHeight();
+        long id = visualRequestId;
+        frameCommitted = () -> {
+            if (id != visualRequestId || web == null) return;
+            measurement += "→" + resized;
+            cancel();
+        };
+        if (web.isHardwareAccelerated()) observer.registerFrameCommitCallback(frameCommitted);
+        else web.postOnAnimation(frameCommitted);
+    }
+
+    private final Runnable timeout = () -> {
+        measurement += "超时";
+        cancel();
+    };
+
+    private void shrinkSheet() {
+        ViewGroup.LayoutParams lp = sheet.getLayoutParams();
+        int delta = (int) Math.ceil(2 * web.getResources().getDisplayMetrics().density);
+        if (lp == null || lp.height <= delta || lp.height != sheet.getHeight() || web.getHeight() <= delta) {
+            measurement = "尺寸未就绪";
+            cancel();
+            return;
+        }
+        visualReady = false;
+        measurement = Integer.toString(web.getHeight());
+        adjusted = lp;
+        originalHeight = lp.height;
+        temporaryHeight = originalHeight - delta;
+        sheet.postDelayed(timeout, RESTORE_LIMIT_MS);
+        // 与横条拖动相同，改变底部对齐的整张卡片，让带权重的 webContainer 一起重排。
+        lp.height = temporaryHeight;
+        sheet.setLayoutParams(lp);
+    }
+
+    private boolean ownsHeight() {
+        return sheet.getLayoutParams() == adjusted && adjusted.height == temporaryHeight;
+    }
+
+    void onManualResize(View card) {
+        if (card == sheet) cancel();
+    }
+
+    private void cancel() {
         if (web == null) return;
         visualRequestId++;
         visualReady = false;
+        sheet.removeCallbacks(startWithoutSignal);
         web.removeOnAttachStateChangeListener(this);
         ViewTreeObserver observer = web.getViewTreeObserver();
         if (observer.isAlive()) {
             observer.removeOnPreDrawListener(this);
             observer.removeOnWindowFocusChangeListener(this);
+            if (frameCommitted != null) observer.unregisterFrameCommitCallback(frameCommitted);
         }
-        // 切槽、退后台或换绑 Activity 都可能打断两次布局，不能把临时边距留给缓存实例。
+        if (frameCommitted != null) {
+            web.removeCallbacks(frameCommitted);
+            frameCommitted = null;
+        }
         if (adjusted != null) {
-            adjusted.bottomMargin = originalMargin;
-            if (web.getLayoutParams() == adjusted) web.requestLayout();
+            sheet.removeCallbacks(timeout);
+            // 拖动或键盘重排可能已写入新高度，不覆盖其他操作的布局。
+            if (ownsHeight()) {
+                adjusted.height = originalHeight;
+                sheet.setLayoutParams(adjusted);
+            }
             adjusted = null;
         }
         web = null;
