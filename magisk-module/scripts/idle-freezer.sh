@@ -179,14 +179,11 @@ check_policy() {
         DENY=near; [ "$((DUE - NOW))" -gt 900 ] || return 1
         DENY=unconfirmed; [ "$ACK" != 0 ] && [ "$ACK" = "$VERSION" ] || return 1
     fi
-    if read_resumed && [ "$RESUME_TIME" -gt "$LAST" ]; then
-        # 时钟回拨后，从已校准的当前时刻重新计一次闲置，不能一直等到旧时间戳。
-        if [ "$RESUME_TIME" -gt "$NOW" ]; then
-            DENY=clock
-            publish "$RESUMED" "$MAIN_PID $MAIN_TICKS $NOW" || return 1
-            RESUME_TIME=$NOW
-        fi
-        LAST=$RESUME_TIME
+    if read_resumed && [ "$RESUME_TIME" -gt "$NOW" ]; then
+        # 时钟回拨后钳制未来时间戳，避免并发唤醒判断永久误报；不覆盖真实 LAST，也不加保护期。
+        DENY=clock
+        publish "$RESUMED" "$MAIN_PID $MAIN_TICKS $NOW" || return 1
+        return 1
     fi
     IDLE=$((NOW - LAST))
     DENY=recent
@@ -638,9 +635,8 @@ do_wake() {
         request_resume || true
     fi
     if [ -f "$ENABLED_FILE" ]; then
-        # 唤醒允许守护冷启动等待 40 × 50ms；不延长短时屏幕广播的等待。
-        start_daemon 40 && is_daemon_alive || return 1
-        kill -USR1 "$DAEMON_PID" 2>/dev/null || return 1
+        # 唤醒允许守护冷启动等待 40 × 50ms；仅确认存活，不发 USR1 触发首检。
+        start_daemon 40 && is_daemon_alive && kill -0 "$DAEMON_PID" 2>/dev/null || return 1
     elif [ "$mode" = scheduled ]; then
         return 1
     fi
@@ -814,6 +810,8 @@ do_daemon() {
     trap 'EXITING=1; interrupt_wait' TERM INT
     publish "$FREEZER_PID_FILE" "$$" || return 1
     log_msg START '闲置冻结守护已启动 | code=start | 巡检 10 分钟，息屏 5 分钟，亮屏 30 分钟'
+    # 启动后先等 10 分钟再首次巡检，不做首检。
+    wait_event "$CHECK_INTERVAL_SCREEN_ON"
     while [ "$EXITING" = 0 ]; do
         PENDING=0 KEEP_LOCK=0 NEXT=$CHECK_INTERVAL_SCREEN_ON
         if enter_control; then

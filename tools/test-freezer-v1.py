@@ -53,17 +53,29 @@ class FreezerProtocol(FreezerFixture):
         self.assertEqual(actions.count('release'), 1)
         self.assertLess(actions.index('-STOP 55555'), actions.index('storage'))
         self.assertLess(actions.index('storage'), actions.index('release'))
-        self.assertNotIn('wait 600', actions)
+        self.assertEqual(actions[0], 'wait 600')
+        self.assertEqual(actions.count('wait 600'), 1)
 
     def test_clock_rollback_rebases_idle_once(self):
         resumed = self.root / 'freezer.resumed'
         resumed.write_text(f'55555 991 {self.epoch + 3600}\n')
         self.run_shell(SCREEN_OFF='1')
         self.assertEqual(resumed.read_text(), f'55555 991 {self.epoch}\n')
-        self.assertIn('wait 300', self.events.read_text())
+        self.assertIn('wait 600', self.events.read_text())
         self.assert_running()
-        self.setup = self.setup.replace('echo 2000000000;', 'echo 2000000300;')
+        self.setup = self.setup.replace('echo 2000000000;', 'echo 2000000001;')
         self.assertIn('code=frozen', self.run_shell(SCREEN_OFF='1'))
+
+    def test_daemon_waits_ten_minutes_and_wake_has_no_grace(self):
+        resumed = self.root / 'freezer.resumed'
+        self.reset(age=4500)
+        resumed.write_text(f'55555 991 {self.epoch - 1}\n')
+        log = self.run_shell()
+        actions = self.events.read_text().splitlines()
+        self.assertEqual(actions[0], 'wait 600')
+        self.assertIn('code=frozen', log)
+        self.assertNotIn('wake_grace', log)
+        self.assertNotIn('闲置 1 秒', log)
 
     def test_invalid_snapshot_and_busy_agents_deny_even_if_whitelisted(self):
         (self.root / 'idle-freeze-whitelist.conf').write_text('name:node\n')
@@ -331,7 +343,8 @@ class FreezerProtocol(FreezerFixture):
         ''', CHECK_DAEMON_START='1')
         self.assertEqual(self.stdout, 'OK: wake\n')
         pid = (self.root / 'freezer.pid').read_text().strip()
-        self.assertIn(f'-USR1 {pid}', self.events.read_text().splitlines())
+        self.assertIn(f'-0 {pid}', self.events.read_text().splitlines())
+        self.assertNotIn(f'-USR1 {pid}', self.events.read_text().splitlines())
         self.assertFalse((self.root / 'freezer.state').exists())
         self.assertFalse((self.guard / 'children').exists())
 
@@ -359,7 +372,8 @@ class FreezerProtocol(FreezerFixture):
         actions = self.events.read_text().splitlines()
         self.assertEqual(actions.count('-CONT 55555'), 1)
         self.assertEqual(actions.count('-CONT 74001'), 1)
-        self.assertEqual(actions.count('-USR1 88888'), 1)
+        self.assertEqual(actions.count('-0 88888'), 1)
+        self.assertEqual(actions.count('-USR1 88888'), 0)
         self.assertEqual(actions.count('notify 1 解冻恢复'), 1)
         self.assertFalse((self.root / 'freezer.state').exists())
         self.assertFalse((self.guard / 'children').exists())
@@ -485,7 +499,7 @@ class FreezerProtocol(FreezerFixture):
         self.assert_running()
 
     def test_signal_sets_pending_and_suppresses_wait(self):
-        self.setup = self.setup.replace('wait_event() { record wait "$1"; EXITING=1; }', '')
+        self.setup = self.setup.replace('wait_event() { record wait "$1"; [ "${WAITED:-0}" = 1 ] && EXITING=1; WAITED=1; }', '')
         self.run_shell('PENDING=0; interrupt_wait; wait_event 600; [ "$PENDING" = 1 ]')
         self.assertEqual(self.events.read_text(), '')
 

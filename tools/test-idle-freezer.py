@@ -107,7 +107,7 @@ sleep() {
     cp "$GUARD/state" "$GUARD/reply"
     [ "$REPLY" != mismatch ] || sed -i 's/ ok / agent /' "$GUARD/state"
 }
-wait_event() { record wait "$1"; EXITING=1; }
+wait_event() { record wait "$1"; [ "${WAITED:-0}" = 1 ] && EXITING=1; WAITED=1; }
 '''
 
     def snapshot(self, *, pid=55555, ticks=991, rev=42, age=1900, stale=0, ready=1,
