@@ -157,12 +157,12 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         }
 
         void pause() {
-            setForeground(null, null);
+            setForeground(null);
         }
 
-        void setForeground(WebView next, View cachedRemoteSheet) {
+        void setForeground(WebView next) {
             if (foreground == next) return;
-            viewport.bind(next, cachedRemoteSheet);
+            viewport.cancel();
             WebView previous = foreground;
             foreground = next;
             if (previous != null) {
@@ -176,9 +176,13 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             }
         }
 
-        void switchSlot(WebView next, View cachedRemoteSheet) {
+        void switchSlot(WebView next) {
             // onCreate 重绑缓存时，等待 onResume 再唤醒选中的页面。
-            if (foreground != null) setForeground(next, cachedRemoteSheet);
+            if (foreground != null) setForeground(next);
+        }
+
+        void remoteShown(WebView remote, View sheet) {
+            if (remote != null && remote == foreground) viewport.bind(remote, sheet);
         }
 
         static void detach(WebView view, ViewGroup container, Context owner) {
@@ -1975,7 +1979,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         }
         // getActiveWebView() 也可能指向仍在后台保活的纯净版，经典版只管理自己的槽位。
         sCachedWebView = sIsRemoteActive ? sRemoteWebView : sLocalWebView;
-        sWebLifecycle.switchSlot(sCachedWebView, sIsRemoteActive && sRemoteWebLoaded ? sheetCard : null);
+        sWebLifecycle.switchSlot(sCachedWebView);
         if (sCachedWebView != null) {
             mountWebViewToContainer(sCachedWebView);
             sCachedWebView.bringToFront();
@@ -2056,6 +2060,8 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             ensureRemoteWebViewLoaded(activeRemoteUrl);
             mountWebViewToContainer(sRemoteWebView);
             updateWebViewSlotVisibility();
+            // 此时远端已挂载、显示并恢复运行，不依赖下一次 Activity.onResume。
+            if (sRemoteWebLoaded) sWebLifecycle.remoteShown(sRemoteWebView, sheetCard);
             com.deepseekharness.app.core.ConfigStore.RemoteDshEntry entry = cfg.getActiveRemoteDshEntry();
             String name = entry != null && entry.name != null && !entry.name.isEmpty() ? entry.name : "远端";
             ToastHelper.makeText(this, "已切换至「" + name + "」", Toast.LENGTH_SHORT).show();
@@ -3454,7 +3460,8 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                     forceReloadWithLatestToken();
                 }
             }
-            sWebLifecycle.setForeground(sCachedWebView, sIsRemoteActive && sRemoteWebLoaded ? sheetCard : null);
+            sWebLifecycle.setForeground(sCachedWebView);
+            if (sIsRemoteActive && sRemoteWebLoaded) sWebLifecycle.remoteShown(sRemoteWebView, sheetCard);
         }
     }
 

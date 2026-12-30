@@ -4,16 +4,19 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
+import android.webkit.WebView;
 
 /** 已加载的远端抽屉重新可见时，给复用的 WebView 一次真实的尺寸变化。仅在主线程使用。 */
 final class RemoteSheetViewport implements ViewTreeObserver.OnPreDrawListener,
         ViewTreeObserver.OnWindowFocusChangeListener, View.OnAttachStateChangeListener {
-    private View web;
+    private WebView web;
     private View sheet;
     private ViewGroup.MarginLayoutParams adjusted;
     private int originalMargin;
+    private long visualRequestId;
+    private boolean visualReady;
 
-    void bind(View web, View cachedRemoteSheet) {
+    void bind(WebView web, View cachedRemoteSheet) {
         cancel();
         if (web == null || cachedRemoteSheet == null) return;
         this.web = web;
@@ -48,7 +51,7 @@ final class RemoteSheetViewport implements ViewTreeObserver.OnPreDrawListener,
             cancel();
             return true;
         }
-        // 直接回前台与 GONE → VISIBLE 热切换都可能早于首帧。等实际入场结束，不猜动画时长。
+        // 本机切远端时窗口通常早已获焦，不能把窗口就绪当成网页渲染就绪。
         if (!web.hasWindowFocus() || sheet.getTranslationY() != 0f || web.isLayoutRequested()) {
             return true;
         }
@@ -60,6 +63,20 @@ final class RemoteSheetViewport implements ViewTreeObserver.OnPreDrawListener,
             cancel();
             return true;
         }
+        if (!visualReady) {
+            // 先让恢复后的远端按正常尺寸显示。等待 Chromium 的绘制信号，不反复监听每帧。
+            web.getViewTreeObserver().removeOnPreDrawListener(this);
+            web.postVisualStateCallback(++visualRequestId, new WebView.VisualStateCallback() {
+                @Override public void onComplete(long requestId) {
+                    // 切回本机、退后台或再次切入同一个 WebView 后，旧回调不再有效。
+                    if (web == null || requestId != visualRequestId) return;
+                    visualReady = true;
+                    web.getViewTreeObserver().addOnPreDrawListener(RemoteSheetViewport.this);
+                    web.invalidate();
+                }
+            });
+            return true;
+        }
         // 同尺寸 requestLayout 不触发 Chromium 视口更新。只缩短远端子视图约 1dp，
         // 不改抽屉档位、键盘占位、网页 DOM 或聊天记录的滚动位置。
         adjusted = lp;
@@ -69,8 +86,10 @@ final class RemoteSheetViewport implements ViewTreeObserver.OnPreDrawListener,
         return true;
     }
 
-    private void cancel() {
+    void cancel() {
         if (web == null) return;
+        visualRequestId++;
+        visualReady = false;
         web.removeOnAttachStateChangeListener(this);
         ViewTreeObserver observer = web.getViewTreeObserver();
         if (observer.isAlive()) {

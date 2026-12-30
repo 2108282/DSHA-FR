@@ -40,30 +40,40 @@ class NativeRemoteTests(unittest.TestCase):
             subprocess.run(["java", "-cp", temp, "JavaSyntaxTest", *map(str, edited + classes)], check=True)
 
     def test_cached_remote_viewport(self):
-        # Run the actual layout listener against a small Android view-tree double.
+        # Run the real slot lifecycle and layout listener against a view-tree / renderer double.
         with tempfile.TemporaryDirectory(prefix=".viewport-tests-", dir=ROOT) as temp:
             fixture = ROOT / "tools/java-tests/RemoteSheetViewportTest.java"
             viewport = Path(temp) / "RemoteSheetViewport.java"
             text = source("ui/RemoteSheetViewport.java")
             viewport.write_text("\n".join(line for line in text.splitlines()
-                                          if not line.startswith("import android.view.")), encoding="utf-8")
-            subprocess.run(["javac", "--release", "17", "-d", temp, str(viewport), str(fixture)], check=True)
+                                          if not line.startswith("import android.")), encoding="utf-8")
+            body = block(source("ui/QuickChatSheetActivity.java"), "static final class SheetWebLifecycle")
+            # Only the unrelated transport installation and Activity context cleanup need Android.
+            body = (body[:body.index("static void installTransport(")]
+                    + body[body.index("void syncPage("):body.index("static void detach(")])
+            lifecycle = Path(temp) / "SheetWebLifecycle.java"
+            lifecycle.write_text("package com.deepseekharness.app.ui;\nfinal class SheetWebLifecycle {"
+                                 + body + "}\n", encoding="utf-8")
+            subprocess.run(["javac", "--release", "17", "-d", temp, str(viewport), str(lifecycle),
+                            str(fixture)], check=True)
             subprocess.run(["java", "-ea", "-cp", temp,
                             "com.deepseekharness.app.ui.RemoteSheetViewportTest"], check=True)
 
     def test_viewport_wiring_in_both_sheets(self):
         for path in ("ui/QuickChatSheetActivity.java", "ui/PureQuickChatSheetActivity.java"):
             text = source(path)
-            for entry in ("protected void onResume()", "private void updateWebViewSlotVisibility()"):
-                self.assertIn("sIsRemoteActive && sRemoteWebLoaded ? sheetCard : null", block(text, entry))
+            shown = "sWebLifecycle.remoteShown(sRemoteWebView, sheetCard)"
+            button = block(text, "private void toggleDshConnectionTarget()")
+            self.assertLess(button.index("mountWebViewToContainer(sRemoteWebView)"),
+                            button.index("updateWebViewSlotVisibility()"))
+            self.assertLess(button.index("updateWebViewSlotVisibility()"), button.index(shown))
+            self.assertIn("sRemoteWebLoaded) " + shown, button)
+            switch = block(text, "private void updateWebViewSlotVisibility()")
+            self.assertLess(switch.index("sRemoteWebView.setVisibility("), switch.index("sWebLifecycle.switchSlot("))
+            resume = block(text, "protected void onResume()")
+            self.assertIn("if (sIsRemoteActive && sRemoteWebLoaded) " + shown, resume)
             for entry in ("protected void onPause()", "protected void onDestroy()"):
                 self.assertIn("sWebLifecycle.pause()", block(text, entry))
-        lifecycle = block(source("ui/QuickChatSheetActivity.java"), "static final class SheetWebLifecycle")
-        self.assertIn("setForeground(null, null)", block(lifecycle, "void pause()"))
-        self.assertIn("setForeground(next, cachedRemoteSheet)", block(lifecycle, "void switchSlot("))
-        activate = block(lifecycle, "void setForeground(")
-        self.assertLess(activate.index("if (foreground == next) return"),
-                        activate.index("viewport.bind(next, cachedRemoteSheet)"))
 
     def test_lan_token_generation_and_display_retired(self):
         manager = source("LanProxyService.java")

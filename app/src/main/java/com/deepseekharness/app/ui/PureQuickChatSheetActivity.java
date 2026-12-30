@@ -874,7 +874,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
         if (sRemoteWebView != null) {
             sRemoteWebView.setVisibility(sIsRemoteActive ? View.VISIBLE : View.GONE);
         }
-        sWebLifecycle.switchSlot(getActiveWebView(), sIsRemoteActive && sRemoteWebLoaded ? sheetCard : null);
+        sWebLifecycle.switchSlot(getActiveWebView());
         if (btnRefresh != null) {
             btnRefresh.setContentDescription(sIsRemoteActive
                     ? "刷新页面（长按重新连接远端 DSH）" : "刷新页面（长按重新获取本机 Token）");
@@ -1541,6 +1541,8 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
             ToastHelper.makeText(this, "已切回本机 DSH", Toast.LENGTH_SHORT).show();
         }
         updateWebViewSlotVisibility();
+        // 本机已在前台时，点按钮才真正显示远端；此后不会再有 Activity.onResume。
+        if (sIsRemoteActive && sRemoteWebLoaded) sWebLifecycle.remoteShown(sRemoteWebView, sheetCard);
     }
 
     private void triggerNewChat() {
@@ -1973,9 +1975,10 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
         if (isFinishing()) return;
         sCurrentInstance = this;
         HttpShellService.ensureStarted(this);
-        sWebLifecycle.setForeground(getActiveWebView(), sIsRemoteActive && sRemoteWebLoaded ? sheetCard : null);
+        sWebLifecycle.setForeground(getActiveWebView());
         // 首次启动与 onNewIntent 已执行入场动画，仅补上系统直接恢复已收起的抽屉。
         if (isDismissing) animateIn();
+        if (sIsRemoteActive && sRemoteWebLoaded) sWebLifecycle.remoteShown(sRemoteWebView, sheetCard);
     }
 
     @Override
