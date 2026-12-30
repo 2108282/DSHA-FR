@@ -39,6 +39,32 @@ class NativeRemoteTests(unittest.TestCase):
                 "ui/PureQuickChatSheetActivity.java", "ui/contract/LaunchPresenter.java", "util/Constants.java")]
             subprocess.run(["java", "-cp", temp, "JavaSyntaxTest", *map(str, edited + classes)], check=True)
 
+    def test_cached_remote_viewport(self):
+        # Run the actual layout listener against a small Android view-tree double.
+        with tempfile.TemporaryDirectory(prefix=".viewport-tests-", dir=ROOT) as temp:
+            fixture = ROOT / "tools/java-tests/RemoteSheetViewportTest.java"
+            viewport = Path(temp) / "RemoteSheetViewport.java"
+            text = source("ui/RemoteSheetViewport.java")
+            viewport.write_text("\n".join(line for line in text.splitlines()
+                                          if not line.startswith("import android.view.")), encoding="utf-8")
+            subprocess.run(["javac", "--release", "17", "-d", temp, str(viewport), str(fixture)], check=True)
+            subprocess.run(["java", "-ea", "-cp", temp,
+                            "com.deepseekharness.app.ui.RemoteSheetViewportTest"], check=True)
+
+    def test_viewport_wiring_in_both_sheets(self):
+        for path in ("ui/QuickChatSheetActivity.java", "ui/PureQuickChatSheetActivity.java"):
+            text = source(path)
+            for entry in ("protected void onResume()", "private void updateWebViewSlotVisibility()"):
+                self.assertIn("sIsRemoteActive && sRemoteWebLoaded ? sheetCard : null", block(text, entry))
+            for entry in ("protected void onPause()", "protected void onDestroy()"):
+                self.assertIn("sWebLifecycle.pause()", block(text, entry))
+        lifecycle = block(source("ui/QuickChatSheetActivity.java"), "static final class SheetWebLifecycle")
+        self.assertIn("setForeground(null, null)", block(lifecycle, "void pause()"))
+        self.assertIn("setForeground(next, cachedRemoteSheet)", block(lifecycle, "void switchSlot("))
+        activate = block(lifecycle, "void setForeground(")
+        self.assertLess(activate.index("if (foreground == next) return"),
+                        activate.index("viewport.bind(next, cachedRemoteSheet)"))
+
     def test_lan_token_generation_and_display_retired(self):
         manager = source("LanProxyService.java")
         for obsolete in ("getLanToken", "regenerateLanToken", "SecureRandom", ".lan_token", ".bridge_token",

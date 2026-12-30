@@ -811,7 +811,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
         String activeRemoteUrl = cfg.getActiveRemoteDshUrl();
         boolean hasActiveRemote = cfg.isAnyRemoteDshActive() && activeRemoteUrl != null && !activeRemoteUrl.isEmpty();
 
-        sWebLifecycle.setForeground(null);
+        sWebLifecycle.pause();
         sIsRemoteActive = false;
 
         if (sLocalWebView == null) {
@@ -874,7 +874,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
         if (sRemoteWebView != null) {
             sRemoteWebView.setVisibility(sIsRemoteActive ? View.VISIBLE : View.GONE);
         }
-        sWebLifecycle.switchSlot(getActiveWebView());
+        sWebLifecycle.switchSlot(getActiveWebView(), sIsRemoteActive && sRemoteWebLoaded ? sheetCard : null);
         if (btnRefresh != null) {
             btnRefresh.setContentDescription(sIsRemoteActive
                     ? "刷新页面（长按重新连接远端 DSH）" : "刷新页面（长按重新获取本机 Token）");
@@ -1973,14 +1973,14 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
         if (isFinishing()) return;
         sCurrentInstance = this;
         HttpShellService.ensureStarted(this);
-        sWebLifecycle.setForeground(getActiveWebView());
+        sWebLifecycle.setForeground(getActiveWebView(), sIsRemoteActive && sRemoteWebLoaded ? sheetCard : null);
         // 首次启动与 onNewIntent 已执行入场动画，仅补上系统直接恢复已收起的抽屉。
         if (isDismissing) animateIn();
     }
 
     @Override
     protected void onPause() {
-        if (sCurrentInstance == this) sWebLifecycle.setForeground(null);
+        if (sCurrentInstance == this) sWebLifecycle.pause();
         super.onPause();
     }
 
@@ -2082,7 +2082,7 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         if (sCurrentInstance == this) {
-            sWebLifecycle.setForeground(null);
+            sWebLifecycle.pause();
             sCurrentInstance = null;
         }
         QuickChatSheetActivity.SheetWebLifecycle.detach(sLocalWebView, webContainer, this);

@@ -139,6 +139,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                 + "window.dispatchEvent(new Event('dsha:foreground'));}";
 
         private WebView foreground;
+        private final RemoteSheetViewport viewport = new RemoteSheetViewport();
 
         static void installTransport(WebView view, HarnessController controller) {
             if (!androidx.webkit.WebViewFeature.isFeatureSupported(
@@ -155,8 +156,13 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             view.evaluateJavascript(view == foreground ? FOREGROUND : BACKGROUND, null);
         }
 
-        void setForeground(WebView next) {
+        void pause() {
+            setForeground(null, null);
+        }
+
+        void setForeground(WebView next, View cachedRemoteSheet) {
             if (foreground == next) return;
+            viewport.bind(next, cachedRemoteSheet);
             WebView previous = foreground;
             foreground = next;
             if (previous != null) {
@@ -170,9 +176,9 @@ public class QuickChatSheetActivity extends AppCompatActivity {
             }
         }
 
-        void switchSlot(WebView next) {
+        void switchSlot(WebView next, View cachedRemoteSheet) {
             // onCreate 重绑缓存时，等待 onResume 再唤醒选中的页面。
-            if (foreground != null) setForeground(next);
+            if (foreground != null) setForeground(next, cachedRemoteSheet);
         }
 
         static void detach(WebView view, ViewGroup container, Context owner) {
@@ -1969,7 +1975,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
         }
         // getActiveWebView() 也可能指向仍在后台保活的纯净版，经典版只管理自己的槽位。
         sCachedWebView = sIsRemoteActive ? sRemoteWebView : sLocalWebView;
-        sWebLifecycle.switchSlot(sCachedWebView);
+        sWebLifecycle.switchSlot(sCachedWebView, sIsRemoteActive && sRemoteWebLoaded ? sheetCard : null);
         if (sCachedWebView != null) {
             mountWebViewToContainer(sCachedWebView);
             sCachedWebView.bringToFront();
@@ -2170,7 +2176,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
 
         // 核心规范：无论远端是否配置生效，打开 Quick 抽屉时始终默认进入本机端！
         // 远端连接完全由用户在抽屉内主动点击顶栏切换按钮时按需切入
-        sWebLifecycle.setForeground(null);
+        sWebLifecycle.pause();
         sIsRemoteActive = false;
 
         // 1. 本机槽位
@@ -3448,7 +3454,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
                     forceReloadWithLatestToken();
                 }
             }
-            sWebLifecycle.setForeground(sCachedWebView);
+            sWebLifecycle.setForeground(sCachedWebView, sIsRemoteActive && sRemoteWebLoaded ? sheetCard : null);
         }
     }
 
@@ -4739,7 +4745,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
-        if (sCurrentInstance == this) sWebLifecycle.setForeground(null);
+        if (sCurrentInstance == this) sWebLifecycle.pause();
         super.onPause();
     }
 
@@ -5200,7 +5206,7 @@ public class QuickChatSheetActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         if (sCurrentInstance == this) {
-            sWebLifecycle.setForeground(null);
+            sWebLifecycle.pause();
             sCurrentInstance = null;
         }
         
