@@ -149,19 +149,32 @@ else
     ui_print "- 已跳过底包覆盖，当前用户数据、已装软件包与配置已完整保留！"
 fi
 
-# ZIP 解压器可能清除 setgid/sticky 等特殊位，按构建时生成的清单恢复。
+# ZIP 不保留属主，也可能清除 setgid/sticky。先恢复旧内置插件属主，再还原权限位。
 apply_full_overlay_metadata() {
-    local manifest="$1" overlay="$2" mode rel tab
+    local manifest="$1" overlay="$2" mode rel tab plugin parent
     tab=$(printf '\t')
     while IFS="$tab" read -r mode rel; do
-        case "$mode" in
-            [0-7][0-7][0-7][0-7]) ;;
-            *) return 1 ;;
-        esac
         case "$rel" in
             ''|/*|..|../*|*/../*|*/..) return 1 ;;
         esac
         [ ! -L "$overlay/$rel" ] && [ -e "$overlay/$rel" ] || return 1
+        case "$mode" in
+            [0-7][0-7][0-7][0-7]) ;;
+            0644:1001:1001|0755:1001:1001)
+                case "$rel" in root/dsha-*|root/dsh-*) ;; *) return 1 ;; esac
+                parent="$rel"
+                while [ "${parent%/*}" != "$parent" ]; do
+                    parent=${parent%/*}
+                    [ ! -L "$overlay/$parent" ] || return 1
+                done
+                plugin=${rel#root/}
+                [ ! -L "$overlay/root/${plugin%%/*}/package.json" ] || return 1
+                [ -f "$overlay/root/${plugin%%/*}/package.json" ] || return 1
+                chown 1001:1001 "$overlay/$rel" || return 1
+                mode=${mode%%:*}
+                ;;
+            *) return 1 ;;
+        esac
         chmod "$mode" "$overlay/$rel" || return 1
     done < "$manifest"
 }
@@ -177,7 +190,7 @@ if unzip -l "$ZIPFILE" 2>/dev/null | grep -q "rootfs-overlay/"; then
             || abort "❌ 增量资产缺少权限清单，已取消层叠。"
         apply_full_overlay_metadata "$TMP_OVERLAY/rootfs-overlay-metadata.txt" "$TMP_OVERLAY/rootfs-overlay" \
             || abort "❌ 增量资产权限恢复失败，已取消层叠。"
-        cp -af "$TMP_OVERLAY/rootfs-overlay/." "$ROOTFS_DIR/"
+        cp -af "$TMP_OVERLAY/rootfs-overlay/." "$ROOTFS_DIR/" || abort "❌ 增量资产层叠失败。"
     fi
     rm -rf "$TMP_OVERLAY" 2>/dev/null || true
 fi

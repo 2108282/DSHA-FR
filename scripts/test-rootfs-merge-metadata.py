@@ -3,6 +3,7 @@
 import io
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -74,6 +75,50 @@ class MergeMetadataTest(unittest.TestCase):
                     align(base, overlay, metadata)
                     self.assertEqual("2750\tspace name\n0755\t.\n", metadata.read_text())
                     self.assertEqual(0o2750, (overlay / "space name").stat().st_mode & 0o7777)
+
+    def test_outer_plugin_owner_roundtrip(self):
+        align = runpy.run_path(str(REPO / 'tools/align-full-overlay-metadata.py'))['main']
+        source = (REPO / 'magisk-module/customize.sh').read_text()
+        helper = re.search(r'^apply_full_overlay_metadata\(\) \{.*?^\}', source, re.M | re.S).group()
+        with tempfile.TemporaryDirectory(prefix='dsha-owner-') as tmp:
+            root = Path(tmp)
+            overlay = root / 'overlay'
+            plugin = overlay / 'root/dsha-example'
+            plugin.mkdir(parents=True)
+            (plugin / 'package.json').write_text('{}')
+            (plugin / 'new.js').write_text('')
+            base, metadata = root / 'base.tar.gz', root / 'metadata.txt'
+            with tarfile.open(base, 'w:gz') as archive:
+                for name, mode, kind in [('root/dsha-example', 0o755, tarfile.DIRTYPE),
+                                         ('root/dsha-example/package.json', 0o644, tarfile.REGTYPE)]:
+                    member = tarfile.TarInfo(name)
+                    member.type, member.uid, member.gid, member.mode = kind, 1001, 1001, mode
+                    archive.addfile(member)
+            align(base, overlay, metadata)
+            lines = metadata.read_text().splitlines()
+            self.assertIn('0644:1001:1001\troot/dsha-example/package.json', lines)
+            self.assertIn('0755:1001:1001\troot/dsha-example', lines)
+            self.assertFalse(any(':' in line for line in lines if line.endswith('/new.js')))
+            with self.assertRaisesRegex(ValueError, 'cannot preserve non-root owner'):
+                align(base, overlay)
+
+            # CI 无需 root；记录隔离安装器请求的精确属主和路径，不在宿主修改权限。
+            def apply():
+                script = 'chown() { printf "%s %s\\n" "$1" "$2"; }\n' + helper
+                return subprocess.run(['sh', '-c', script + '\napply_full_overlay_metadata "$1" "$2"',
+                                       'fixture', str(metadata), str(overlay)], capture_output=True, text=True)
+            result = apply()
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual([f'1001:1001 {plugin}/package.json', f'1001:1001 {plugin}'], result.stdout.splitlines())
+            (plugin / 'link').symlink_to(root, target_is_directory=True)
+            (root / 'outside').touch()
+            for row in ('0644:1001:1001\troot', '0644:1001:1001\troot/dsha-example/..',
+                        '0644:1001:1001\troot/dsha-example/link/outside',
+                        '0644:1001:102\troot/dsha-example', '4755:1001:1001\troot/dsha-example'):
+                metadata.write_text(row + '\n')
+                result = apply()
+                self.assertNotEqual(0, result.returncode, row)
+                self.assertEqual('', result.stdout)
 
     def test_reverse_sorted_hardlink_chain_and_entry_types(self):
         pack = runpy.run_path(str(REPO / "tools/pack-rootfs-preserve-metadata.py"))["main"]
