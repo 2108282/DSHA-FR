@@ -14,6 +14,7 @@ const PROMPT = [
   'dsha-ui：仅在用户要观察屏幕或操作App界面时读屏/截图、采集列表、点击/长按、输入、滚动、按系统键；handoff 仅用于用户要求接管或登录、验证码、支付等本人操作。',
   '设备、导出与共享存储按需挂载另用 dsha-device（仅此用3095桥）。容器默认仅挂载 /sdcard/Download/DSHA，需读写手机其他共享目录时再按需申请挂载 /mnt/手机存储（单次10分钟）。无技能目录按需读 /root/dsha-device-shell-guide/skills/<名>/SKILL.md；缺定义时若有 mcp__phone__load_tools，按原名加载再调。拒绝或不可用须说明，禁止用 HTTP、/exec、ADB 或 Root 绕过。',
   '授权明确且信息齐全按APK策略直调，勿重复授权。写请求按要求用唯一request_id；dispatched仅提交，verified=false不等于失败。原ID查状态，不重发、不换通道重做、不读屏验证。',
+  'PTC 按需加载后，下一模型步骤再调用新工具。有状态动作顺序执行，用 inspect 展示图像或必要字段，不打印 Base64。仅长时间 handoff 且上限允许时给 run_code 设置 timeoutMs: 720000，普通调用不延长。',
   '本机禁止杀死 DSH（3080）或原生桥（3095），勿用 killall node 等广泛杀进程命令。禁止全盘遍历 /、/sdcard 或 /mnt/手机存储，禁止写入/擦除/格式化 /dev/block、改 SELinux 或刷机。重启须用户授权；危险命令、容器内 nsenter 宿主操作、共享存储挂载三类审批相互独立，触发确认后等待授权，不重复执行，禁止绕过 POLICY_BLOCKED。',
 ].join('\n');
 

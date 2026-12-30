@@ -1150,6 +1150,43 @@ if [ ! -f "$RUN_DIR/phone_control_disabled" ] && [ ! -f "$RUN_DIR/phone_tools_ea
 fi
 chmod 644 "$ROOTFS/opt/dsh-app/phone/phone.patch.yml" 2>/dev/null || true
 
+# PTC 长等待兼容：只在当前 profile 的 ptc-runtime 没有用户自定义 config 时提高上限。
+# 普通 run_code 默认仍为 120 秒；720 秒只是允许需要手机接管的调用显式申请更长预算。
+PTC_PATCH_FILE="/opt/dsh-app/phone/ptc-runtime.patch.yml"
+if [ ! -f "$RUN_DIR/phone_control_disabled" ] &&
+    timeout 4 chroot "$ROOTFS" /usr/bin/env -i HOME=/root PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node -e '
+        const a = "/usr/local/lib/node_modules/@deepseek-ai/dsh/package.json"
+        const r = require("node:module").createRequire(a)
+        const b = r("@deepseek-ai/dsh-app-boot")
+        const n = "@deepseek-ai/dsh-ptc-runtime-node"
+        const h = "/root/.dsh", d = h + "/profiles/web", k = "dsha"
+        const manifest = b.readProfileManifest(k, d)
+        const layers = manifest.dsh.profile.bundles.flatMap(id => {
+            const p = b.resolveBundleDir(k, id, a, d)
+            return b.bundlePatchPaths(p, b.readProfileManifest(k, p).dsh.bundle)
+                .flatMap(file => b.loadOverlayPatches(k, file))
+        })
+        for (const p of [d, h]) layers.push(b.loadOptionalPatches(k, p + "/cordis.patch.yml") ?? [])
+        const rows = b.composeEntries(layers).filter(x => x.id === "ptc-runtime")
+        if (rows.length !== 1 || rows[0].name !== n || rows[0].disabled || rows[0].config != null) process.exit(1)
+        const C = r(n).default.Config
+        const old = C({}), next = C({ maxTimeoutMs: 720000 })
+        if (old.timeoutMs !== 120000 || old.maxTimeoutMs !== 600000 ||
+            next.timeoutMs !== 120000 || next.maxTimeoutMs !== 720000) process.exit(1)
+    ' >/dev/null 2>&1; then
+    # 按 ID 更新现有行；insert 会重复注册运行时。仅在本次写入成功时传给 DSH。
+    if cat << 'PTC_PATCH_EOF' > "$ROOTFS$PTC_PATCH_FILE"
+- id: ptc-runtime
+  name: '@deepseek-ai/dsh-ptc-runtime-node'
+  config:
+    maxTimeoutMs: 720000
+PTC_PATCH_EOF
+    then
+        chmod 644 "$ROOTFS$PTC_PATCH_FILE" 2>/dev/null || true
+        PATCH_ARG="$PATCH_ARG --patch $PTC_PATCH_FILE"
+    fi
+fi
+
 if [ -f "/data/data/com.dsha.fr/files/phone/bridge.json" ] && [ ! -f "$RUN_DIR/phone_control_disabled" ]; then
     cp -f "/data/data/com.dsha.fr/files/phone/bridge.json" "$ROOTFS/var/lib/dsh-app/phone/bridge.json" 2>/dev/null || true
     chmod 600 "$ROOTFS/var/lib/dsh-app/phone/bridge.json" 2>/dev/null || true

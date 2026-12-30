@@ -33,6 +33,12 @@ test('phone skills describe the native tools, intent kinds and UI tools separate
   assert.deepEqual(entries(read('dsha-ui')), [
     'collect', 'handoff', 'key', 'screen', 'scroll', 'tap', 'tap_xy', 'type',
   ]);
+  for (const file of ['lib/index.js', 'skills/dsha-phone/SKILL.md', 'skills/dsha-ui/SKILL.md']) {
+    const path = join('rootfs-overlay/root/dsha-device-shell-guide', file);
+    assert.equal(readFileSync(join(repo, path), 'utf8'), readFileSync(join(repo, 'lite-update', path), 'utf8'));
+  }
+  assert.match(native, /下一模型步骤/);
+  assert.match(read('dsha-ui'), /外层 `run_code` 设置 `timeoutMs: 720000`/);
 });
 
 function fixture(t) {
@@ -72,6 +78,73 @@ test('old pass-through schemas, unavailable clients and opt-outs keep the origin
     rmSync(join(root, flag));
   }
 });
+
+function ptcBlock(text) {
+  const from = text.indexOf('PTC_PATCH_FILE=');
+  const to = text.indexOf('if [ -f "/data/data/com.dsha.fr/files/phone/bridge.json"', from);
+  assert.ok(from >= 0 && to > from);
+  return text.slice(from, to);
+}
+
+test('PTC long-wait patch targets the existing row and is mirrored in the module script', () => {
+  const block = ptcBlock(startup);
+  assert.equal(block, ptcBlock(readFileSync(join(repo, 'magisk-module/scripts/start.sh'), 'utf8')));
+  assert.match(block, /^- id: ptc-runtime$/m);
+  assert.doesNotMatch(block, /^- insert:/m);
+  assert.match(block, /maxTimeoutMs: 720000/);
+  assert.match(block, /old\.maxTimeoutMs !== 600000/);
+  assert.match(block, /timeoutMs !== 120000/);
+});
+
+test('official DSH: PTC probe preserves custom settings and configures exactly one runtime',
+  { skip: !process.env.DSH_INSTALL_DIR && 'set DSH_INSTALL_DIR to test the installed DSH' }, t => {
+    const root = fixture(t);
+    const home = join(root, 'root/.dsh');
+    const profile = join(home, 'profiles/web');
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(profile, 'package.json'), JSON.stringify({ dsh: { profile: { bundles: [] } } }));
+    const anchor = resolve(process.env.DSH_INSTALL_DIR, 'package.json');
+    const runtime = createRequire(anchor);
+    const boot = runtime('@deepseek-ai/dsh-app-boot');
+    const name = '@deepseek-ai/dsh-ptc-runtime-node';
+    const row = { id: 'ptc-runtime', name };
+    const base = [{ insert: [row] }];
+    const file = join(profile, 'cordis.patch.yml');
+    writeFileSync(file, JSON.stringify(base));
+    // Only the generated PTC fragment runs. Never chroot, mutate a real profile, or launch DSH.
+    const body = ptcBlock(startup).replace('chroot "$ROOTFS" /usr/bin/env', '/usr/bin/env')
+      .replace('/usr/local/bin/node -e', '"$NODE" -e')
+      .replace('"/usr/local/lib/node_modules/@deepseek-ai/dsh/package.json"', JSON.stringify(anchor))
+      .replace('"/root/.dsh"', JSON.stringify(home));
+    assert.ok(!body.includes('chroot ') && body.includes(JSON.stringify(home)));
+    const renderArgs = () => execFileSync('/bin/sh', ['-eu', '-s'], {
+      input: body + '\nprintf "%s" "$PATCH_ARG"\n', encoding: 'utf8', timeout: 8000,
+      env: { ROOTFS: root, RUN_DIR: root, NODE: process.execPath, PATH: '/usr/bin:/bin', PATCH_ARG: 'original' },
+    });
+    const patch = '/opt/dsh-app/phone/ptc-runtime.patch.yml';
+    assert.equal(renderArgs(), `original --patch ${patch}`);
+    const overlay = boot.loadOverlayPatches('test', join(root, patch));
+    const rows = boot.composeEntries([base, overlay]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].name, name);
+    const config = runtime(name).default.Config(rows[0].config);
+    assert.equal(config.timeoutMs, 120000);
+    assert.equal(config.maxTimeoutMs, 720000);
+    // A previous successful run must not make a stale patch active on fallback.
+    for (const entries of [[], [row, row], [{ ...row, disabled: true }], [{ ...row, config: { timeoutMs: 90000 } }]]) {
+      writeFileSync(file, JSON.stringify([{ insert: entries }]));
+      assert.equal(renderArgs(), 'original');
+    }
+    writeFileSync(file, JSON.stringify(base));
+    const override = join(home, 'cordis.patch.yml');
+    writeFileSync(override, JSON.stringify([{ id: row.id, config: { maxTimeoutMs: 900000 } }]));
+    assert.equal(renderArgs(), 'original');
+    writeFileSync(override, 'invalid: [');
+    assert.equal(renderArgs(), 'original');
+    writeFileSync(override, '[]');
+    writeFileSync(join(root, 'phone_control_disabled'), '');
+    assert.equal(renderArgs(), 'original');
+  });
 
 const mockServer = `
   require('node:readline').createInterface({input:process.stdin}).on('line', line => {
