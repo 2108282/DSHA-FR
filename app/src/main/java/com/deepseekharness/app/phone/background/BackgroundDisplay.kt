@@ -77,7 +77,10 @@ class BackgroundDisplay(
         return snapshot(response, markNew = false)
     }
 
-    override fun collect(screenId: String, listElementId: Int, maxPages: Int, until: String?): CollectResult {
+    override fun collect(
+        screenId: String, listElementId: Int, maxPages: Int, until: String?,
+        requestCancelled: () -> Boolean,
+    ): CollectResult {
         if (!isCurrent(screenId)) return CollectResult(emptyList(), 0, "staleSnapshot：请重新读屏", null)
         var list = lastElements.getOrNull(listElementId - 1)
             ?: return CollectResult(emptyList(), 0, "elementMissing", null)
@@ -90,6 +93,7 @@ class BackgroundDisplay(
         val indexedRows = LinkedHashMap<Int, String>()
         var previousPage = emptyList<String>()
         // Re-observe the selected container; cached labels alone are not a live read.
+        if (requestCancelled()) return CollectResult(emptyList(), 0, "cancelled", null)
         val initial = observe(false, false)
         val refreshed = lastElements.singleOrNull { it.containerIdentity == container }
             ?: return CollectResult(emptyList(), 0, "listChanged", initial)
@@ -100,6 +104,7 @@ class BackgroundDisplay(
         var last: ScreenSnapshot? = initial
         val deadline = android.os.SystemClock.uptimeMillis() + 90_000
         while (pages < maxPages.coerceIn(1, 30)) {
+            if (requestCancelled()) { stop = "cancelled"; break }
             if (Thread.currentThread().isInterrupted || android.os.SystemClock.uptimeMillis() > deadline) {
                 stop = "cancelledOrTimeout：部分结果"; break
             }
@@ -125,6 +130,7 @@ class BackgroundDisplay(
             if (rows.sumOf { it.length } >= 16_000) { stop = "outputLimit：部分结果"; break }
             if (list.atListEnd) { complete = startsAtTop && list.rowCount > 0 && list.rowCount <= indexedRows.size && (0 until list.rowCount).all { it in indexedRows }; stop = if (complete) "listEnd：集合行数与末行已核对" else "listEnd：缺少全量行索引证明，部分结果"; break }
             if (pages >= maxPages.coerceIn(1, 30)) break
+            if (requestCancelled()) { stop = "cancelled"; break }
             val result = perform(PhoneAction.Scroll(lastScreenId!!, list.id, PhoneAction.Direction.DOWN))
             last = result.screen
             if (!result.ok) { stop = "scrollFailed：${result.message}；部分结果"; break }

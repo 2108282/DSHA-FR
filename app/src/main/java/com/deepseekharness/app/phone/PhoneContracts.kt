@@ -142,7 +142,11 @@ interface PhoneDriver {
     /** Invalidate observations when a person takes control; implementations must clear cached targets. */
     fun invalidate() = Unit
 
-    fun collect(screenId: String, listElementId: Int, maxPages: Int, until: String?): CollectResult
+    /** Check the current request before each page and again before issuing a scroll. */
+    fun collect(
+        screenId: String, listElementId: Int, maxPages: Int, until: String?,
+        requestCancelled: () -> Boolean = { false },
+    ): CollectResult
 
     /**
      * Resolves an element of a recent snapshot for the safety rules. Null when the

@@ -23,11 +23,73 @@ class PhoneNativeFlowTest : PhoneEnv, SystemApi, UserGate {
     private var handoffs = 0
     private var writes = 0
     private var interruptedDispatch = false
+    private var afterIntent: (() -> Unit)? = null
+    private var testDriver: PhoneDriver? = null
     private val timer = mapOf("kind" to "timer", "request_id" to "clock-1", "seconds" to 300)
     private fun invoke(args: Map<String, Any?>) = core.call("intent", args)
     private fun query(id: String) = invoke(mapOf("kind" to "operation_status", "request_id" to id))
 
     @After fun closeWorker() = core.worker.shutdown()
+
+    @Test fun cancellationAfterDispatchKeepsTheActionLogAndDeduplicationReceipt() {
+        val server = McpServer(PhoneToolCatalog.listJson(), core::call)
+        val pending = PhoneBridge.PendingCalls()
+        val call = server.dispatch(
+            """{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"intent","arguments":${Json.write(timer)}}}"""
+        ) as McpServer.Dispatch.Call
+        assertTrue(pending.register(call))
+        afterIntent = { pending.cancel(call.id) }
+        call.run()
+        assertFalse(pending.complete(call))
+        assertEquals(1, core.log.entries().size)
+        assertEquals("intent", core.log.last()?.tool)
+        assertEquals("dispatched", core.log.last()?.decision)
+        assertEquals("dispatched", query("clock-1").structured!!["status"])
+        // Reuse the decoded MCP arguments: the ledger distinguishes JSON Longs from Kotlin Ints.
+        assertEquals(true, invoke(call.args).structured!!["deduplicated"])
+        assertEquals(1, writes)
+    }
+
+    @Test fun cancelledBeforeExecutionDoesNotLogAUserStop() {
+        val token = PhoneCancellation().apply { cancel() }
+        assertTrue(core.call("intent", timer, token).isError)
+        assertTrue(core.log.entries().isEmpty())
+        assertFalse(core.tasks.isStopped())
+        assertEquals(0, writes)
+    }
+
+    @Test fun bothScreenRoutesPassLiveCancellationToTheCollector() {
+        for (route in listOf(PhoneScreen.MAIN, PhoneScreen.BACKGROUND)) {
+            val token = PhoneCancellation()
+            var scrolls = 0
+            testDriver = object : PhoneDriver {
+                override val screen = route
+                override fun availability() = Availability(true)
+                override fun isCurrent(screenId: String) = true
+                override fun foregroundPackage() = "fixture"
+                override fun observe(detail: Boolean, image: Boolean) = error("unexpected observation")
+                override fun target(screenId: String, elementId: Int) = null
+                override fun perform(action: PhoneAction) = error("unexpected action")
+                override fun open(packageName: String) = error("unexpected launch")
+                override fun collect(
+                    screenId: String, listElementId: Int, maxPages: Int, until: String?,
+                    requestCancelled: () -> Boolean,
+                ): CollectResult {
+                    repeat(maxPages) {
+                        if (requestCancelled()) return CollectResult(emptyList(), it, "cancelled", null)
+                        scrolls++
+                        token.cancel() // Cancellation arrives while the first scroll is in flight.
+                    }
+                    error("collector never saw cancellation")
+                }
+            }
+            val args = mapOf("screen" to "${route.prefix}1", "list" to 1, "max_pages" to 3)
+            assertTrue(core.call("collect", args, token).isError)
+            assertEquals(1, scrolls)
+            assertEquals("cancelled", core.log.last()?.decision)
+            assertFalse(core.tasks.isStopped())
+        }
+    }
 
     @Test fun mcpTextAndStructuredReceiptsAgreeForAndroidSimSelection() {
         val server = McpServer(PhoneToolCatalog.listJson(), core::call)
@@ -142,7 +204,7 @@ class PhoneNativeFlowTest : PhoneEnv, SystemApi, UserGate {
     override fun isLocked() = locked
     override fun system() = this
     override fun gate() = this
-    override fun driver(screen: PhoneScreen): PhoneDriver? = null
+    override fun driver(screen: PhoneScreen): PhoneDriver? = testDriver?.takeIf { it.screen == screen }
     override fun a11yState() = A11yState.DISABLED
     override fun backgroundUnavailable() = "unused"
     override fun zone() = ZoneOffset.UTC
@@ -162,7 +224,9 @@ class PhoneNativeFlowTest : PhoneEnv, SystemApi, UserGate {
     override fun intent(spec: IntentSpec, shareTo: AppEntry?): SysResult {
         writes++
         if (interruptedDispatch) error("missing response")
-        return intentReceipt(spec.requestDescription(), "clock", "时钟", false) { error("unexpected notification") }
+        val receipt = intentReceipt(spec.requestDescription(), "clock", "时钟", false) { error("unexpected notification") }
+        afterIntent?.invoke()
+        return receipt
     }
     override fun task(tool: String, args: Map<String, Any?>, authorize: () -> Boolean, canWrite: () -> Boolean): Map<String, Any?> {
         val id = args["request_id"] as String

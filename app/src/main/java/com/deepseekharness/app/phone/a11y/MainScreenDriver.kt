@@ -252,13 +252,17 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         }
     }
 
-    override fun collect(screenId: String, listElementId: Int, maxPages: Int, until: String?): CollectResult {
+    override fun collect(
+        screenId: String, listElementId: Int, maxPages: Int, until: String?,
+        requestCancelled: () -> Boolean,
+    ): CollectResult {
         if (Looper.myLooper() == Looper.getMainLooper()) return CollectResult(emptyList(), 0, "unconfirmed", null)
         withUiOperation {
+            if (requestCancelled()) return CollectResult(emptyList(), 0, "cancelled", null)
             availability().let { if (!it.ok) return CollectResult(emptyList(), 0, "unavailable", null) }
             val snap = latest
             if (snap == null || !isCurrent(screenId)) {
-                return CollectResult(emptyList(), 0, "staleSnapshot", observeQuiet())
+                return CollectResult(emptyList(), 0, "staleSnapshot", if (requestCancelled()) null else observeQuiet())
             }
             if (snap.ownApp && !lifted.ownApp) return CollectResult(emptyList(), 0, "denied", null)
             var el = snap.screen.element(listElementId)
@@ -270,6 +274,7 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
             val pages = maxPages.coerceIn(1, 30)
             val wanted = until?.trim()?.takeIf { it.isNotEmpty() }
             val gen = snap.generation
+            val stopped = { requestCancelled() || cancelled(gen) }
             val deadline = SystemClock.uptimeMillis() + COLLECT_MS
             val items = CollectedItems()
             var stop = "unconfirmed"
@@ -280,7 +285,7 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
             val direction = if (el.horizontal) PhoneAction.Direction.RIGHT else PhoneAction.Direction.DOWN
             var lastBounds = el.bounds
             while (true) {
-                if (cancelled(gen)) { stop = "cancelled"; break }
+                if (stopped()) { stop = "cancelled"; break }
                 if (overlay.paused) { stop = "paused"; break }
                 if (SystemClock.uptimeMillis() > deadline) { stop = "timeout"; truncated = true; break }
                 val cap = capture()
@@ -308,16 +313,16 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
                     MainRepair.collectStop(misses, null, atEnd)?.let { stop = it }
                     if (stop == "end" || misses >= 2) break
                     if (read >= pages) { stop = "pageLimit"; truncated = true; break }
-                    if (cancelled(gen)) { stop = "cancelled"; break }
                     if (overlay.paused) { stop = "paused"; break }
                     val before = clock.count
+                    if (stopped()) { stop = "cancelled"; break }
                     val out = actuator.scroll(node, el.scroll, el.horizontal, list.bounds, cap.screen, direction)
                     if (!out.accepted) { stop = "unconfirmed"; break }
-                    clock.settle(before, 1_200, 350, 3_000) { cancelled(gen) }
-                    if (misses > 0) clock.pause(800) { cancelled(gen) }
+                    clock.settle(before, 1_200, 350, 3_000, stopped)
+                    if (misses > 0) clock.pause(800, stopped)
                 } finally { cap.recycle() }
             }
-            return CollectResult(items.list(), read, stop, if (!cancelled(gen)) observeQuiet(gen) else null,
+            return CollectResult(items.list(), read, stop, if (!stopped()) observeQuiet(gen) else null,
                 complete = stop == "end" && startedAtBeginning && !truncated,
                 truncated = truncated || (stop == "end" && !startedAtBeginning))
         }

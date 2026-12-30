@@ -12,7 +12,7 @@ class ToolOutput(
 /**
  * The MCP side of the bridge: newline-delimited JSON-RPC 2.0 as MCP's stdio transport speaks it
  * (the guest relay forwards the bytes unchanged). Serves `initialize`, `ping`, `tools/list` and
- * `tools/call`; notifications and responses are ignored; anything else is "method not found"
+ * `tools/call` and cancellation; other notifications and responses are ignored; anything else is "method not found"
  * (that is also how DSH 0.2.1's `server/discover` probe falls back to `initialize`).
  *
  * [dispatch] answers cheap methods immediately and hands tool calls back as a [Dispatch.Call], so
@@ -20,19 +20,33 @@ class ToolOutput(
  */
 class McpServer(
     private val tools: List<Map<String, Any?>>,
-    private val call: (name: String, args: Map<String, Any?>) -> ToolOutput,
+    private val call: (name: String, args: Map<String, Any?>, cancellation: PhoneCancellation) -> ToolOutput,
     private val serverVersion: String = "1",
 ) {
+    constructor(
+        tools: List<Map<String, Any?>>,
+        call: (name: String, args: Map<String, Any?>) -> ToolOutput,
+        serverVersion: String = "1",
+    ) : this(tools, { name, args, _ -> call(name, args) }, serverVersion)
+
     sealed interface Dispatch {
         /** Nothing to send (notification, response, blank line). */
         object None : Dispatch
 
         class Reply(val line: String) : Dispatch
 
-        class Call(val id: Any?, val name: String, val args: Map<String, Any?>, private val server: McpServer) : Dispatch {
+        class Call(
+            val id: Any,
+            val name: String,
+            val args: Map<String, Any?>,
+            val cancellation: PhoneCancellation,
+            private val server: McpServer,
+        ) : Dispatch {
             /** Runs the tool (blocking) and returns the response line. */
-            fun run(): String = server.runCall(id, name, args)
+            fun run(): String = server.runCall(id, name, args, cancellation)
         }
+
+        class Cancel(val requestId: Any) : Dispatch
     }
 
     /** Synchronous convenience: dispatch and run any tool call inline. */
@@ -40,6 +54,7 @@ class McpServer(
         Dispatch.None -> null
         is Dispatch.Reply -> d.line
         is Dispatch.Call -> d.run()
+        is Dispatch.Cancel -> null
     }
 
     fun dispatch(line: String): Dispatch {
@@ -61,18 +76,25 @@ class McpServer(
                 Dispatch.None
             }
         }
-        if (!hasId) return Dispatch.None // notifications/initialized, notifications/cancelled, …
         val params = msg["params"] as? Map<*, *> ?: emptyMap<String, Any?>()
+        if (method == "notifications/cancelled" || method == "$/cancelRequest") {
+            if (hasId) return Dispatch.None
+            val requestId = params[if (method == "notifications/cancelled") "requestId" else "id"]
+            return if (requestId is String || requestId is Long) Dispatch.Cancel(requestId) else Dispatch.None
+        }
+        if (!hasId) return Dispatch.None // notifications/initialized and other notifications
         return when (method) {
             "initialize" -> Dispatch.Reply(result(id, initializeResult(params["protocolVersion"] as? String)))
             "ping" -> Dispatch.Reply(result(id, emptyMap<String, Any?>()))
             "tools/list" -> Dispatch.Reply(result(id, mapOf("tools" to tools)))
             "tools/call" -> {
+                // Json parses integer ids as Long. Never coerce a string id to a number.
+                if (id !is String && id !is Long) return Dispatch.Reply(error(null, INVALID_REQUEST, "Invalid request id"))
                 val name = params["name"] as? String
                     ?: return Dispatch.Reply(error(id, INVALID_PARAMS, "tools/call needs a tool name"))
                 @Suppress("UNCHECKED_CAST")
                 val args = (params["arguments"] as? Map<String, Any?>) ?: emptyMap()
-                Dispatch.Call(id, name, args, this)
+                Dispatch.Call(id, name, args, PhoneCancellation(), this)
             }
             else -> Dispatch.Reply(error(id, METHOD_NOT_FOUND, "Method not found"))
         }
@@ -84,9 +106,12 @@ class McpServer(
         "serverInfo" to linkedMapOf("name" to "dsh-app-phone", "version" to serverVersion),
     )
 
-    internal fun runCall(id: Any?, name: String, args: Map<String, Any?>): String {
+    internal fun runCall(id: Any?, name: String, args: Map<String, Any?>): String =
+        runCall(id, name, args, PhoneCancellation())
+
+    internal fun runCall(id: Any?, name: String, args: Map<String, Any?>, cancellation: PhoneCancellation): String {
         val out = try {
-            call(name, args)
+            call(name, args, cancellation)
         } catch (e: Throwable) {
             // l10n:keep agent tool error
             ToolOutput("手机操控出错：${e.javaClass.simpleName}${e.message?.let { "：$it" } ?: ""}", isError = true)

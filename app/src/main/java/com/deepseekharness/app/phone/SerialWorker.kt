@@ -10,6 +10,35 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
 
+/** Cancellation for one MCP request; it never stops the whole phone task. */
+class PhoneCancellation {
+    @Volatile var cancelled: Boolean = false
+        private set
+    private var waiter: Thread? = null
+
+    @Synchronized
+    fun cancel() {
+        if (cancelled) return
+        cancelled = true
+        waiter?.interrupt()
+    }
+
+    fun check() {
+        if (cancelled) throw InterruptedException("MCP request cancelled")
+    }
+
+    @Synchronized
+    fun enterWait() {
+        check()
+        waiter = Thread.currentThread()
+    }
+
+    @Synchronized
+    fun leaveWait() {
+        if (waiter === Thread.currentThread()) waiter = null
+    }
+}
+
 /**
  * Every phone action runs here, one at a time, in a single serial queue. Each call has its own
  * time budget that excludes the time spent waiting for the person ([Scope.userWait]: confirmations,
@@ -19,17 +48,29 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class SerialWorker(private val name: String) {
 
-    class Scope internal constructor() {
+    class Scope internal constructor(private val cancellation: PhoneCancellation) {
         internal val waited = AtomicLong()
         @Volatile internal var waitingSince = 0L
 
+        // Local timeouts must stop further effects but still send the timeout receipt to MCP.
+        @Volatile internal var expired = false
+        val cancelled: Boolean get() = expired || cancellation.cancelled
+
+        fun checkActive() {
+            if (cancelled || Thread.currentThread().isInterrupted) throw InterruptedException("phone request interrupted")
+        }
+
         /** Runs [block] (which waits for the person) without charging it to the call's own budget. */
         fun <T> userWait(block: () -> T): T {
+            checkActive()
+            cancellation.enterWait()
             val start = now()
             waitingSince = start
             try {
-                return block()
+                checkActive()
+                return block().also { checkActive() }
             } finally {
+                cancellation.leaveWait()
                 waited.addAndGet(now() - start)
                 waitingSince = 0L
             }
@@ -62,15 +103,21 @@ class SerialWorker(private val name: String) {
     }
 
     /** Runs [job] on the worker; blocks the caller until it finishes or overruns. */
-    fun <T> run(budgetMs: Long, maxTotalMs: Long, job: (Scope) -> T): Outcome<T> {
+    fun <T> run(
+        budgetMs: Long,
+        maxTotalMs: Long,
+        cancellation: PhoneCancellation = PhoneCancellation(),
+        job: (Scope) -> T,
+    ): Outcome<T> {
         val admittedEpoch = synchronized(retirementLock) { retirementEpoch }
-        val scope = Scope()
+        val scope = Scope(cancellation)
         val submitted = now()
         val startedAt = AtomicLong(0)
         val exec = executor
         val future: Future<T> = try {
             exec.submit(Callable {
                 startedAt.set(now())
+                cancellation.check()
                 val self = Thread.currentThread()
                 try {
                     synchronized(retirementLock) {
@@ -95,6 +142,10 @@ class SerialWorker(private val name: String) {
                 val t = now()
                 val started = startedAt.get()
                 if (started == 0L) {
+                    if (cancellation.cancelled) {
+                        future.cancel(false)
+                        return Outcome.Interrupted
+                    }
                     if (t - submitted > maxTotalMs) {
                         future.cancel(false)
                         return Outcome.TimedOut(queued = true)
@@ -102,6 +153,7 @@ class SerialWorker(private val name: String) {
                     continue
                 }
                 if (scope.charged(started, t) > budgetMs || t - submitted > maxTotalMs) {
+                    scope.expired = true
                     future.cancel(true)
                     abandonIfStuck(exec, future)
                     return Outcome.TimedOut(queued = false)
@@ -112,6 +164,7 @@ class SerialWorker(private val name: String) {
             } catch (_: CancellationException) {
                 return Outcome.Interrupted
             } catch (e: InterruptedException) {
+                scope.expired = true
                 future.cancel(true)
                 Thread.currentThread().interrupt()
                 return Outcome.Interrupted

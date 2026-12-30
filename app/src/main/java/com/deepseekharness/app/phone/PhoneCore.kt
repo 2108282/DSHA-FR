@@ -73,17 +73,17 @@ class PhoneCore internal constructor(
         val result: Map<String, Any?>? = null,
     )
 
-    fun call(name: String, args: Map<String, Any?>): ToolOutput {
+    fun call(name: String, args: Map<String, Any?>, cancellation: PhoneCancellation = PhoneCancellation()): ToolOutput {
         // In flight from here until the result goes back: no turn ends while a call runs (PhoneTasks.finish).
         tasks.callStarted()
         try {
-            return runCall(name, args)
+            return runCall(name, args, cancellation)
         } finally {
             tasks.callEnded()
         }
     }
 
-    private fun runCall(name: String, args: Map<String, Any?>): ToolOutput {
+    private fun runCall(name: String, args: Map<String, Any?>, cancellation: PhoneCancellation): ToolOutput {
         if (name !in PhoneToolCatalog.names) {
             // l10n:keep agent tool result
             return ToolOutput("没有这个手机工具：$name。可用：${PhoneToolCatalog.names.joinToString("、")}", isError = true)
@@ -92,7 +92,7 @@ class PhoneCore internal constructor(
             // l10n:keep agent tool result
             return ToolOutput("手机操控已在 DSH 设置里关闭。请用户在 设置 → 手机操控 里打开后重启引擎。", isError = true)
         }
-        val outcome = worker.run(budgetMs(name), MAX_TOTAL_MS) { scope -> execute(name, Args(args), scope) }
+        val outcome = worker.run(budgetMs(name), MAX_TOTAL_MS, cancellation) { scope -> execute(name, Args(args), scope) }
         tasks.touch()
         val out = when (outcome) {
             is SerialWorker.Outcome.Done -> outcome.value
@@ -119,7 +119,11 @@ class PhoneCore internal constructor(
                 decision = "error",
             )
         }
-        out.summary?.let { log.add(name, out.app, it, out.decision ?: if (out.error) "error" else "ok") }
+        // Cancelling a reply must not erase a completed action or turn a cancelled wait into a user stop.
+        if (outcome !== SerialWorker.Outcome.Interrupted || !cancellation.cancelled) {
+            out.summary?.let { log.add(name, out.app, it, out.decision ?: if (out.error) "error" else "ok") }
+        }
+        if (cancellation.cancelled) return ToolOutput("手机操作已取消。", isError = true)
         noteRefusal(name, out.decision)
         val interjections = tasks.drainInterjections()
         val text = buildString {
@@ -166,6 +170,7 @@ class PhoneCore internal constructor(
     }
 
     private fun execute(name: String, a: Args, scope: SerialWorker.Scope): Out {
+        scope.checkActive()
         when (val b = tasks.begin()) {
             is PhoneTasks.Begin.Refused -> return Out(b.message + "。", error = true, summary = name, decision = "stopped")
             is PhoneTasks.Begin.Go -> if (b.newTask) submittedOwner = null
@@ -184,16 +189,16 @@ class PhoneCore internal constructor(
         }
         if (name != PhoneToolCatalog.HANDOFF && (name in PhoneToolCatalog.SCREEN_TOOLS || name == PhoneToolCatalog.OPEN)) submittedOwner = null
         return when (name) {
-            PhoneToolCatalog.APPS -> apps(a)
+            PhoneToolCatalog.APPS -> apps(a, scope)
             PhoneToolCatalog.OPEN -> open(a, scope)
             PhoneToolCatalog.INTENT -> intent(a, scope)
             PhoneToolCatalog.CONTACTS, PhoneToolCatalog.MESSAGES, PhoneToolCatalog.CALENDAR, PhoneToolCatalog.MEDIA -> nativeTask(name, a, scope)
-            PhoneToolCatalog.NOTIFY -> notify(a)
-            PhoneToolCatalog.CLIPBOARD -> clipboard(a)
-            PhoneToolCatalog.SCREEN -> screen(a)
-            PhoneToolCatalog.COLLECT -> collect(a)
+            PhoneToolCatalog.NOTIFY -> notify(a, scope)
+            PhoneToolCatalog.CLIPBOARD -> clipboard(a, scope)
+            PhoneToolCatalog.SCREEN -> screen(a, scope)
+            PhoneToolCatalog.COLLECT -> collect(a, scope)
             PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.SCROLL, PhoneToolCatalog.TAP_XY -> act(name, a, scope)
-            PhoneToolCatalog.KEY -> key(a)
+            PhoneToolCatalog.KEY -> key(a, scope)
             PhoneToolCatalog.HANDOFF -> handoff(a, scope)
             // l10n:keep agent tool result
             else -> Out("没有这个手机工具：$name", error = true)
@@ -202,7 +207,8 @@ class PhoneCore internal constructor(
 
     // ── System actions ──────────────────────────────────────────────────────────────
 
-    private fun apps(a: Args): Out {
+    private fun apps(a: Args, scope: SerialWorker.Scope): Out {
+        scope.checkActive()
         val q = a.str("query")
         val all = env.system().apps().filter { it.packageName != SafetyRules.OWN_PACKAGE }.sortedBy { it.label }
         val hits = AppMatch.filter(all, q)
@@ -230,6 +236,7 @@ class PhoneCore internal constructor(
         }
 
     private fun open(a: Args, scope: SerialWorker.Scope): Out {
+        scope.checkActive()
         val owner = tasks.activeOwner() ?: return stoppedOut("open")
         val appQ = a.str("app")
         val url = a.str("url")
@@ -246,6 +253,7 @@ class PhoneCore internal constructor(
             target.packageName?.let { pkg ->
                 safety.checkOpen(pkg, target.appLabel)?.let { return Out(it.message, error = true, app = target.appLabel ?: pkg, summary = ui.get("phone_log_open_url", "打开链接"), decision = "refused:${it.rule}") } // l10n:keep test default
             }
+            scope.checkActive()
             val r = env.system().openUrl(url, target)
             return afterSystem(r, ui.get("phone_log_open_url_scheme", "打开链接 %1\$s:", url.substringBefore(':')), target.appLabel ?: target.packageName) // l10n:keep test default
         }
@@ -257,6 +265,7 @@ class PhoneCore internal constructor(
             return Out(it.message, error = true, app = app.label, summary = ui.get("phone_log_open_app", "打开 %1\$s", app.packageName), decision = "refused:${it.rule}") // l10n:keep test default
         }
         if (!background) {
+            scope.checkActive()
             return afterSystem(env.system().launch(app), ui.get("phone_log_open_app", "打开 %1\$s", app.packageName), app.label) // l10n:keep test default
         }
         val driver = env.driver(PhoneScreen.BACKGROUND)
@@ -271,9 +280,11 @@ class PhoneCore internal constructor(
                 is SafetyGate.Result.Go -> decision = r.decision
             }
         }
-        if (!tasks.isCurrent(owner) || Thread.currentThread().isInterrupted) return stoppedOut("open")
+        scope.checkActive()
+        if (!tasks.isCurrent(owner)) return stoppedOut("open")
         lastScreen = PhoneScreen.BACKGROUND
         say(ui.get("phone_opening_background", "DSH 正在后台屏打开「%1\$s」", app.label)) // l10n:keep test default
+        scope.checkActive()
         val res = driver.open(app.packageName)
         tasks.setApp(app.label)
         return Out(res.message, error = !res.ok, screen = res.screen?.let { safety.filterScreen(it) }, app = app.label,
@@ -315,6 +326,7 @@ class PhoneCore internal constructor(
     }
 
     private fun intent(a: Args, scope: SerialWorker.Scope): Out {
+        scope.checkActive()
         if (a.str("kind") in setOf("call", "sms_send", "operation_status", "accounts")) return nativeTask("intent", a, scope)
         val spec = when (val p = IntentSpec.parse(a, env.zone())) {
             is Either.Left -> return Out(p.value, error = true)
@@ -360,10 +372,12 @@ class PhoneCore internal constructor(
             is SafetyGate.Result.No -> return Out(v.message, error = true, decision = v.decision)
             is SafetyGate.Result.Go -> Unit
         }
+        scope.checkActive()
         if (!tasks.isCurrent(owner) || tasks.isPaused || env.isLocked()) return stoppedOut("intent $kind")
         checkNativePolicy("intent", a.map, read = false)?.let { return it }
         var label = shareTo?.label
         fun dispatch(): Map<String, Any?> {
+            scope.checkActive()
             val r = env.system().intent(spec, shareTo)
             label = r.appLabel ?: label
             if (r.ok) {
@@ -377,7 +391,7 @@ class PhoneCore internal constructor(
         // Keep locations, file paths and third-party app labels out of durable intent receipts.
         var immediateText: String? = null
         val result = if (id == null) dispatch() else ledger.run(id, digest, "intent.$kind", {
-            canWrite(owner, "intent", a) && (shareTo?.let { safety.checkOpen(it.packageName, it.label) } == null)
+            canWrite(owner, "intent", a, scope) && (shareTo?.let { safety.checkOpen(it.packageName, it.label) } == null)
         }) {
             val receipt = dispatch()
             immediateText = receipt["text"] as? String
@@ -404,9 +418,9 @@ class PhoneCore internal constructor(
 
     private fun invalidRequest() = Out("需要唯一 request_id（1–160 位，以字母或数字开头，可含 _ . : -）。未执行。", error = true)
 
-    private fun canWrite(owner: PhoneTasks.Owner, tool: String, a: Args) =
+    private fun canWrite(owner: PhoneTasks.Owner, tool: String, a: Args, scope: SerialWorker.Scope) =
         tasks.isCurrent(owner) && !tasks.isPaused && !env.isLocked() && env.enabled() &&
-            !Thread.currentThread().isInterrupted && checkNativePolicy(tool, a.map, read = false) == null
+            checkNativePolicy(tool, a.map, read = false) == null && !Thread.currentThread().isInterrupted && !scope.cancelled
 
     private fun checkNativePolicy(tool: String, args: Map<String, Any?>, read: Boolean): Out? {
         for (target in env.system().policyTargets(tool, args)) {
@@ -418,6 +432,7 @@ class PhoneCore internal constructor(
     }
 
     private fun nativeTask(tool: String, a: Args, scope: SerialWorker.Scope): Out {
+        scope.checkActive()
         if (env.isLocked()) return locked(tool)
         val action = if (tool == "intent") a.str("kind") else a.str("action")
         val write = tool == "intent" && action in setOf("call", "sms_send") ||
@@ -443,8 +458,9 @@ class PhoneCore internal constructor(
                 is SafetyGate.Result.Go -> true
             }
         }
+        scope.checkActive()
         if (!tasks.isCurrent(owner) || tasks.isPaused || env.isLocked()) return stoppedOut(tool)
-        val result = env.system().task(tool, a.map, ::authorize) { canWrite(owner, tool, a) }
+        val result = env.system().task(tool, a.map, ::authorize) { canWrite(owner, tool, a, scope) }
         return refusalOut ?: nativeOut(result, "$tool $action")
     }
 
@@ -477,26 +493,31 @@ class PhoneCore internal constructor(
             summary = summary, decision = status, result = details)
     }
 
-    private fun notify(a: Args): Out {
+    private fun notify(a: Args, scope: SerialWorker.Scope): Out {
+        scope.checkActive()
         // l10n:keep agent tool result
         val title = a.str("title") ?: return Out("notify 需要 title 和 text。", error = true)
         // l10n:keep agent tool result
         val text = a.str("text") ?: return Out("notify 需要 title 和 text。", error = true)
+        scope.checkActive()
         val r = env.system().notify(title, text)
         return Out(r.message, error = !r.ok, summary = ui.get("phone_log_notify", "通知"), decision = if (r.ok) "ok" else "failed") // l10n:keep test default
     }
 
-    private fun clipboard(a: Args): Out {
+    private fun clipboard(a: Args, scope: SerialWorker.Scope): Out {
+        scope.checkActive()
         val set = a.text("set")
         val get = a.bool("get") == true
         // l10n:keep agent tool result
         if (set != null && get) return Out("clipboard 的 set 和 get 一次只能用一个。", error = true)
         if (set != null) {
+            scope.checkActive()
             val r = env.system().clipboardSet(set)
             return Out(r.message, error = !r.ok, summary = ui.get("phone_log_clipboard_write", "写剪贴板（%1\$d 字）", set.length), decision = if (r.ok) "ok" else "failed") // l10n:keep test default
         }
         // l10n:keep agent tool result
         if (!get) return Out("clipboard 需要 set（写入文字）或 get:true（读取）。", error = true)
+        scope.checkActive()
         val r = env.system().clipboardGet()
         return Out(r.message, error = !r.ok, summary = ui.get("phone_log_clipboard_read", "读剪贴板"), decision = if (r.ok) "ok" else "failed") // l10n:keep test default
     }
@@ -546,7 +567,8 @@ class PhoneCore internal constructor(
         // l10n:keep agent tool result
         Out("手机锁着屏，DSH 不在锁屏状态下操作。请用户解锁后再说一声。", error = true, summary = summary, decision = "refused:locked")
 
-    private fun screen(a: Args): Out {
+    private fun screen(a: Args, scope: SerialWorker.Scope): Out {
+        scope.checkActive()
         val which = if (a.bool("background") == true) PhoneScreen.BACKGROUND else PhoneScreen.MAIN
         val summary = if (which == PhoneScreen.BACKGROUND) ui.get("phone_log_background_read", "读后台屏") else ui.get("phone_log_screen_read", "读屏") // l10n:keep test default
         val driver = when (val d = driverFor(which)) {
@@ -556,6 +578,7 @@ class PhoneCore internal constructor(
         if (env.isLocked()) return locked(summary)
         lastScreen = which
         say(if (which == PhoneScreen.BACKGROUND) ui.get("phone_reading_background", "DSH 正在看后台屏") else ui.get("phone_reading_screen", "DSH 正在看屏幕")) // l10n:keep test default
+        scope.checkActive()
         val snap = driver.observe(detail = a.bool("detail") == true, image = a.bool("image") == true)
         tasks.setApp(snap.appLabel)
         val shown = safety.filterScreen(snap)
@@ -571,7 +594,8 @@ class PhoneCore internal constructor(
         )
     }
 
-    private fun collect(a: Args): Out {
+    private fun collect(a: Args, scope: SerialWorker.Scope): Out {
+        scope.checkActive()
         val sid = a.str("screen")
         val which = when (val r = routeScreenId(sid)) {
             is Either.Left -> return Out(r.value, error = true)
@@ -591,7 +615,11 @@ class PhoneCore internal constructor(
         safety.checkRead(pkg, null)?.let { return Out(it.message, error = true, app = pkg, summary = summary, decision = "refused:${it.rule}") }
         say(ui.get("phone_reading_list", "DSH 正在滚动读取列表")) // l10n:keep test default
         if (!driver.isCurrent(sid!!)) return stale(driver, sid, summary)
-        val r = driver.collect(sid, list, pages, a.str("until"))
+        scope.checkActive()
+        val r = driver.collect(sid, list, pages, a.str("until")) { scope.cancelled }
+        if (scope.cancelled && r.stopReason == "cancelled") {
+            return Out("手机操作已取消。", error = true, app = pkg, summary = summary, decision = "cancelled")
+        }
         val screen = r.screen?.let { safety.filterScreen(it) }
         val text = buildString {
             // l10n:keep agent tool result
@@ -621,6 +649,7 @@ class PhoneCore internal constructor(
 
     /** tap / type / scroll / tap_xy: route, resolve, gate, perform. */
     private fun act(name: String, a: Args, scope: SerialWorker.Scope): Out {
+        scope.checkActive()
         val sid = (if (name == PhoneToolCatalog.TAP_XY) a.str("observation") else a.str("screen"))
         val which = when (val r = routeScreenId(sid)) {
             is Either.Left -> return Out(r.value, error = true)
@@ -703,10 +732,12 @@ class PhoneCore internal constructor(
             is SafetyGate.Result.No -> return Out(r.message, error = true, app = app, summary = summary, decision = r.decision)
             is SafetyGate.Result.Go -> r.decision
         }
-        if (!tasks.isCurrent(owner) || tasks.isPaused || env.isLocked() || Thread.currentThread().isInterrupted) return stoppedOut(summary)
+        scope.checkActive()
+        if (!tasks.isCurrent(owner) || tasks.isPaused || env.isLocked()) return stoppedOut(summary)
         tasks.setApp(appLabel ?: pkg)
         say(ui.get("phone_acting", "DSH 正在操作 · %1\$s", statusLine(kind, target, if (secret) SafetyRules.MASK else typed))) // l10n:keep test default
         if (!driver.isCurrent(sid)) return stale(driver, sid, summary)
+        scope.checkActive()
         val res = driver.perform(action)
         return Out(
             res.message,
@@ -756,7 +787,8 @@ class PhoneCore internal constructor(
         )
     }
 
-    private fun key(a: Args): Out {
+    private fun key(a: Args, scope: SerialWorker.Scope): Out {
+        scope.checkActive()
         val key = when (a.str("key")?.lowercase()) {
             "back" -> PhoneAction.GlobalKey.BACK
             "home" -> PhoneAction.GlobalKey.HOME
@@ -787,12 +819,14 @@ class PhoneCore internal constructor(
             PhoneAction.GlobalKey.RECENTS -> ui.get("phone_key_recents", "最近任务") // l10n:keep test default
             PhoneAction.GlobalKey.NOTIFICATIONS -> ui.get("phone_key_notifications", "通知栏") // l10n:keep test default
         }))
+        scope.checkActive()
         val res = driver.perform(PhoneAction.Key(sid ?: "${which.prefix}0", key))
         return Out(res.message, error = !res.ok, screen = res.screen?.let { safety.filterScreen(it) }, summary = summary,
             decision = if (res.ok) "ok" else "failed")
     }
 
     private fun handoff(a: Args, scope: SerialWorker.Scope): Out {
+        scope.checkActive()
         val owner = tasks.activeOwner() ?: return stoppedOut("handoff")
         // l10n:keep agent tool result
         val reason = a.str("reason") ?: return Out("handoff 需要 reason：一句话告诉用户要做什么。", error = true)
@@ -810,6 +844,7 @@ class PhoneCore internal constructor(
             decision = "refused:no-gate",
         )
         val cause = refusal?.takeIf { (who, _) -> tasks.isCurrent(who) && who.taskId == owner.taskId }?.second
+        scope.checkActive()
         refusal = null
         val presentation = env.beforeHandoff(lastScreen)
         if (presentation != null && !presentation.ok) return Out(presentation.message,

@@ -177,6 +177,7 @@ class PhoneBridge(
         }
         open += sock
         thread(name = "dsh-phone-conn", isDaemon = true) {
+            val requests = PendingCalls()
             try {
                 timeout(HELLO_TIMEOUT_MS)
                 val hello = readLine(input, MAX_HELLO) ?: return@thread
@@ -187,8 +188,10 @@ class PhoneBridge(
                 authed.incrementAndGet()
                 timeout(0)
                 val lock = Object()
-                fun send(line: String) {
+                fun send(line: String, call: McpServer.Dispatch.Call? = null) {
                     synchronized(lock) {
+                        // A reply can wait behind a large image. Claim it only after acquiring the writer.
+                        if (call != null && !requests.complete(call)) return
                         output.write((line + "\n").toByteArray(Charsets.UTF_8))
                         output.flush()
                     }
@@ -198,18 +201,53 @@ class PhoneBridge(
                     when (val d = server.dispatch(line)) {
                         McpServer.Dispatch.None -> Unit
                         is McpServer.Dispatch.Reply -> send(d.line)
-                        is McpServer.Dispatch.Call -> calls.execute {
-                            val reply = d.run()
-                            runCatching { send(reply) }
+                        is McpServer.Dispatch.Cancel -> requests.cancel(d.requestId)
+                        is McpServer.Dispatch.Call -> {
+                            if (!requests.register(d)) {
+                                send(McpServer.error(null, McpServer.INVALID_REQUEST, "Duplicate pending request id"))
+                                continue
+                            }
+                            calls.execute {
+                                try {
+                                    if (!d.cancellation.cancelled) {
+                                        val reply = d.run()
+                                        runCatching { send(reply, d) }
+                                    }
+                                } finally {
+                                    requests.complete(d)
+                                }
+                            }
                         }
                     }
                 }
             } catch (_: Exception) {
             } finally {
+                requests.cancelAll()
                 open -= sock
                 runCatching { sock.close() }
                 slots.release()
             }
+        }
+    }
+
+    /** One registry per connection. Never interrupt the outer call while it records a native receipt. */
+    internal class PendingCalls {
+        private val pending = HashMap<Any, PhoneCancellation>()
+
+        @Synchronized fun register(call: McpServer.Dispatch.Call): Boolean =
+            pending.putIfAbsent(call.id, call.cancellation) == null
+
+        // A late completion must not remove a newer call that reused the same id.
+        @Synchronized fun complete(call: McpServer.Dispatch.Call): Boolean =
+            pending.remove(call.id, call.cancellation)
+
+        @Synchronized fun cancel(id: Any) {
+            pending.remove(id)?.cancel()
+        }
+
+        @Synchronized fun cancelAll() {
+            pending.values.forEach { it.cancel() }
+            pending.clear()
         }
     }
 
