@@ -366,18 +366,43 @@ public final class CommandApprovalQueueTest {
         eq(State.QUEUED, f.q.submit(reqCat(B, "nsenter -t 1 -m getprop", "rootA", "rootA", false, Category.HOST_EXEC)).state);
         eq(State.QUEUED, f.q.submit(reqCat(C, "挂载完整手机共享存储 /mnt/手机存储", "rootA", "rootA", false, Category.STORAGE_MOUNT)).state);
 
-        // 2. Global grant on HOST_EXEC must NOT bypass DANGER_COMMAND or STORAGE_MOUNT
+        // 2. HOST_EXEC must reject ALLOW_GLOBAL (no 10-min global lease for host_exec)
         eq(B, f.q.next().id);
-        eq(State.ALLOWED, f.q.decide(B, Decision.ALLOW_GLOBAL).state);
-        eq(1, f.policy.hostExecGlobalGrants.get());
+        eq(State.INVALID_REQUEST, f.q.decide(B, Decision.ALLOW_GLOBAL).state);
+        eq(State.SHOWING, f.q.status(B, "rootA", "rootA").state);
+        eq(0, f.policy.hostExecGlobalGrants.get());
         eq(0, f.policy.globalGrants.get());
-        // STORAGE_MOUNT still queued, and another conversation's DANGER_COMMAND still queued
-        eq(State.QUEUED, f.q.status(C, "rootA", "rootA").state);
+        // ALLOW_CONVERSATION_FULL on HOST_EXEC grants both HOST_EXEC and STORAGE_MOUNT for rootA only
+        eq(State.ALLOWED, f.q.decide(B, Decision.ALLOW_CONVERSATION_FULL).state);
+        yes(f.q.isConversationGranted(Category.HOST_EXEC, "rootA"));
+        yes(f.q.isConversationGranted(Category.STORAGE_MOUNT, "rootA"));
+        yes(!f.q.isConversationGranted(Category.HOST_EXEC, "rootB"));
+        yes(!f.q.isConversationGranted(Category.STORAGE_MOUNT, "rootB"));
+        // Queued STORAGE_MOUNT in same conversation auto-allows on reevaluation
+        eq(State.ALLOWED, f.q.status(C, "rootA", "rootA").state);
         String D = "request-000000000000000000000004";
         eq(State.QUEUED, f.q.submit(reqCat(D, "rm -rf /etc/x", "rootB", "rootB", false, Category.DANGER_COMMAND)).state);
-        // Another HOST_EXEC request is allowed via hostExec lease
+        // Another conversation's HOST_EXEC still requires approval
         String E = "request-000000000000000000000005";
-        eq(State.ALLOWED, f.q.submit(reqCat(E, "nsenter -t 1 -m pm list", "rootB", "rootB", false, Category.HOST_EXEC)).state);
+        eq(State.QUEUED, f.q.submit(reqCat(E, "nsenter -t 1 -m pm list", "rootB", "rootB", false, Category.HOST_EXEC)).state);
+        // Full grant from STORAGE_MOUNT also grants HOST_EXEC + STORAGE_MOUNT, NOT DANGER_COMMAND
+        Fixture fFull = new Fixture();
+        eq(State.QUEUED, fFull.q.submit(reqCat(A, "挂载完整手机共享存储", "rootX", "sessX", false, Category.STORAGE_MOUNT)).state);
+        fFull.q.next();
+        eq(State.ALLOWED, fFull.q.decide(A, Decision.ALLOW_CONVERSATION_FULL).state);
+        yes(fFull.q.isConversationGranted(Category.HOST_EXEC, "rootX"));
+        yes(fFull.q.isConversationGranted(Category.STORAGE_MOUNT, "rootX"));
+        yes(!fFull.q.isConversationGranted(Category.DANGER_COMMAND, "rootX"));
+        eq(State.ALLOWED, fFull.q.submit(reqCat(B, "getprop", "rootX", "childX", false, Category.HOST_EXEC)).state);
+        eq(State.ALLOWED, fFull.q.submit(reqCat(C, "再次挂载", "rootX", "childX", false, Category.STORAGE_MOUNT)).state);
+        yes(fFull.q.consumeApprovedStorageRequest(C, "rootX", "childX"));
+        yes(!fFull.q.consumeApprovedStorageRequest(C, "rootX", "childX"));
+        eq(State.QUEUED, fFull.q.submit(reqCat(D, "rm -rf /tmp/x", "rootX", "sessX", false, Category.DANGER_COMMAND)).state);
+        // DANGER_COMMAND must reject ALLOW_CONVERSATION_FULL
+        Fixture fDanger = new Fixture();
+        eq(State.QUEUED, fDanger.q.submit(reqCat(A, "rm -rf /tmp/x", "rootY", "sessY", false, Category.DANGER_COMMAND)).state);
+        fDanger.q.next();
+        eq(State.INVALID_REQUEST, fDanger.q.decide(A, Decision.ALLOW_CONVERSATION_FULL).state);
 
         // 3. Global grant on DANGER_COMMAND must NOT affect HOST_EXEC or STORAGE_MOUNT
         Fixture f2 = new Fixture();
@@ -464,12 +489,11 @@ public final class CommandApprovalQueueTest {
         isNull(legacy.q.claimApproved(A, "root", "child", host));
         approve(legacy, action(B, Category.DANGER_COMMAND, "snapshot"), Decision.ALLOW_ONCE);
         isNull(legacy.q.claimApproved(B, "root", "child", Category.DANGER_COMMAND));
-        Fixture lease = new Fixture();
-        approve(lease, action(A, host, "one"), Decision.ALLOW_GLOBAL);
-        eq(State.ALLOWED, lease.q.submit(action(B, host, "two")).state);
-        lease.policy.hostExecRequiresConfirmation = true;
-        isNull(lease.q.claimApproved(A, "root", "child", host));
-        isNull(lease.q.claimApproved(B, "root", "child", host));
+        Fixture convFull = new Fixture();
+        approve(convFull, action(A, host, "one"), Decision.ALLOW_CONVERSATION_FULL);
+        eq(State.ALLOWED, convFull.q.submit(action(B, mount, "two")).state);
+        yes(convFull.q.claimApproved(A, "root", "child", host) != null);
+        yes(convFull.q.claimApproved(B, "root", "child", mount) != null);
         for (Category category : new Category[]{host, mount}) {
             Fixture f = new Fixture();
             Category other = category == host ? mount : host;

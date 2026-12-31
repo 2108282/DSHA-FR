@@ -544,7 +544,7 @@ public class HarnessController {
             // 等待桥选定实际 token 后再同步。最终协议与鉴权由 start.sh 从容器内核对。
             com.deepseekharness.app.HttpShellService.syncTokenToRootfsSync();
             startupDiagnostics.stage(generation, restrictedRoot
-                    ? "启动 DSH（受限 Root 模式）" : "启动 DSH（原有权限，保留三类审批）");
+                    ? "启动 DSH（受限 Root）" : "启动 DSH（完整 Root，保留审批）");
             reportStatus(generation, onStatus, "正在拉起 KernelSU 原生守护进程 → 127.0.0.1:" + config.getPortInt() + "…");
 
             // 关键根治：启动前必须执行心跳补丁与补齐技能空目录，彻底消灭上游 100ms 暴力磁盘扫描与 2s WebSocket 心跳

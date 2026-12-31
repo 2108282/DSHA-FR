@@ -232,7 +232,7 @@ public class ConfigPresenter implements ConfigActions {
                 restrictedRoot = saved;
                 rootModeBusy = false;
                 if (requested != null) {
-                    toast(success ? "已保存，下次启动 DSH 生效" : "未能保存或核实受限 Root 设置，请检查应用私有存储");
+                    toast(success ? "已保存（重启不重置），下次启动 DSH 生效" : "未能保存或核实完整 Root 设置，请检查应用私有存储");
                 }
                 refreshState();
             });

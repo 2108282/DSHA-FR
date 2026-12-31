@@ -109,13 +109,14 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         restrictedRootStatus = view.findViewById(R.id.config_restricted_root_status);
         restrictedRootRow = view.findViewById(R.id.config_row_restricted_root);
         restrictedRootRow.setEnabled(false);
-        restrictedRootToggle.setChecked(true, false, false);
+        // 开关语义：关闭（OFF）= 受限 Root（默认），打开（ON）= 完整 Root。
+        restrictedRootToggle.setChecked(false, false, false);
         restrictedRootToggle.setOnCheckedChangeListener((toggle, checked) -> {
             if (isBinding || actions == null) return;
             // 在确认和落盘前，保留已经保存的值。
             restrictedRootToggle.setChecked(!checked, false, false);
-            if (checked) actions.onToggleRestrictedRoot(true);
-            else confirmDisableRestrictedRoot();
+            if (checked) confirmEnableFullRoot();
+            else actions.onToggleRestrictedRoot(true);
         });
         restrictedRootRow.setOnClickListener(v -> {
             if (restrictedRootToggle.isEnabled()) restrictedRootToggle.toggle();
@@ -187,7 +188,7 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
             if (row != null) row.setOnClickListener(v -> locationToggle.toggle());
         }
 
-        // 高危操作：物理块设备防砖隔离即时控制 (临时开关)
+        // 容器权限：物理块设备防砖隔离即时控制 (临时开关)
         blockGuardActiveToggle = view.findViewById(R.id.config_toggle_block_guard_active);
         if (blockGuardActiveToggle != null) {
             blockGuardActiveToggle.setOnCheckedChangeListener((toggle, isChecked) -> {
@@ -198,7 +199,7 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
             if (row != null) row.setOnClickListener(v -> blockGuardActiveToggle.toggle());
         }
 
-        // 高危操作：全局穿透隔离 (整机生效开关)
+        // 容器权限：全局穿透隔离 (整机生效开关)
         blockGuardGlobalToggle = view.findViewById(R.id.config_toggle_block_guard_global);
         if (blockGuardGlobalToggle != null) {
             blockGuardGlobalToggle.setOnCheckedChangeListener((toggle, isChecked) -> {
@@ -347,10 +348,10 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
             restrictedRootToggle.setEnabled(!state.rootModeBusy && state.restrictedRoot != null);
             restrictedRootToggle.setVisibility(!state.rootModeBusy && state.restrictedRoot == null
                     ? View.INVISIBLE : View.VISIBLE);
-            restrictedRootToggle.setChecked(!Boolean.FALSE.equals(state.restrictedRoot), false, false);
-            restrictedRootStatus.setText(state.rootModeBusy ? "正在同步下次启动设置…"
-                    : state.restrictedRoot == null ? "设置不可读，点击此行恢复受限模式"
-                    : state.restrictedRoot ? "下次启动 DSH：受限模式" : "下次启动 DSH：原有模式");
+            restrictedRootToggle.setChecked(Boolean.FALSE.equals(state.restrictedRoot), false, false);
+            restrictedRootStatus.setText(state.rootModeBusy ? "正在保存设置…"
+                    : state.restrictedRoot == null ? "设置不可读，点击此行恢复受限 Root"
+                    : "修改后重启核心生效");
         }
         if (confirmShellToggle != null && confirmShellToggle.isChecked() != state.isConfirmShell) {
             confirmShellToggle.setChecked(state.isConfirmShell, false, false);
@@ -535,16 +536,16 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         dialog.show();
     }
 
-    private void confirmDisableRestrictedRoot() {
+    private void confirmEnableFullRoot() {
         if (!isAdded() || actions == null || rootModeDialog != null) return;
         View root = getLayoutInflater().inflate(R.layout.dialog_confirm_action, null);
-        ((TextView) root.findViewById(R.id.dialogActionTitle)).setText("关闭受限 Root 模式？");
+        ((TextView) root.findViewById(R.id.dialogActionTitle)).setText("开启完整 Root？");
         ((TextView) root.findViewById(R.id.dialogActionMessage)).setText(
-                "下次启动 DSH 时将恢复原有宿主命令用法，不再裁剪 5 项权限。"
-                        + "危险命令、宿主操作和共享存储仍分别审批，但不能替代权限隔离。请只在信任运行环境时关闭。"
-                        + "不会自动重启 DSH 或手机。");
+                "下次启动 DSH 时将关闭代执行窗口，开启完整 Root 并切换为弱拦截审批。"
+                        + "所有拦截设置都有被绕过的风险。设置会持久化保存，重启手机或 DSH 不会自动重置回受限 Root。"
+                        + "请只在信任运行环境时开启。不会自动重启 DSH 或手机。");
         Button confirm = root.findViewById(R.id.btnActionConfirm);
-        confirm.setText("确认关闭");
+        confirm.setText("确认开启");
         confirm.setFilterTouchesWhenObscured(true);
         ((Button) root.findViewById(R.id.btnActionCancel)).setText("取消");
         androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(requireContext()).setView(root).create();

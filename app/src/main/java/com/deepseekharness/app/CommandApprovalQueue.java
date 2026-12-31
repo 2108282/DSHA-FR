@@ -30,7 +30,7 @@ public final class CommandApprovalQueue {
         }
 
         public boolean allowsGlobalLease() {
-            return this != STORAGE_MOUNT;
+            return this == DANGER_COMMAND;
         }
     }
 
@@ -40,7 +40,7 @@ public final class CommandApprovalQueue {
         STOPPED, FAILED
     }
 
-    public enum Decision { ALLOW_ONCE, ALLOW_CONVERSATION, ALLOW_GLOBAL, DENY }
+    public enum Decision { ALLOW_ONCE, ALLOW_CONVERSATION, ALLOW_CONVERSATION_FULL, ALLOW_GLOBAL, DENY }
 
     public interface Policy {
         boolean isBlocked(String command);
@@ -269,6 +269,14 @@ public final class CommandApprovalQueue {
             String root = validConversationRoot(entry.request.source);
             if (root == null) return snapshot(entry.request, State.INVALID_REQUEST, -1);
             conversationGrants.get(entry.request.category).add(root);
+        } else if (decision == Decision.ALLOW_CONVERSATION_FULL) {
+            if (!entry.request.category.isPrivileged()) {
+                return snapshot(entry.request, State.INVALID_REQUEST, -1);
+            }
+            String root = validConversationRoot(entry.request.source);
+            if (root == null) return snapshot(entry.request, State.INVALID_REQUEST, -1);
+            conversationGrants.get(Category.HOST_EXEC).add(root);
+            conversationGrants.get(Category.STORAGE_MOUNT).add(root);
         } else if (decision == Decision.ALLOW_GLOBAL) {
             if (!entry.request.category.allowsGlobalLease()) {
                 return snapshot(entry.request, State.INVALID_REQUEST, -1);

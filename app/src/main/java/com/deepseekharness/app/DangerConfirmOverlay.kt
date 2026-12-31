@@ -37,6 +37,7 @@ import kotlin.math.roundToInt
 enum class ShellDecision {
     ALLOW_ONCE,
     ALLOW_CONVERSATION,
+    ALLOW_CONVERSATION_FULL,
     ALLOW_10MIN,
     DENY
 }
@@ -256,8 +257,10 @@ object DangerConfirmOverlay {
 
         val dm = context.resources.displayMetrics
         val screenW = dm.widthPixels
-        params.width = minOf(screenW - dp(context, 16), dp(context, 480))
-        params.y = dp(context, 16)
+        val fullWidth = minOf(screenW - dp(context, 16), dp(context, 480))
+        val fullY = dp(context, 16)
+        params.width = fullWidth
+        params.y = fullY
 
         // 4. 构造 UI 层级（与快捷对话抽屉卡片 1:1 质感）
         val root = FrameLayout(context).apply {
@@ -288,9 +291,9 @@ object DangerConfirmOverlay {
         }
 
         val titleText = when (category) {
-            CommandApprovalQueue.Category.HOST_EXEC -> "🛡️ 宿主操作确认"
-            CommandApprovalQueue.Category.STORAGE_MOUNT -> "📂 共享存储挂载确认"
-            CommandApprovalQueue.Category.DANGER_COMMAND -> "⚠️ 危险命令确认"
+            CommandApprovalQueue.Category.HOST_EXEC -> "宿主操作确认"
+            CommandApprovalQueue.Category.STORAGE_MOUNT -> "共享存储挂载确认"
+            CommandApprovalQueue.Category.DANGER_COMMAND -> "危险命令确认"
         }
         val titleView = TextView(context).apply {
             text = titleText
@@ -299,6 +302,27 @@ object DangerConfirmOverlay {
             typeface = Typeface.DEFAULT_BOLD
         }
         header.addView(titleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        val collapseBtn = TextView(context).apply {
+            text = "收起"
+            textSize = 12f
+            setTextColor(textSecondaryColor)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            filterTouchesWhenObscured = true
+            setPadding(dp(context, 10), dp(context, 4), dp(context, 10), dp(context, 4))
+            val shape = GradientDrawable().apply {
+                cornerRadius = dp(context, 10).toFloat()
+                setColor(tonalBtnBg)
+                setStroke(dp(context, 1), tonalBtnStroke)
+            }
+            background = RippleDrawable(ColorStateList.valueOf(rippleColor), shape, null)
+        }
+        header.addView(collapseBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(context, 8)
+        })
 
         val countdownView = TextView(context).apply {
             text = "${timeoutSeconds}s"
@@ -311,7 +335,7 @@ object DangerConfirmOverlay {
 
         // --- 副提示文案 ---
         val hintText = when (category) {
-            CommandApprovalQueue.Category.HOST_EXEC -> "智能体请求执行 Android 宿主操作（独立于危险命令开关）："
+            CommandApprovalQueue.Category.HOST_EXEC -> "Agent操作手机外部环境"
             CommandApprovalQueue.Category.STORAGE_MOUNT -> "智能体申请挂载完整手机共享存储（/mnt/手机存储），单次有效 10 分钟，到期自动解挂："
             CommandApprovalQueue.Category.DANGER_COMMAND -> "智能体请求执行破坏性命令，请选择授权粒度："
         }
@@ -414,8 +438,13 @@ object DangerConfirmOverlay {
             CommandApprovalQueue.Category.STORAGE_MOUNT -> "对话授权（本对话可申请，每次10分钟）"
             CommandApprovalQueue.Category.DANGER_COMMAND -> "本对话放行（含子代理）"
         }
+        val fullConversationLabel = when (category) {
+            CommandApprovalQueue.Category.HOST_EXEC,
+            CommandApprovalQueue.Category.STORAGE_MOUNT -> "完整授权（本对话放行宿主操作+挂载）"
+            CommandApprovalQueue.Category.DANGER_COMMAND -> null
+        }
         val globalLabel = when (category) {
-            CommandApprovalQueue.Category.HOST_EXEC -> "10 分钟宿主操作授权（独立）"
+            CommandApprovalQueue.Category.HOST_EXEC -> null
             CommandApprovalQueue.Category.STORAGE_MOUNT -> null
             CommandApprovalQueue.Category.DANGER_COMMAND -> "10 分钟临时授权（全局）"
         }
@@ -436,6 +465,15 @@ object DangerConfirmOverlay {
             rippleColor = rippleColor,
             strokeColor = btnStroke,
             onClick = { decide(ShellDecision.ALLOW_CONVERSATION) }
+        ) else null
+        val btnFullConversation = if (source.hasConversation() && fullConversationLabel != null) createOptionButton(
+            context = context,
+            label = fullConversationLabel,
+            bgColor = Color.parseColor("#1A3B82F6"), // 半透明蓝
+            textColor = if (isDarkMode) Color.parseColor("#93C5FD") else Color.parseColor("#1D4ED8"),
+            rippleColor = rippleColor,
+            strokeColor = btnStroke,
+            onClick = { decide(ShellDecision.ALLOW_CONVERSATION_FULL) }
         ) else null
         val btn10Min = if (globalLabel != null) createOptionButton(
             context = context,
@@ -463,12 +501,75 @@ object DangerConfirmOverlay {
 
         container.addView(btnAllowOnce, paramsBtn)
         if (btnConversation != null) container.addView(btnConversation, paramsBtn)
+        if (btnFullConversation != null) container.addView(btnFullConversation, paramsBtn)
         if (btn10Min != null) container.addView(btn10Min, paramsBtn)
         container.addView(btnDeny, paramsLastBtn)
         
         card.addView(container, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
+        // --- 收起态小浮球（避免遮挡前景对话/视频，点击恢复展开，不触发批准或拒绝） ---
+        val miniLabel = when (category) {
+            CommandApprovalQueue.Category.HOST_EXEC -> "宿主审批"
+            CommandApprovalQueue.Category.STORAGE_MOUNT -> "挂载审批"
+            CommandApprovalQueue.Category.DANGER_COMMAND -> "危险审批"
+        }
+        val miniDot = View(context).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(titleColor)
+            }
+        }
+        val miniTitleView = TextView(context).apply {
+            text = miniLabel
+            textSize = 12.5f
+            setTextColor(textColor)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val miniCountdownView = TextView(context).apply {
+            text = "${timeoutSeconds}s"
+            textSize = 12f
+            setTextColor(textSecondaryColor)
+            typeface = Typeface.MONOSPACE
+        }
+        val miniExpandView = TextView(context).apply {
+            text = "展开"
+            textSize = 12f
+            setTextColor(titleColor)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val miniPill = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            filterTouchesWhenObscured = true
+            val pillShape = GradientDrawable().apply {
+                cornerRadius = dp(context, 20).toFloat()
+                setColor(cardBgColor)
+                setStroke(dp(context, 1), borderColor)
+            }
+            background = RippleDrawable(ColorStateList.valueOf(rippleColor), pillShape, null)
+            elevation = dp(context, 6).toFloat()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                outlineAmbientShadowColor = if (isDarkMode) Color.parseColor("#4D000000") else Color.parseColor("#203B6590")
+                outlineSpotShadowColor = if (isDarkMode) Color.parseColor("#80000000") else Color.parseColor("#383B6590")
+            }
+            setPadding(dp(context, 12), dp(context, 8), dp(context, 14), dp(context, 8))
+            addView(miniDot, LinearLayout.LayoutParams(dp(context, 8), dp(context, 8)).apply {
+                marginEnd = dp(context, 7)
+            })
+            addView(miniTitleView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(context, 8)
+            })
+            addView(miniCountdownView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(context, 8)
+            })
+            addView(miniExpandView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+
         root.addView(card, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+        root.addView(miniPill, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT))
 
         // 5. 挂载窗口（优先无障碍通道，若失败或不可用则自动使用 Root 兜底挂载）
         var attached = false
@@ -525,6 +626,36 @@ object DangerConfirmOverlay {
                 currentEpoch = epoch
                 isDismissing.set(false)
 
+                fun setMinimized(minimized: Boolean) {
+                    synchronized(stateLock) {
+                        if (activeRequest !== request || activeRoot !== root || currentEpoch != epoch || isDismissing.get()) return
+                    }
+                    card.visibility = if (minimized) View.GONE else View.VISIBLE
+                    miniPill.visibility = if (minimized) View.VISIBLE else View.GONE
+                    if (minimized) {
+                        params.width = WindowManager.LayoutParams.WRAP_CONTENT
+                        params.height = WindowManager.LayoutParams.WRAP_CONTENT
+                        params.gravity = Gravity.BOTTOM or Gravity.END
+                        params.x = dp(context, 12)
+                        params.y = dp(context, 84)
+                    } else {
+                        params.width = fullWidth
+                        params.height = WindowManager.LayoutParams.WRAP_CONTENT
+                        params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                        params.x = 0
+                        params.y = fullY
+                    }
+                    try {
+                        if (root.isAttachedToWindow) {
+                            attachedWm.updateViewLayout(root, params)
+                        }
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "切换悬浮审批展开/收起状态失败", e)
+                    }
+                }
+                collapseBtn.setOnClickListener { setMinimized(true) }
+                miniPill.setOnClickListener { setMinimized(false) }
+
                 // 入场微动画
                 root.alpha = 0f
                 root.translationY = dp(context, 24).toFloat()
@@ -539,7 +670,9 @@ object DangerConfirmOverlay {
                             decide(ShellDecision.DENY)
                         } else synchronized(stateLock) {
                             if (activeRequest !== request || activeRoot !== root || currentEpoch != epoch) return
-                            countdownView.text = "${remaining}s"
+                            val countdownText = "${remaining}s"
+                            countdownView.text = countdownText
+                            miniCountdownView.text = countdownText
                             mainHandler.postDelayed(this, 1000)
                         }
                     }

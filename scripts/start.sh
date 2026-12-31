@@ -351,7 +351,7 @@ approval_cancel() {
 }
 trap 'approval_cancel; exit 1' INT TERM HUP
 
-SUBMIT_FIELDS=("${OWNER_FIELDS[@]}" "cmd=$CMD" "force=$FORCE" "conversation_title=$CONVERSATION_TITLE" "agent_title=$AGENT_TITLE" "source_proof=${DSHA_APPROVAL_PROOF:-}")
+SUBMIT_FIELDS=("${OWNER_FIELDS[@]}" "cmd=$CMD" "force=$FORCE" "conversation_title=$CONVERSATION_TITLE" "agent_title=$AGENT_TITLE" "source_proof=${DSH_APPROVAL_PROOF:-}")
 if [ "$CATEGORY" != danger_command ]; then SUBMIT_FIELDS+=("execution_protocol=1"); fi
 if [ -n "$HOST_PAYLOAD" ]; then SUBMIT_FIELDS+=("host_payload=$HOST_PAYLOAD"); fi
 
@@ -900,7 +900,7 @@ if not all(owner.values()):
     fail('已拒绝：特权请求缺少会话标识。')
 if storage and action == 'release':
     reply = bridge('/app/storage/release', **owner,
-                   source_proof=os.getenv('DSHA_APPROVAL_PROOF', ''),
+                   source_proof=os.getenv('DSH_APPROVAL_PROOF', ''),
                    conversation_title=os.getenv('DSH_APPROVAL_CONVERSATION_TITLE', ''),
                    agent_title=os.getenv('DSH_APPROVAL_AGENT_TITLE', ''))
     fields = storage_state(reply)

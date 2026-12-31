@@ -170,9 +170,7 @@ public final class HttpShellService {
                         grantAuthLease(UI_GRANT_MS);
                     }
                     @Override public void grantGlobal(CommandApprovalQueue.Category category) {
-                        if (category == CommandApprovalQueue.Category.HOST_EXEC) {
-                            grantHostExecLease(UI_GRANT_MS);
-                        } else if (category == CommandApprovalQueue.Category.DANGER_COMMAND) {
+                        if (category == CommandApprovalQueue.Category.DANGER_COMMAND) {
                             grantAuthLease(UI_GRANT_MS);
                         }
                     }
@@ -1822,16 +1820,19 @@ public final class HttpShellService {
     /** Resolve the current switch/lease at submission AND again when leaving the queue.
      *  The queue separately applies conversation grants, and always checks hard blocks first. */
     private boolean needsCommandConfirmation(CommandApprovalQueue.Request request) {
+        if (!confirmEnabled()) {
+            // 总开关「危险命令拦截」关闭时，危险命令、代执行/弱拦截、按需挂载均免弹窗放行。
+            return false;
+        }
         if (request.category == CommandApprovalQueue.Category.STORAGE_MOUNT) {
-            // 共享存储挂载完全独立：不受危险命令开关、普通10分钟租约或宿主10分钟租约影响
+            // 共享存储挂载审批独立于 10 分钟危险命令租约。
             return true;
         }
         if (request.category == CommandApprovalQueue.Category.HOST_EXEC) {
-            // 宿主操作独立于危险开关与普通租约；单次敏感请求由队列强制弹窗
-            return request.force || !isHostExecLeaseActive();
+            // 宿主操作独立于 10 分钟危险命令租约，仅支持本次/本对话/完整授权。
+            return true;
         }
-        return request.force || (confirmEnabled()
-                && (request.guarded || DangerShellGuard.isDangerous(request.command))
+        return request.force || ((request.guarded || DangerShellGuard.isDangerous(request.command))
                 && !isLeaseActive());
     }
 
@@ -1879,7 +1880,7 @@ public final class HttpShellService {
                     } catch (IllegalArgumentException unsupported) {
                         return approvalErrorJson("UNSUPPORTED_ACTION");
                     }
-                } else if (!command.matches("(?s)(nsenter|am|pm|cmd|input|screencap|dumpsys|getprop|logcat)( .*)?")) {
+                } else if (!command.matches("(?s)(nsenter|am|pm|cmd|input|screencap|dumpsys|getprop|logcat|settings)( .*)?")) {
                     return approvalErrorJson("UNSUPPORTED_ACTION");
                 }
             } else if (Query.raw(query, "host_payload") != null) {
@@ -2032,6 +2033,8 @@ public final class HttpShellService {
             if (visible.core
                     && decision != ShellDecision.ALLOW_ONCE && decision != ShellDecision.DENY) return false;
             if (decision == ShellDecision.ALLOW_CONVERSATION && !visible.request.source.hasConversation()) return false;
+            if (decision == ShellDecision.ALLOW_CONVERSATION_FULL
+                    && (!visible.request.source.hasConversation() || !visible.request.category.isPrivileged())) return false;
             if (decision == ShellDecision.ALLOW_10MIN && !visible.request.category.allowsGlobalLease()) return false;
             CommandApprovalQueue.Snapshot before = commandApprovals.status(visible.request.id,
                     visible.request.source.getRootSessionId(), visible.request.source.getSessionId());
@@ -2042,6 +2045,7 @@ public final class HttpShellService {
             CommandApprovalQueue.Decision choice;
             if (decision == ShellDecision.ALLOW_ONCE) choice = CommandApprovalQueue.Decision.ALLOW_ONCE;
             else if (decision == ShellDecision.ALLOW_CONVERSATION) choice = CommandApprovalQueue.Decision.ALLOW_CONVERSATION;
+            else if (decision == ShellDecision.ALLOW_CONVERSATION_FULL) choice = CommandApprovalQueue.Decision.ALLOW_CONVERSATION_FULL;
             else if (decision == ShellDecision.ALLOW_10MIN) choice = CommandApprovalQueue.Decision.ALLOW_GLOBAL;
             else choice = CommandApprovalQueue.Decision.DENY;
             CommandApprovalQueue.Snapshot outcome = commandApprovals.decide(visible.request.id, choice);
@@ -2818,19 +2822,19 @@ public final class HttpShellService {
         String overlayPrefix;
         String overlayHint;
         if (category == CommandApprovalQueue.Category.HOST_EXEC) {
-            defaultTitle = "🛡️ 宿主操作确认";
+            defaultTitle = "宿主操作确认";
             allowLabel = "允许本次";
-            overlayPrefix = "🛡 宿主操作：";
-            overlayHint = "容器请求执行 Android 宿主命令，是否允许？";
+            overlayPrefix = "宿主操作：";
+            overlayHint = "Agent操作手机外部环境";
         } else if (category == CommandApprovalQueue.Category.STORAGE_MOUNT) {
-            defaultTitle = "📂 共享存储挂载确认";
+            defaultTitle = "共享存储挂载确认";
             allowLabel = "临时授权(10分钟)";
-            overlayPrefix = "📂 挂载共享存储：";
+            overlayPrefix = "挂载共享存储：";
             overlayHint = "申请挂载完整手机共享存储（本次10分钟），是否允许？";
         } else {
-            defaultTitle = "⚠️ 危险命令确认";
+            defaultTitle = "危险命令确认";
             allowLabel = "允许一次";
-            overlayPrefix = "⚠ 请求执行：";
+            overlayPrefix = "请求执行：";
             overlayHint = "守门人：这条命令要执行吗？";
         }
         // Never reinterpret user-provided storage reasons or legacy arguments as UI instructions.
@@ -2856,6 +2860,10 @@ public final class HttpShellService {
                 .setData(Uri.parse("dsha://approval/" + epoch))
                 .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                 .putExtra(ConfirmReceiver.EXTRA_EPOCH, epoch);
+        Intent allowFullI = new Intent(ctx, ConfirmReceiver.class).setAction(ConfirmReceiver.ACTION_ALLOW_CONVERSATION_FULL)
+                .setData(Uri.parse("dsha://approval/" + epoch))
+                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                .putExtra(ConfirmReceiver.EXTRA_EPOCH, epoch);
         Intent denyI = new Intent(ctx, ConfirmReceiver.class).setAction(ConfirmReceiver.ACTION_DENY)
                 .setData(Uri.parse("dsha://approval/" + epoch))
                 .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
@@ -2867,6 +2875,8 @@ public final class HttpShellService {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         PendingIntent allowConvPi = PendingIntent.getBroadcast(ctx, 34, allowConvI,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent allowFullPi = PendingIntent.getBroadcast(ctx, 35, allowFullI,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         PendingIntent denyPi = PendingIntent.getBroadcast(ctx, 32, denyI,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
@@ -2877,12 +2887,10 @@ public final class HttpShellService {
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(info.detail))
                 .setContentIntent(contentPi)
                 .addAction(0, allowLabel, allowPi);
-        if (category == CommandApprovalQueue.Category.STORAGE_MOUNT) {
+        if (category.isPrivileged()) {
             if (request.source.hasConversation()) {
-                cb.addAction(0, "对话授权", allowConvPi);
+                cb.addAction(0, "完整授权", allowFullPi);
             }
-        } else if (category == CommandApprovalQueue.Category.HOST_EXEC) {
-            cb.addAction(0, "10分钟宿主授权", allow10MinPi);
         } else {
             cb.addAction(0, "10分钟授权", allow10MinPi);
         }

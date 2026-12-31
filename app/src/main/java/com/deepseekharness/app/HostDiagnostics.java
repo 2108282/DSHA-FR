@@ -11,7 +11,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Only validated HostAction tuples may reach Android tools. Never execute the displayed text. */
 final class HostDiagnostics {
-    private static final int MAX_PAYLOAD_LEN = 2048;
+    private static final int MAX_PAYLOAD_LEN = 32768;
     private static final int MAX_STDOUT_BYTES = 1024 * 1024;
     private static final int MAX_STDERR_BYTES = 64 * 1024;
 
@@ -72,7 +72,7 @@ final class HostDiagnostics {
             }
             if (!closed || token.length() == 0) throw new IllegalArgumentException();
             out.add(token.toString());
-            if (out.size() > 16) throw new IllegalArgumentException();
+            if (out.size() > HostAction.MAX_ARGS) throw new IllegalArgumentException();
             if (i == n - 1) break;
             if (s.charAt(i++) != ',') throw new IllegalArgumentException();
         }
@@ -147,22 +147,7 @@ final class HostDiagnostics {
     }
 
     static Result perform(HostAction action, Runner runner) {
-        String[] a = action.argv();
-        if (action.kind == HostAction.Kind.FORCE_STOP) {
-            return runner.call("am", "force-stop", "--user", "0", a[2]);
-        }
-        if (a[0].equals("settings") && !a[2].equals("global")) {
-            if (!"0".equals(runner.call("am", "get-current-user").output())) {
-                return Result.error(126, "仅支持前台为机主（用户 0）时访问该设置");
-            }
-            String[] pinned = new String[a.length + 2];
-            pinned[0] = "settings";
-            pinned[1] = "--user";
-            pinned[2] = "0";
-            System.arraycopy(a, 1, pinned, 3, a.length - 1);
-            return runner.call(pinned);
-        }
-        return runner.call(a);
+        return runner.call(action.argv());
     }
 
     static String shellQuote(String token) {
@@ -180,14 +165,17 @@ final class HostDiagnostics {
             }
         }
         String[] execArgs = args.clone();
-        execArgs[0] = "/system/bin/" + execArgs[0];
         ProcessBuilder builder;
-        if (execArgs[0].equals("/system/bin/getprop")) {
+        if (execArgs[0].equals("getprop")) {
+            execArgs[0] = "/system/bin/getprop";
             builder = new ProcessBuilder(execArgs);
         } else {
+            if (!execArgs[0].startsWith("/") && new java.io.File("/system/bin/" + execArgs[0]).isFile()) {
+                execArgs[0] = "/system/bin/" + execArgs[0];
+            }
             StringBuilder cmdLine = new StringBuilder("exec /system/bin/timeout -s KILL 10");
             for (String token : execArgs) cmdLine.append(' ').append(shellQuote(token));
-            builder = new ProcessBuilder("su", "-c", cmdLine.toString());
+            builder = new ProcessBuilder("su", "-mm", "-c", cmdLine.toString());
         }
         Process process = null;
         try {

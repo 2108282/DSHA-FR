@@ -18,7 +18,7 @@ while [ $# -gt 0 ]; do
     --guard) FORCE=2; shift ;;
     --category) [ $# -ge 2 ] || { echo "已拒绝: --category 缺少参数" >&2; exit 1; }; CATEGORY="$2"; shift 2 ;;
     --host-payload)
-      if [ "$#" -lt 2 ] || [ -n "$HOST_PAYLOAD" ] || ! [[ "$2" =~ ^[a-zA-Z0-9_-]{1,512}$ ]] || (( ${#2} % 4 == 1 )); then
+      if [ "$#" -lt 2 ] || [ -n "$HOST_PAYLOAD" ] || ! [[ "$2" =~ ^[a-zA-Z0-9_-]+$ ]] || (( ${#2} > 32768 || ${#2} % 4 == 1 )); then
         echo "已拒绝: --host-payload 需要无填充 base64url 参数" >&2; exit 1
       fi
       HOST_PAYLOAD="$2"; shift 2 ;;
@@ -129,7 +129,7 @@ approval_cancel() {
 }
 trap 'approval_cancel; exit 1' INT TERM HUP
 
-SUBMIT_FIELDS=("${OWNER_FIELDS[@]}" "cmd=$CMD" "force=$FORCE" "conversation_title=$CONVERSATION_TITLE" "agent_title=$AGENT_TITLE" "source_proof=${DSHA_APPROVAL_PROOF:-}")
+SUBMIT_FIELDS=("${OWNER_FIELDS[@]}" "cmd=$CMD" "force=$FORCE" "conversation_title=$CONVERSATION_TITLE" "agent_title=$AGENT_TITLE" "source_proof=${DSH_APPROVAL_PROOF:-}")
 if [ "$CATEGORY" != danger_command ]; then SUBMIT_FIELDS+=("execution_protocol=1"); fi
 if [ -n "$HOST_PAYLOAD" ]; then SUBMIT_FIELDS+=("host_payload=$HOST_PAYLOAD"); fi
 

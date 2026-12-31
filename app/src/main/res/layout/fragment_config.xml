@@ -23,7 +23,7 @@
         android:paddingTop="14dp"
         android:paddingBottom="96dp">
 
-        <!-- ========== 卡片 1: 行为与系统直通 (4大单独开关列表: ModernCardView + DshaToggle) ========== -->
+        <!-- ========== 卡片 1: 行为与系统直通 (3大单独开关列表: ModernCardView + DshaToggle) ========== -->
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -43,244 +43,6 @@
             android:clipToOutline="true"
             android:orientation="vertical"
             app:cardRadius="18dp">
-
-            <!-- 1.1 受限 Root 模式 -->
-            <LinearLayout
-                android:id="@+id/config_row_restricted_root"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:background="?attr/selectableItemBackground"
-                android:clickable="true"
-                android:filterTouchesWhenObscured="true"
-                android:focusable="true"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingHorizontal="16dp"
-                android:paddingVertical="14dp">
-
-                <FrameLayout
-                    android:layout_width="38dp"
-                    android:layout_height="38dp"
-                    android:background="@drawable/bg_settings_icon_box">
-
-                    <ImageView
-                        android:layout_width="20dp"
-                        android:layout_height="20dp"
-                        android:layout_gravity="center"
-                        android:contentDescription="受限 Root 模式"
-                        android:src="@drawable/ic_settings_shield"
-                        app:tint="@color/primary" />
-                </FrameLayout>
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="12dp"
-                    android:layout_weight="1"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="受限 Root 模式"
-                        android:textColor="@color/text"
-                        android:textSize="15sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="1dp"
-                        android:text="默认开启，仅裁剪 DSH 的 5 项权限，宿主操作由 APK 审批代执行。关闭恢复原权限和宿主命令用法，仍保留三类审批。"
-                        android:textColor="@color/text_muted"
-                        android:textSize="12sp" />
-
-                    <TextView
-                        android:id="@+id/config_restricted_root_status"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="2dp"
-                        android:text="正在读取下次启动设置…"
-                        android:textColor="@color/text_muted"
-                        android:textSize="12sp" />
-                </LinearLayout>
-
-                <com.deepseekharness.app.ui.DshaToggle
-                    android:id="@+id/config_toggle_restricted_root"
-                    android:contentDescription="受限 Root 模式"
-                    android:filterTouchesWhenObscured="true"
-                    android:enabled="false"
-                    android:layout_width="44dp"
-                    android:layout_height="26dp"
-                    android:layout_marginStart="8dp" />
-            </LinearLayout>
-
-            <View
-                android:layout_width="match_parent"
-                android:layout_height="1dp"
-                android:layout_marginStart="66dp"
-                android:background="@color/line_soft" />
-
-            <!-- 1.1 危险命令拦截 -->
-            <LinearLayout
-                android:id="@+id/config_row_confirm_shell"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:background="?attr/selectableItemBackground"
-                android:clickable="true"
-                android:focusable="true"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingHorizontal="16dp"
-                android:paddingVertical="14dp">
-
-                <FrameLayout
-                    android:layout_width="38dp"
-                    android:layout_height="38dp"
-                    android:background="@drawable/bg_settings_icon_box">
-
-                    <ImageView
-                        android:layout_width="20dp"
-                        android:layout_height="20dp"
-                        android:layout_gravity="center"
-                        android:contentDescription="危险命令拦截"
-                        android:src="@drawable/ic_settings_shield"
-                        app:tint="@color/primary" />
-                </FrameLayout>
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="12dp"
-                    android:layout_weight="1"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="危险命令拦截"
-                        android:textColor="@color/text"
-                        android:textSize="15sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="1dp"
-                        android:text="删除/格式化/卸载/重启等拦截弹窗"
-                        android:textColor="@color/text_muted"
-                        android:textSize="12sp" />
-                </LinearLayout>
-
-                <com.deepseekharness.app.ui.DshaToggle
-                    android:id="@+id/config_toggle_confirm_shell"
-                    android:layout_width="44dp"
-                    android:layout_height="26dp"
-                    android:layout_marginStart="8dp" />
-            </LinearLayout>
-
-            <View
-                android:layout_width="match_parent"
-                android:layout_height="1dp"
-                android:layout_marginStart="66dp"
-                android:background="@color/line_soft" />
-
-            <!-- 1.1b 全局挂载共享存储（默认关闭：仅挂载 /sdcard/Download/DSHA，其余按需 10 分钟临时挂载） -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical">
-
-                <LinearLayout
-                    android:id="@+id/config_row_storage_global"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:background="?attr/selectableItemBackground"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingHorizontal="16dp"
-                    android:paddingVertical="14dp">
-
-                    <FrameLayout
-                        android:layout_width="38dp"
-                        android:layout_height="38dp"
-                        android:background="@drawable/bg_settings_icon_box">
-
-                        <ImageView
-                            android:layout_width="20dp"
-                            android:layout_height="20dp"
-                            android:layout_gravity="center"
-                            android:contentDescription="全局挂载共享存储"
-                            android:src="@drawable/ic_settings_database"
-                            app:tint="@color/primary" />
-                    </FrameLayout>
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="12dp"
-                        android:layout_weight="1"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="全局挂载共享存储"
-                            android:textColor="@color/text"
-                            android:textSize="15sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:id="@+id/config_storage_status"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="1dp"
-                            android:text="基础模式：仅挂载 /sdcard/Download/DSHA，完整存储按需申请（10分钟）"
-                            android:textColor="@color/text_muted"
-                            android:textSize="12sp" />
-                    </LinearLayout>
-
-                    <com.deepseekharness.app.ui.DshaToggle
-                        android:id="@+id/config_toggle_storage_global"
-                        android:layout_width="44dp"
-                        android:layout_height="26dp"
-                        android:layout_marginStart="8dp" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:id="@+id/config_storage_temp_bar"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingStart="66dp"
-                    android:paddingEnd="16dp"
-                    android:paddingBottom="12dp"
-                    android:visibility="gone">
-
-                    <Button
-                        android:id="@+id/config_btn_storage_release"
-                        android:layout_width="wrap_content"
-                        android:layout_height="34dp"
-                        android:background="@drawable/m3_btn_tonal_small"
-                        android:minHeight="0dp"
-                        android:paddingHorizontal="14dp"
-                        android:stateListAnimator="@animator/btn_press_scale"
-                        android:text="立即解除临时挂载"
-                        android:textAllCaps="false"
-                        android:textColor="@color/primary"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-            </LinearLayout>
-
-            <View
-                android:layout_width="match_parent"
-                android:layout_height="1dp"
-                android:layout_marginStart="66dp"
-                android:background="@color/line_soft" />
 
             <!-- 1.2 休眠模式：达到闲置阈值后仍须通过任务复核 -->
             <LinearLayout
@@ -464,7 +226,7 @@
 
         </com.deepseekharness.app.ui.ModernCardView>
 
-        <!-- ========== 卡片: 高危操作 (物理块设备防砖隔离即时控制 & 全局穿透开关) ========== -->
+        <!-- ========== 卡片: 容器权限 (拦截总开关 / 完整 Root / 存储挂载 / 分区隔离) ========== -->
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -472,7 +234,7 @@
             android:layout_marginTop="16dp"
             android:layout_marginBottom="4dp"
             android:letterSpacing="0.09"
-            android:text="高危操作"
+            android:text="容器权限"
             android:textAllCaps="true"
             android:textColor="#E53935"
             android:textSize="12sp"
@@ -484,6 +246,70 @@
             android:clipToOutline="true"
             android:orientation="vertical"
             app:cardRadius="18dp">
+
+            <!-- 0. 危险命令拦截（总开关：涵盖危险命令、宿主代执行/弱拦截、共享存储按需挂载） -->
+            <LinearLayout
+                android:id="@+id/config_row_confirm_shell"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="?attr/selectableItemBackground"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="16dp"
+                android:paddingVertical="14dp">
+
+                <FrameLayout
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
+                    android:background="@drawable/bg_settings_icon_box">
+
+                    <ImageView
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:layout_gravity="center"
+                        android:contentDescription="危险命令拦截"
+                        android:src="@drawable/ic_settings_shield"
+                        app:tint="#E53935" />
+                </FrameLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="12dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="危险命令拦截"
+                        android:textColor="@color/text"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="1dp"
+                        android:text="开启后拦截危险命令、宿主操作及共享存储挂载；关闭则全部免弹窗放行"
+                        android:textColor="@color/text_muted"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <com.deepseekharness.app.ui.DshaToggle
+                    android:id="@+id/config_toggle_confirm_shell"
+                    android:layout_width="44dp"
+                    android:layout_height="26dp"
+                    android:layout_marginStart="8dp" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="0.6dp"
+                android:layout_marginStart="66dp"
+                android:background="@color/line" />
 
             <!-- 1. 物理块设备防砖隔离即时开关 (临时按钮) -->
             <LinearLayout
@@ -639,6 +465,180 @@
                     android:textColor="@color/text_secondary"
                     android:textSize="12.5sp"
                     android:textStyle="bold" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="0.6dp"
+                android:layout_marginStart="66dp"
+                android:background="@color/line" />
+
+            <!-- 3. 完整 Root（关闭为受限 Root，打开为完整 Root） -->
+            <LinearLayout
+                android:id="@+id/config_row_restricted_root"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="?attr/selectableItemBackground"
+                android:clickable="true"
+                android:filterTouchesWhenObscured="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="16dp"
+                android:paddingVertical="14dp">
+
+                <FrameLayout
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
+                    android:background="@drawable/bg_settings_icon_box">
+
+                    <ImageView
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:layout_gravity="center"
+                        android:contentDescription="完整 Root"
+                        android:src="@drawable/ic_settings_shield"
+                        app:tint="#E53935" />
+                </FrameLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="12dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="完整 Root"
+                        android:textColor="@color/text"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="1dp"
+                        android:text="关闭为受限 Root（宿主命令经终端审批代执行）&#10;打开为完整 Root，所有拦截设置都有被绕过的风险"
+                        android:textColor="@color/text_muted"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/config_restricted_root_status"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="修改后重启核心生效"
+                        android:textColor="@color/text_muted"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <com.deepseekharness.app.ui.DshaToggle
+                    android:id="@+id/config_toggle_restricted_root"
+                    android:contentDescription="完整 Root"
+                    android:filterTouchesWhenObscured="true"
+                    android:enabled="false"
+                    android:layout_width="44dp"
+                    android:layout_height="26dp"
+                    android:layout_marginStart="8dp" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="0.6dp"
+                android:layout_marginStart="66dp"
+                android:background="@color/line" />
+
+            <!-- 4. 全局挂载共享存储（默认关闭：仅挂载 /sdcard/Download/DSHA，其余按需 10 分钟临时挂载） -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <LinearLayout
+                    android:id="@+id/config_row_storage_global"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="?attr/selectableItemBackground"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="16dp"
+                    android:paddingVertical="14dp">
+
+                    <FrameLayout
+                        android:layout_width="38dp"
+                        android:layout_height="38dp"
+                        android:background="@drawable/bg_settings_icon_box">
+
+                        <ImageView
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:layout_gravity="center"
+                            android:contentDescription="全局挂载共享存储"
+                            android:src="@drawable/ic_settings_database"
+                            app:tint="#E53935" />
+                    </FrameLayout>
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="12dp"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="全局挂载共享存储"
+                            android:textColor="@color/text"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/config_storage_status"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="1dp"
+                            android:text="基础模式：仅挂载 /sdcard/Download/DSHA，完整存储按需申请（10分钟）"
+                            android:textColor="@color/text_muted"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <com.deepseekharness.app.ui.DshaToggle
+                        android:id="@+id/config_toggle_storage_global"
+                        android:layout_width="44dp"
+                        android:layout_height="26dp"
+                        android:layout_marginStart="8dp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/config_storage_temp_bar"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="66dp"
+                    android:paddingEnd="16dp"
+                    android:paddingBottom="12dp"
+                    android:visibility="gone">
+
+                    <Button
+                        android:id="@+id/config_btn_storage_release"
+                        android:layout_width="wrap_content"
+                        android:layout_height="34dp"
+                        android:background="@drawable/m3_btn_tonal_small"
+                        android:minHeight="0dp"
+                        android:paddingHorizontal="14dp"
+                        android:stateListAnimator="@animator/btn_press_scale"
+                        android:text="立即解除临时挂载"
+                        android:textAllCaps="false"
+                        android:textColor="@color/primary"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
             </LinearLayout>
 
         </com.deepseekharness.app.ui.ModernCardView>

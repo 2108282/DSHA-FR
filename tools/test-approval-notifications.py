@@ -252,7 +252,7 @@ class SyntaxProbe {
 
     def test_notification_identity_contains_epoch(self):
         text = (JAVA / 'HttpShellService.java').read_text()
-        for signature, expected in (('private void showConfirmNotification(', 4),
+        for signature, expected in (('private void showConfirmNotification(', 5),
                                    ('private void showApprovalWaitingNotification(String title, String reason, long myEpoch)', 2)):
             notification = method(text, signature)
             count = 0
@@ -264,8 +264,9 @@ class SyntaxProbe {
             self.assertEqual(count, expected)
         notification = method(text, 'private void showConfirmNotification(')
         self.assertEqual(re.findall(r'\.addAction\(0, "([^"]+)"', notification),
-                         ['对话授权', '10分钟宿主授权', '10分钟授权', '拒绝'])
-        self.assertIn('ALLOW_CONVERSATION', notification)
+                         ['完整授权', '10分钟授权', '拒绝'])
+        self.assertIn('ALLOW_CONVERSATION_FULL', notification)
+        self.assertNotIn('10分钟宿主授权', notification)
         self.assertIn('allowLabel = "临时授权(10分钟)"', notification)
 
 
@@ -437,6 +438,10 @@ public final class HttpShellService {
      check(!p.resolveConfirm(choice, old - 1), "Accepted old epoch");
      check(!p.resolveConfirm(null, old), "Accepted null decision");
      eq(0, p.grants); eq(0, ConfirmReceiver.submitted);
+     if (choice == ShellDecision.ALLOW_CONVERSATION_FULL) {
+       check(!p.resolveConfirm(choice, old), "DANGER_COMMAND must reject ALLOW_CONVERSATION_FULL");
+       continue;
+     }
      check(p.resolveConfirm(choice, old), "Current native decision rejected: " + choice);
      int dismissals = p.dismissals;
      check(!p.resolveConfirm(choice, old), "Duplicate click accepted");
@@ -646,7 +651,8 @@ public final class HttpShellService {
     p.restricted = false;
     result(p.wire("submit", item, "root", "child", read), "FORBIDDEN");
     result(p.wire("submit", item, "root", "child", legacy), "QUEUED");
-    p.pump(); check(p.resolveConfirm(ShellDecision.ALLOW_10MIN, p.epoch()), "legacy approval");
+    p.pump(); check(!p.resolveConfirm(ShellDecision.ALLOW_10MIN, p.epoch()), "host_exec must reject 10-min global lease");
+    check(p.resolveConfirm(ShellDecision.ALLOW_ONCE, p.epoch()), "legacy approval");
     result(p.appDiagnosticExecute(ref), "FORBIDDEN");
     p.restricted = true;
     result(p.appDiagnosticExecute(ref), "FORBIDDEN");
@@ -665,7 +671,16 @@ public final class HttpShellService {
         check(p.wire("status", item, "root", "child", host).contains("SUCCEEDED"), "result mismatch");
     }
     eq(4, p.diagnostics);
-    result(p.wire("submit", id(), "root", "child", host + "&host_payload=" + encode("[\"dsha-system\",\"reboot\"]")), "UNSUPPORTED_ACTION");
+    // No whitelist/blacklist: arbitrary structured host commands pass through under active grant.
+    item = id();
+    ref = "?request_id=" + item + "&root_session_id=root&session_id=child" + host;
+    result(p.wire("submit", item, "root", "child", host + "&host_payload=" + encode("[\"nsenter\",\"-t\",\"1\",\"-m\",\"sh\"]")), "YES");
+    check(p.appDiagnosticExecute(ref).contains("exit_code"), "nsenter receipt");
+    eq(5, p.diagnostics);
+    // Turning off master switch (危险命令拦截) auto-allows both host_exec and storage_mount without popup.
+    HttpShellService off = fresh(); off.enabled = false;
+    result(off.wire("submit", id(), "root", "child", host + "&host_payload=" + encode("[\"nsenter\",\"-t\",\"1\",\"-m\",\"id\"]")), "YES");
+    result(off.wire("submit", id(), "root", "child", "&category=storage_mount&execution_protocol=1&cmd=" + enc("读取相册")), "YES");
   }
   static void privilegedActions() {
     HttpShellService p = fresh();
@@ -675,8 +690,8 @@ public final class HttpShellService {
     String id = id();
     String ref = "?request_id=" + id + "&root_session_id=root&session_id=child" + host;
     result(p.wire("submit", id, "root", "child", "&category=host_exec" + payload), "UPGRADE_REQUIRED");
-    for (String bad : new String[]{"", "!!", encode("[]"), encode("[\"cmd\",\"window size\"]"),
-            encode("[\"getprop\",\"ro.product.model\",1]"), encode("[\"sh\",\"id\"]")}) {
+    for (String bad : new String[]{"", "!!", encode("[]"),
+            encode("[\"getprop\",\"ro.product.model\",1]"), encode("[\"\"]")}) {
         result(p.wire("submit", id, "root", "child", host + "&host_payload=" + bad), "UNSUPPORTED_ACTION");
     }
     result(p.wire("submit", id, "root", "child", host + payload + "&cmd=spoof"), "QUEUED");
