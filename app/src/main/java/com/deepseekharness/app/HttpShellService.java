@@ -2022,17 +2022,17 @@ public final class HttpShellService {
 
     /** 大岛左侧图标视觉尺寸归一化比例（仅用于 imageTextInfoLeft，不影响小岛、AOD 和展开卡片）。 */
     private static float islandIconScale(ModelBrand brand) {
-        if (brand == null) return 0.92f;
+        if (brand == null) return 0.96f;
         return switch (brand.id) {
-            case "gemini"   -> 0.86f; // 原图 92%×92% → 约 79%×79%
-            case "claude"   -> 0.87f; // 原图 91%×91% → 约 79%×79%
-            case "qwen"     -> 0.89f; // 原图 89%×89% → 约 79%×79%
-            case "gpt"      -> 0.90f; // 原图 88%×87% → 约 79%×78%
-            case "grok"     -> 0.90f; // 原图 90%×86% → 约 81%×77%
-            case "kimi"     -> 0.92f; // 原图 86%×83% → 约 79%×76%
-            case "glm"      -> 0.96f; // 原图 90%×75% → 约 86%×72%
-            case "deepseek" -> 0.96f; // 原图 92%×68% → 约 88%×65%
-            default         -> 0.92f; // 原版鲸鱼 97%×73% → 约 89%×67%
+            case "gemini"   -> 0.91f; // 原图 92%×92% → 约 83%×83%
+            case "claude"   -> 0.92f; // 原图 91%×91% → 约 83%×83%
+            case "qwen"     -> 0.94f; // 原图 89%×89% → 约 83%×83%
+            case "gpt"      -> 0.95f; // 原图 88%×87% → 约 83%×83%
+            case "grok"     -> 0.94f; // 原图 90%×86% → 约 84%×81%
+            case "kimi"     -> 0.96f; // 原图 86%×83% → 约 83%×80%
+            case "glm"      -> 1.00f; // 原图 90%×75% → 约 90%×75%
+            case "deepseek" -> 1.00f; // 原图 92%×68% → 约 92%×68%
+            default         -> 0.96f; // 原版鲸鱼 97%×73% → 约 93%×70%
         };
     }
 
