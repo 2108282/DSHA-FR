@@ -132,6 +132,7 @@ export function apply(ctx) {
       return
     }
     const sent = last = { target, text, kind, time: Date.now() }
+    if (kind === 'running') target.lastRunning = target.view
     post(`/app/task/${kind}`, { title: kind === 'ask' ? '💬 助手提问' : '正在执行', text },
       () => !owner && last === sent && Boolean(target.view))
   }
@@ -224,16 +225,18 @@ export function apply(ctx) {
       return
     }
     if (type === 'decision') s.decisionAt = Date.now()
-    if (type === 'reasoning' || type === 'reset') return
+    // 正文只用于完成摘要；流式片段和最终正文均不更新运行卡。
+    if (type === 'reasoning' || type === 'reset' || type === 'text' || type === 'message') return
     const busy = activity(s)
     if (busy?.kind === 'approval') return render()
     if (busy?.kind === 'ask') return show(s, 'ask', busy.text, true)
     if (type === 'decision') return show(s, 'running', decisionText(value), true)
     if (type === 'tools') {
-      const text = busy?.text ?? (value ? '工具执行失败，正在处理' : '正在生成回复')
-      return show(s, 'running', text, last?.kind === 'ask')
+      if (busy || value) return show(s, 'running', busy?.text ?? '工具执行失败，正在处理', last?.kind === 'ask')
+      // 工具结束后保持原卡，不补发节流中的过期动作；提问结束则恢复原运行卡。
+      s.view = s.lastRunning ?? null
+      render(last?.kind === 'ask')
     }
-    if (!s.child && !busy && s.text.trim()) show(s, 'running', `正在生成回复: ${summary(s.text)}`)
   })
 
   // 3. 作用域注入 agents 服务，安全、非阻塞地管理 Agent 生命周期
