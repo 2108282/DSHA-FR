@@ -88,9 +88,24 @@ final class ModelBrand {
         return (brand != null ? brand : DEFAULT).color;
     }
 
-    /** 大岛右侧显示文案：仅对 4 字及以下短文案在末尾追加 •，不污染 ticker 与 TaskCapsule。 */
-    static String islandRightText(String capsuleText) {
+    /** 是否属于左侧较短的品牌组（Qwen/GLM/Grok/Kimi/GPT）：右侧不补 •，且完成/失败缩写为 4 字。 */
+    static boolean isShortBrand(ModelBrand brand) {
+        if (brand == null) return false;
+        return switch (brand.id) {
+            case "qwen", "glm", "grok", "kimi", "gpt" -> true;
+            default -> false;
+        };
+    }
+
+    /** 大岛右侧显示文案：按长短品牌组格式化，不污染 ticker、配色判定与 TaskCapsule。 */
+    static String islandRightText(ModelBrand brand, String capsuleText) {
         String t = (capsuleText == null || capsuleText.trim().isEmpty()) ? "正在执行" : capsuleText.trim();
+        if (isShortBrand(brand)) {
+            if ("任务已完成".equals(t)) return "任务完成";
+            if ("任务已失败".equals(t)) return "任务失败";
+            return t;
+        }
+        if ("任务已失败".equals(t)) return "任务未完成";
         return t.length() <= 4 ? t + "•" : t;
     }
 }

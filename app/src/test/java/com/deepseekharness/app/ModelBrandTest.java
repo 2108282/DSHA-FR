@@ -50,15 +50,43 @@ public class ModelBrandTest {
         assertEquals("#58A6FF", ModelBrand.islandHighlightColor(null, "执行命令"));
     }
 
-    @Test public void appendsBulletOnlyToShortRightIslandLabels() {
-        assertEquals("读取文件•", ModelBrand.islandRightText("读取文件"));
-        assertEquals("等待授权•", ModelBrand.islandRightText("等待授权"));
-        assertEquals("并行2项•", ModelBrand.islandRightText("并行2项"));
-        assertEquals("任务已完成", ModelBrand.islandRightText("任务已完成"));
-        assertEquals("任务已失败", ModelBrand.islandRightText("任务已失败"));
-        assertEquals("并行12项", ModelBrand.islandRightText("并行12项"));
-        assertEquals("正在执行•", ModelBrand.islandRightText(null));
-        assertEquals("正在执行•", ModelBrand.islandRightText("   "));
+    @Test public void formatsRightIslandLabelsByBrandWidthGroup() {
+        assertFalse(ModelBrand.isShortBrand(null));
+        assertFalse(ModelBrand.isShortBrand(ModelBrand.DEFAULT));
+        assertFalse(ModelBrand.isShortBrand(ModelBrand.DEEPSEEK));
+        assertFalse(ModelBrand.isShortBrand(ModelBrand.GEMINI));
+        assertFalse(ModelBrand.isShortBrand(ModelBrand.CLAUDE));
+        assertTrue(ModelBrand.isShortBrand(ModelBrand.QWEN));
+        assertTrue(ModelBrand.isShortBrand(ModelBrand.GLM));
+        assertTrue(ModelBrand.isShortBrand(ModelBrand.GROK));
+        assertTrue(ModelBrand.isShortBrand(ModelBrand.KIMI));
+        assertTrue(ModelBrand.isShortBrand(ModelBrand.GPT));
+
+        // 长名组：短文案末尾补 •；任务已失败改为任务未完成；其余不变
+        for (ModelBrand longBrand : new ModelBrand[] { null, ModelBrand.DEFAULT, ModelBrand.DEEPSEEK, ModelBrand.GEMINI, ModelBrand.CLAUDE }) {
+            assertEquals("读取文件•", ModelBrand.islandRightText(longBrand, "读取文件"));
+            assertEquals("等待授权•", ModelBrand.islandRightText(longBrand, "等待授权"));
+            assertEquals("并行2项•", ModelBrand.islandRightText(longBrand, "并行2项"));
+            assertEquals("任务已完成", ModelBrand.islandRightText(longBrand, "任务已完成"));
+            assertEquals("任务未完成", ModelBrand.islandRightText(longBrand, "任务已失败"));
+            assertEquals("任务已停止", ModelBrand.islandRightText(longBrand, "任务已停止"));
+            assertEquals("并行12项", ModelBrand.islandRightText(longBrand, "并行12项"));
+            assertEquals("正在执行•", ModelBrand.islandRightText(longBrand, null));
+            assertEquals("正在执行•", ModelBrand.islandRightText(longBrand, "   "));
+        }
+
+        // 短名组：去掉 •；任务已完成/失败缩写为 4 字；其余不变
+        for (ModelBrand shortBrand : new ModelBrand[] { ModelBrand.QWEN, ModelBrand.GLM, ModelBrand.GROK, ModelBrand.KIMI, ModelBrand.GPT }) {
+            assertEquals("读取文件", ModelBrand.islandRightText(shortBrand, "读取文件"));
+            assertEquals("等待授权", ModelBrand.islandRightText(shortBrand, "等待授权"));
+            assertEquals("并行2项", ModelBrand.islandRightText(shortBrand, "并行2项"));
+            assertEquals("任务完成", ModelBrand.islandRightText(shortBrand, "任务已完成"));
+            assertEquals("任务失败", ModelBrand.islandRightText(shortBrand, "任务已失败"));
+            assertEquals("任务已停止", ModelBrand.islandRightText(shortBrand, "任务已停止"));
+            assertEquals("并行12项", ModelBrand.islandRightText(shortBrand, "并行12项"));
+            assertEquals("正在执行", ModelBrand.islandRightText(shortBrand, null));
+            assertEquals("正在执行", ModelBrand.islandRightText(shortBrand, "   "));
+        }
     }
 
     private static void assertBrand(String id, String label, String color, ModelBrand actual) {

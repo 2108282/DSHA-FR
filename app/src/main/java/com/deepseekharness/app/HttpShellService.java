@@ -2209,7 +2209,7 @@ public final class HttpShellService {
             org.json.JSONObject imageTextInfoRight = new org.json.JSONObject();
             imageTextInfoRight.put("type", 2);
             org.json.JSONObject rightTextInfo = new org.json.JSONObject();
-            rightTextInfo.put("title", ModelBrand.islandRightText(capsuleText));
+            rightTextInfo.put("title", ModelBrand.islandRightText(activeBrand, capsuleText));
             rightTextInfo.put("showHighlightColor", statusHighlight);
             imageTextInfoRight.put("textInfo", rightTextInfo);
 
