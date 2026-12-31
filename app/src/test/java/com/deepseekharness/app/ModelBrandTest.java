@@ -31,10 +31,13 @@ public class ModelBrandTest {
         assertBrand("default", "大肥鱼", "#58A6FF", ModelBrand.resolve("unknown", "local-llama-3"));
     }
 
-    @Test public void switchesToRedOrAmberOnlyOnErrorOrWaitingStates() {
+    @Test public void switchesToStatusColorOnlyOnErrorOrWaitingStates() {
         assertEquals("#D97757", ModelBrand.islandHighlightColor(ModelBrand.CLAUDE, "读取文件"));
-        assertEquals("#4D6BFE", ModelBrand.islandHighlightColor(ModelBrand.DEEPSEEK, "任务已完成"));
         assertEquals("#FFFFFF", ModelBrand.islandHighlightColor(ModelBrand.GPT, "分析任务"));
+        assertFalse(ModelBrand.isStatusHighlight("读取文件"));
+        assertFalse(ModelBrand.isStatusHighlight("分析任务"));
+        assertEquals("#4D6BFE", ModelBrand.islandHighlightColor(ModelBrand.DEEPSEEK, "任务已完成"));
+        assertFalse(ModelBrand.isStatusHighlight("任务已完成"));
         assertEquals("#FF453A", ModelBrand.islandHighlightColor(ModelBrand.CLAUDE, "任务已失败"));
         assertEquals("#FF453A", ModelBrand.islandHighlightColor(ModelBrand.GEMINI, "任务已停止"));
         assertEquals("#FF453A", ModelBrand.islandHighlightColor(ModelBrand.DEEPSEEK, "连接已断开"));
@@ -42,7 +45,20 @@ public class ModelBrandTest {
         assertEquals("#FFB800", ModelBrand.islandHighlightColor(ModelBrand.KIMI, "等待回答"));
         assertEquals("#FFB800", ModelBrand.islandHighlightColor(ModelBrand.GLM, "单步失败"));
         assertEquals("#FFB800", ModelBrand.islandHighlightColor(ModelBrand.GROK, "长度已超限"));
+        assertTrue(ModelBrand.isStatusHighlight("任务已失败"));
+        assertTrue(ModelBrand.isStatusHighlight("等待授权"));
         assertEquals("#58A6FF", ModelBrand.islandHighlightColor(null, "执行命令"));
+    }
+
+    @Test public void appendsBulletOnlyToShortRightIslandLabels() {
+        assertEquals("读取文件•", ModelBrand.islandRightText("读取文件"));
+        assertEquals("等待授权•", ModelBrand.islandRightText("等待授权"));
+        assertEquals("并行2项•", ModelBrand.islandRightText("并行2项"));
+        assertEquals("任务已完成", ModelBrand.islandRightText("任务已完成"));
+        assertEquals("任务已失败", ModelBrand.islandRightText("任务已失败"));
+        assertEquals("并行12项", ModelBrand.islandRightText("并行12项"));
+        assertEquals("正在执行•", ModelBrand.islandRightText(null));
+        assertEquals("正在执行•", ModelBrand.islandRightText("   "));
     }
 
     private static void assertBrand(String id, String label, String color, ModelBrand actual) {

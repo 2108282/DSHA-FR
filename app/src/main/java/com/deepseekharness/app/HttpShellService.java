@@ -1971,6 +1971,7 @@ public final class HttpShellService {
     private static volatile android.graphics.drawable.Icon sCachedWhaleIcon = null;
     private static final java.util.Map<String, android.graphics.Bitmap> sCachedBrandBmps = new java.util.HashMap<>();
     private static final java.util.Map<String, android.graphics.drawable.Icon> sCachedBrandIcons = new java.util.HashMap<>();
+    private static final java.util.Map<String, android.graphics.drawable.Icon> sCachedBrandIslandIcons = new java.util.HashMap<>();
     private static volatile android.graphics.drawable.Icon sCachedCheckIcon = null;
     private static volatile android.graphics.drawable.Icon sCachedCloseIcon = null;
     private static volatile long sLastRunningNotifTime = 0L;
@@ -2017,6 +2018,59 @@ public final class HttpShellService {
             if (sCachedWhaleIcon != null) return sCachedWhaleIcon;
         }
         return Build.VERSION.SDK_INT >= 23 ? android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_whale_logo) : null;
+    }
+
+    /** 大岛左侧图标视觉尺寸归一化比例（仅用于 imageTextInfoLeft，不影响小岛、AOD 和展开卡片）。 */
+    private static float islandIconScale(ModelBrand brand) {
+        if (brand == null) return 0.92f;
+        return switch (brand.id) {
+            case "gemini"   -> 0.86f; // 原图 92%×92% → 约 79%×79%
+            case "claude"   -> 0.87f; // 原图 91%×91% → 约 79%×79%
+            case "qwen"     -> 0.89f; // 原图 89%×89% → 约 79%×79%
+            case "gpt"      -> 0.90f; // 原图 88%×87% → 约 79%×78%
+            case "grok"     -> 0.90f; // 原图 90%×86% → 约 81%×77%
+            case "kimi"     -> 0.92f; // 原图 86%×83% → 约 79%×76%
+            case "glm"      -> 0.96f; // 原图 90%×75% → 约 86%×72%
+            case "deepseek" -> 0.96f; // 原图 92%×68% → 约 88%×65%
+            default         -> 0.92f; // 原版鲸鱼 97%×73% → 约 89%×67%
+        };
+    }
+
+    private static android.graphics.drawable.Icon createPaddedIslandIcon(android.graphics.Bitmap src, float scale) {
+        if (Build.VERSION.SDK_INT < 23 || src == null) return null;
+        try {
+            int w = src.getWidth();
+            int h = src.getHeight();
+            if (w <= 0 || h <= 0) return null;
+            float s = Math.max(0.4f, Math.min(1.0f, scale));
+            android.graphics.Bitmap out = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas canvas = new android.graphics.Canvas(out);
+            float dw = w * s;
+            float dh = h * s;
+            float left = (w - dw) / 2f;
+            float top = (h - dh) / 2f;
+            android.graphics.RectF dst = new android.graphics.RectF(left, top, left + dw, top + dh);
+            android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG | android.graphics.Paint.FILTER_BITMAP_FLAG);
+            canvas.drawBitmap(src, null, dst, paint);
+            return android.graphics.drawable.Icon.createWithBitmap(out);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static synchronized android.graphics.drawable.Icon getBrandIslandIcon(Context ctx, ModelBrand brand) {
+        android.graphics.Bitmap src = getBrandBitmap(ctx, brand);
+        ModelBrand active = (brand != null) ? brand : ModelBrand.DEFAULT;
+        if (Build.VERSION.SDK_INT >= 23) {
+            android.graphics.drawable.Icon cached = sCachedBrandIslandIcons.get(active.id);
+            if (cached != null) return cached;
+            android.graphics.drawable.Icon padded = createPaddedIslandIcon(src, islandIconScale(active));
+            if (padded != null) {
+                sCachedBrandIslandIcons.put(active.id, padded);
+                return padded;
+            }
+        }
+        return getBrandIcon(ctx, active);
     }
 
     private static android.graphics.drawable.Icon createRoundedBackgroundIcon(Context context, int drawableResId, int iconColor, int backgroundColor, float paddingFactor) {
@@ -2128,6 +2182,7 @@ public final class HttpShellService {
             paramV2.put("aodPic", "miui.focus.pic_big_island");
 
             String statusColor = TaskCapsule.color(capsuleText);
+            boolean statusHighlight = ModelBrand.isStatusHighlight(capsuleText);
             String highlightColor = ModelBrand.islandHighlightColor(activeBrand, capsuleText);
 
             org.json.JSONObject island = new org.json.JSONObject();
@@ -2141,21 +2196,21 @@ public final class HttpShellService {
             if (brandBmp != null) {
                 org.json.JSONObject leftPicInfo = new org.json.JSONObject();
                 leftPicInfo.put("type", 1);
-                leftPicInfo.put("pic", "miui.focus.pic_big_island");
+                leftPicInfo.put("pic", "miui.focus.pic_island_left");
                 leftImgText.put("picInfo", leftPicInfo);
             }
 
             org.json.JSONObject leftTextInfo = new org.json.JSONObject();
             leftTextInfo.put("title", activeBrand.label);
-            leftTextInfo.put("showHighlightColor", true);
+            leftTextInfo.put("showHighlightColor", !statusHighlight);
             leftImgText.put("textInfo", leftTextInfo);
             bigIslandArea.put("imageTextInfoLeft", leftImgText);
 
             org.json.JSONObject imageTextInfoRight = new org.json.JSONObject();
             imageTextInfoRight.put("type", 2);
             org.json.JSONObject rightTextInfo = new org.json.JSONObject();
-            rightTextInfo.put("title", capsuleText != null ? capsuleText : "正在执行");
-            rightTextInfo.put("showHighlightColor", false);
+            rightTextInfo.put("title", ModelBrand.islandRightText(capsuleText));
+            rightTextInfo.put("showHighlightColor", statusHighlight);
             imageTextInfoRight.put("textInfo", rightTextInfo);
 
             bigIslandArea.put("imageTextInfoRight", imageTextInfoRight);
@@ -2247,10 +2302,12 @@ public final class HttpShellService {
                 if (Build.VERSION.SDK_INT >= 23) {
                     android.os.Bundle pics = new android.os.Bundle();
                     android.graphics.drawable.Icon brandIcon = getBrandIcon(ctx, activeBrand);
+                    android.graphics.drawable.Icon brandIslandIcon = getBrandIslandIcon(ctx, activeBrand);
                     android.graphics.drawable.Icon alarmIcon = android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_alarm_white);
                     android.graphics.drawable.Icon checkIcon = (sCachedCheckIcon != null) ? sCachedCheckIcon : android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_check_white);
                     android.graphics.drawable.Icon closeIcon = (sCachedCloseIcon != null) ? sCachedCloseIcon : android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_close_white);
 
+                    pics.putParcelable("miui.focus.pic_island_left", brandIslandIcon);
                     pics.putParcelable("miui.focus.pic_big_island", brandIcon);
                     pics.putParcelable("miui.focus.pic_small_island", brandIcon);
                     pics.putParcelable("miui.focus.icon_feature", brandIcon);

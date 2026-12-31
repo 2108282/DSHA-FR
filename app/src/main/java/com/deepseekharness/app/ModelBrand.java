@@ -73,12 +73,24 @@ final class ModelBrand {
         return byModel != null ? byModel : DEFAULT;
     }
 
-    /** 方案 1：平时用品牌色；遇到异常/等待态（红/黄）临时切回状态色。展开卡片仍始终用 TaskCapsule.color。 */
-    static String islandHighlightColor(ModelBrand brand, String capsuleText) {
+    /** 是否属于需要右侧状态色提示的等待/异常态（黄/红）；平时与完成态均保持左品牌色、右纯白。 */
+    static boolean isStatusHighlight(String capsuleText) {
         String statusColor = TaskCapsule.color(capsuleText);
-        if ("#FF453A".equals(statusColor) || "#FFB800".equals(statusColor)) {
-            return statusColor;
+        return "#FF453A".equals(statusColor)
+                || "#FFB800".equals(statusColor);
+    }
+
+    /** 超级岛高亮色：平时与完成态用品牌色（左彩右白）；等待/异常切回黄/红状态色（左白右彩）。展开卡片仍始终用 TaskCapsule.color。 */
+    static String islandHighlightColor(ModelBrand brand, String capsuleText) {
+        if (isStatusHighlight(capsuleText)) {
+            return TaskCapsule.color(capsuleText);
         }
         return (brand != null ? brand : DEFAULT).color;
+    }
+
+    /** 大岛右侧显示文案：仅对 4 字及以下短文案在末尾追加 •，不污染 ticker 与 TaskCapsule。 */
+    static String islandRightText(String capsuleText) {
+        String t = (capsuleText == null || capsuleText.trim().isEmpty()) ? "正在执行" : capsuleText.trim();
+        return t.length() <= 4 ? t + "•" : t;
     }
 }
