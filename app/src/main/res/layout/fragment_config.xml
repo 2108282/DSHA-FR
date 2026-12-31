@@ -357,7 +357,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="2dp"
-                        android:text="临时关闭 /dev/block屏蔽，重启后失效"
+                        android:text="临时关闭 /dev/block 屏蔽，重启后失效"
                         android:textColor="@color/text_muted"
                         android:textSize="12sp" />
                 </LinearLayout>
@@ -519,8 +519,9 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="1dp"
-                        android:text="关闭为受限 Root（宿主命令经终端审批代执行）&#10;打开为完整 Root，所有拦截设置都有被绕过的风险"
+                        android:layout_marginTop="2dp"
+                        android:lineSpacingExtra="2dp"
+                        android:text="关：受限模式，审批后代执行宿主命令&#10;开：完整模式，所有拦截均有绕过风险"
                         android:textColor="@color/text_muted"
                         android:textSize="12sp" />
 
@@ -528,10 +529,11 @@
                         android:id="@+id/config_restricted_root_status"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="2dp"
+                        android:layout_marginTop="4dp"
+                        android:alpha="0.75"
                         android:text="修改后重启核心生效"
                         android:textColor="@color/text_muted"
-                        android:textSize="12sp" />
+                        android:textSize="11sp" />
                 </LinearLayout>
 
                 <com.deepseekharness.app.ui.DshaToggle
