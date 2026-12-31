@@ -121,7 +121,7 @@ public class TaskNotifier {
                 .setOngoing(true)
                 .setAutoCancel(true);
 
-        HttpShellService.attachFocusCapsule(ctx, tnb, "任务完成", "智能体已结束任务，点击查看结果", "任务完成", "返回对话", "任务完成", actionPi, true);
+        HttpShellService.attachFocusCapsule(ctx, tnb, "任务完成", "智能体已结束任务，点击查看结果", "任务完成", "返回对话", "任务已完成", actionPi, true);
         tnb.setOnlyAlertOnce(false);
         Notification n = tnb.build();
         try {

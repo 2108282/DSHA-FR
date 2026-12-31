@@ -731,7 +731,7 @@ public final class HttpShellService {
                     btnText = "返回对话";
                 }
 
-                String capsuleText = compactCapsuleText(title);
+                String capsuleText = TaskCapsule.result(title);
 
                 NotificationCompat.Action replyAction = new NotificationCompat.Action.Builder(
                         R.drawable.ic_alarm_white, "💬 " + btnText, actionPi)
@@ -1455,14 +1455,14 @@ public final class HttpShellService {
             }
             if (detail.length() > 60) detail = detail.substring(0, 59) + "…";
             if (detail.isEmpty()) detail = "模型申请提升沙箱特权，等待你的审批";
-            return new AuthPromptInfo("危险权限授权申请", detail, "权限申请", "等待授权中", btn0, btn1);
+            return new AuthPromptInfo("危险权限授权申请", detail, "权限申请", "等待授权", btn0, btn1);
         }
 
         // 2. 高危系统破坏性指令
         if (s.contains("reboot") || s.contains("shutdown") || s.contains("mkfs") || s.contains("wipe") || s.contains("dd if=") || s.contains("toybox") || s.contains("fdisk")) {
             String cmd = s.replace("模型试图在设备上执行：", "").replace("模型试图在设备上执行:", "").replace("是否允许？", "").trim();
             if (cmd.startsWith("`") && cmd.endsWith("`") && cmd.length() > 2) cmd = cmd.substring(1, cmd.length() - 1);
-            return new AuthPromptInfo("高危系统指令确认", cmd, "指令确认", "等待确认中", btn0, btn1);
+            return new AuthPromptInfo("高危系统指令确认", cmd, "指令确认", "等待确认", btn0, btn1);
         }
 
         // 3. 模型执行命令确认（支持 rm, node, curl, python, su, pm, am, cmd, chmod, 等全部特权与宿主命令）
@@ -1485,7 +1485,7 @@ public final class HttpShellService {
             if (cmd.startsWith("`") && cmd.endsWith("`") && cmd.length() > 2) {
                 cmd = cmd.substring(1, cmd.length() - 1);
             }
-            return new AuthPromptInfo("特权命令执行确认", cmd, "命令确认", "等待确认中", btn0, btn1);
+            return new AuthPromptInfo("特权命令执行确认", cmd, "命令确认", "等待确认", btn0, btn1);
         }
 
         // 4. 敏感应用与支付环境
@@ -1495,7 +1495,7 @@ public final class HttpShellService {
             if (target.startsWith("在【当前界面】里：")) target = target.substring("在【当前界面】里：".length()).trim();
             else if (target.startsWith("在【") && target.contains("】里：")) target = target.replace("在【", "").replace("】里：", ": ");
             target = target.replace("读取当前屏幕上的文字与控件", "读取当前屏幕文字与控件").trim();
-            return new AuthPromptInfo("敏感操作确认", target, "敏感操作", "等待确认中", btn0, btn1);
+            return new AuthPromptInfo("敏感操作确认", target, "敏感操作", "等待确认", btn0, btn1);
         }
 
         // 5. 危险权限、免打扰租约与审批
@@ -1514,7 +1514,7 @@ public final class HttpShellService {
             if (target.endsWith("，") || target.endsWith(",")) target = target.substring(0, target.length() - 1).trim();
             target = target.replace("读取当前屏幕上的文字与控件", "读取当前屏幕文字与控件").trim();
             if (target.isEmpty()) target = "模型申请高危执行权限，等待你的审批";
-            return new AuthPromptInfo("危险权限授权申请", target, "权限请求", "等待授权中", btn0, btn1);
+            return new AuthPromptInfo("危险权限授权申请", target, "权限请求", "等待授权", btn0, btn1);
         }
 
         // 6. 屏幕操作授权
@@ -1522,7 +1522,7 @@ public final class HttpShellService {
             String target = s;
             if (target.contains("#")) target = target.substring(0, target.indexOf("#")).trim();
             target = target.replace("【屏幕操作】", "").replace("在【当前界面】里：", "").replace("读取当前屏幕上的文字与控件", "读取当前屏幕文字与控件").trim();
-            return new AuthPromptInfo("屏幕操作授权申请", target, "权限请求", "等待授权中", btn0, btn1);
+            return new AuthPromptInfo("屏幕操作授权申请", target, "权限请求", "等待授权", btn0, btn1);
         }
 
         // 7. 助手提问场景（明确带有提问/询问特征）
@@ -2071,16 +2071,7 @@ public final class HttpShellService {
             paramV2.put("aodTitle", title != null ? title : "DSHA");
             paramV2.put("aodPic", "miui.focus.pic_big_island");
 
-            String highlightColor = "#58A6FF"; // 默认科技蓝（运行态）
-            if (capsuleText != null) {
-                if (capsuleText.contains("完成") || capsuleText.contains("成功")) {
-                    highlightColor = "#34C759"; // 经典绿（成功终态）
-                } else if (capsuleText.contains("终止") || capsuleText.contains("失败") || capsuleText.contains("中断")) {
-                    highlightColor = "#FF453A"; // 警示红（异常/终止）
-                } else if (capsuleText.contains("确认") || capsuleText.contains("授权") || capsuleText.contains("回答") || capsuleText.contains("提问") || capsuleText.contains("挂起") || capsuleText.contains("超限")) {
-                    highlightColor = "#FFB800"; // 纯正警示琥珀金黄（交互确认/授权审批）
-                }
-            }
+            String highlightColor = TaskCapsule.color(capsuleText);
 
             org.json.JSONObject island = new org.json.JSONObject();
             island.put("islandProperty", 1);
@@ -2264,7 +2255,7 @@ public final class HttpShellService {
     private static String compactActionDetail(String raw) {
         if (raw == null || raw.trim().isEmpty()) return "正在分析执行任务";
         String s = raw.trim();
-        if (s.contains("智能体正在分析") || s.contains("智能体正在执行") || s.contains("正在分析并执行")) {
+        if (s.startsWith("智能体正在分析") || s.startsWith("智能体正在执行") || s.startsWith("正在分析并执行")) {
             return "正在分析执行任务";
         }
         String[] prefixes = new String[]{
@@ -2319,66 +2310,6 @@ public final class HttpShellService {
             }
         }
         return s;
-    }
-
-    private static String compactCapsuleText(String detail) {
-        if (detail == null || detail.trim().isEmpty()) return "分析执行中";
-        String s = detail.trim();
-
-        // 1. 优先提取冒号前的动作标签，彻底杜绝文件名/命令参数包含“完成”或“error”导致的严重误判！
-        String prefix = s;
-        int colonIdx = s.indexOf(':');
-        if (colonIdx > 0) {
-            prefix = s.substring(0, colonIdx).trim();
-        } else {
-            int spaceIdx = s.indexOf(' ');
-            if (spaceIdx > 0 && spaceIdx < 12) {
-                prefix = s.substring(0, spaceIdx).trim();
-            }
-        }
-
-        // 2. 针对动作前缀进行严格 5 字上限匹配（运行态）
-        if (prefix.contains("修改") || prefix.contains("编辑") || prefix.contains("write") || prefix.contains("edit") || prefix.contains("patch")) return "修改文件中";
-        if (prefix.contains("读取") || prefix.contains("查看") || prefix.contains("read") || prefix.contains("cat")) return "读取文件中";
-        if (prefix.contains("搜索") || prefix.contains("glob") || prefix.contains("grep") || prefix.contains("find")) return "搜索文件中";
-        if (prefix.contains("网页") || prefix.contains("浏览") || prefix.contains("browser")) return "浏览网页中";
-        if (prefix.contains("联网") || prefix.contains("查资料") || prefix.contains("fetch") || prefix.contains("http") || prefix.contains("url")) return "联网搜索中";
-        if (prefix.contains("画面") || prefix.contains("看图") || prefix.contains("截图") || prefix.contains("image") || prefix.contains("vision")) return "分析画面中";
-        if (prefix.contains("团队协作") || prefix.contains("队友") || prefix.contains("teammate")) return "团队协作中";
-        if (prefix.contains("团队任务") || prefix.contains("team_task")) return "团队任务中";
-        if (prefix.contains("目标") || prefix.contains("goal")) return "管理目标中";
-        if (prefix.contains("日程") || prefix.contains("提醒") || prefix.contains("schedule")) return "管理日程中";
-        if (prefix.contains("工作区") || prefix.contains("目录") || prefix.contains("worktree")) return "切换目录中";
-        if (prefix.contains("作业") || prefix.contains("job")) return "管理作业中";
-        if (prefix.contains("交付") || prefix.contains("present")) return "交付结果中";
-        if (prefix.contains("审阅") || prefix.contains("review")) return "人工审阅中";
-        if (prefix.contains("侧栏") || prefix.contains("sidebar")) return "打开预览中";
-        if (prefix.contains("技能") || prefix.contains("skill")) return "加载技能中";
-        if (prefix.contains("清单") || prefix.contains("规划") || prefix.contains("todo")) return "规划清单中";
-        if (prefix.contains("子任务") || prefix.contains("调度") || prefix.contains("subagent") || prefix.contains("workflow") || prefix.contains("ralph")) return "调度任务中";
-        if (prefix.contains("屏幕") || prefix.contains("tap") || prefix.contains("swipe") || prefix.contains("dump") || prefix.contains("launch")) return "操作屏幕中";
-        if (prefix.contains("手机") || prefix.contains("系统") || prefix.contains("toast") || prefix.contains("clip") || prefix.contains("vibrate")) return "调用系统中";
-        if (prefix.contains("命令") || prefix.contains("bash") || prefix.contains("shell") || prefix.contains("exec") || prefix.contains("terminal")) return "执行命令中";
-        if (prefix.contains("调用工具") || prefix.contains("使用工具") || prefix.contains("工具调用")) return "调用工具中";
-        if (prefix.contains("思考") || prefix.contains("think") || prefix.contains("reason")) return "深度思考中";
-        if (prefix.contains("智能体") || prefix.contains("分析执行") || prefix.contains("执行任务")) return "分析执行中";
-
-        // 3. 终态/交互态匹配（方案 C：纯 5 字中文字符，无彩色 Emoji 干扰，由 HyperOS 高亮色呈现状态）
-        if (s.contains("安全确认") || s.contains("危险操作") || s.contains("特权执行") || s.contains("请求特权") || s.contains("敏感操作") || s.contains("授权")) return "等待授权中";
-        if (s.contains("等待回答") || s.contains("等待选择") || s.contains("助手提问") || s.contains("ask_user") || s.contains("ask_question")) return "等待回答中";
-        if (s.contains("未完成") || s.contains("尚未完成")) return "尚未完成中";
-        if (s.contains("终止") || s.contains("中断") || s.contains("停止") || s.contains("cancel") || s.contains("abort") || s.contains("aborted")) return "任务已终止";
-        if (s.contains("失败") || s.contains("错误") || s.contains("error") || s.contains("503") || s.contains("400")) return "任务已失败";
-        if (s.contains("最大长度") || s.contains("max-tokens") || s.contains("超限")) return "长度已超限";
-        if (s.contains("挂起") || s.contains("blocked")) return "任务已挂起";
-        if (s.contains("断开") || s.contains("interrupted")) return "连接已中断";
-        if (s.contains("完成") || s.contains("成功") || s.contains("done")) return "任务已完成";
-
-        // 4. 兜底截断：过滤特殊字符和残缺 Emoji，严格保证最多 5 个字符
-        String clean = s.replaceAll("[\\p{P}\\p{S}\\p{M}\\s]+", "").trim();
-        if (clean.isEmpty()) return "正在执行中";
-        if (clean.length() <= 5) return clean;
-        return clean.substring(0, 5);
     }
 
     private void showAskWaitingNotification(String customQuestion) {
@@ -2582,8 +2513,9 @@ public final class HttpShellService {
             PendingIntent stopPi = PendingIntent.getBroadcast(ctx, 121, stopIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-            String compactDetail = compactActionDetail(text != null && !text.isEmpty() ? text : title);
-            String capsuleText = compactCapsuleText(text != null && !text.isEmpty() ? text : title);
+            String raw = text != null && !text.isEmpty() ? text : title;
+            String compactDetail = safeDisplay(compactActionDetail(raw));
+            String capsuleText = TaskCapsule.running(raw);
 
             if (nm != null) {
                 nm.cancel(Constants.NOTIF_TASK);
@@ -2601,7 +2533,7 @@ public final class HttpShellService {
             NotificationCompat.Builder nb = new NotificationCompat.Builder(ctx, Constants.CHANNEL_AGENT_RUNNING)
                     .setSmallIcon(R.drawable.ic_whale_logo)
                     .setContentTitle(displayTitle)
-                    .setContentText(safeDisplay(displayDetail))
+                    .setContentText(displayDetail)
                     .setStyle(new NotificationCompat.BigTextStyle().bigText(displayDetail))
                     .setContentIntent(contentPi)
                     .addAction(stopAction)

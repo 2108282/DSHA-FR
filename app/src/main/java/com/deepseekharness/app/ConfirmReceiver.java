@@ -218,7 +218,7 @@ public class ConfirmReceiver extends BroadcastReceiver {
                 .setOngoing(true)
                 .setAutoCancel(true);
 
-        HttpShellService.attachFocusCapsule(ctx, nb, "⚠️ 任务已终止", "已按指令停止操作。点击查看或继续对话。", "任务状态", "返回对话", "已终止", actionPi, true);
+        HttpShellService.attachFocusCapsule(ctx, nb, "⚠️ 任务已终止", "已按指令停止操作。点击查看或继续对话。", "任务状态", "返回对话", "任务已停止", actionPi, true);
         nb.setOnlyAlertOnce(false);
 
         try {
