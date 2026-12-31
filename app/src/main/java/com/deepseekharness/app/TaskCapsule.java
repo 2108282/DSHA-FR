@@ -22,7 +22,7 @@ final class TaskCapsule {
         }
 
         // 老版工具名和命令详情也可能以空格分隔，不把参数当成状态。
-        if (action.equals("正在使用工具 run_code")) return "运行代码";
+        if (action.equals("正在使用工具 run_code")) return "分析任务";
         int space = action.indexOf(' ');
         if (space > 0) action = action.substring(0, space);
         if (action.contains("授权已通过")) return "授权已通过";
@@ -36,7 +36,7 @@ final class TaskCapsule {
                 || action.contains("敏感操作")) return "等待授权";
         if (action.contains("工具执行失败") || action.contains("单步失败")) return "单步失败";
         if (action.contains("重试") || action.contains("重新尝试")) return "重新尝试";
-        if (action.contains("执行代码") || action.contains("运行代码") || action.equals("run_code")) return "运行代码";
+        if (action.contains("执行代码") || action.contains("运行代码") || action.equals("run_code")) return "分析任务";
         if (action.contains("修改") || action.contains("编辑") || action.contains("write") || action.contains("edit") || action.contains("patch")) return "修改文件";
         if (action.contains("画面") || action.contains("看图") || action.contains("截图") || action.contains("image") || action.contains("vision")) return "分析画面";
         if (action.contains("读取") || action.contains("查看") || action.contains("read") || action.equals("cat")) return "读取文件";

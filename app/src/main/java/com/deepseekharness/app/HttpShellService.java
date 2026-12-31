@@ -732,6 +732,7 @@ public final class HttpShellService {
                 }
 
                 String capsuleText = TaskCapsule.result(title);
+                ModelBrand brand = ModelBrand.resolve(getParam(q, "provider", ""), getParam(q, "model", ""));
 
                 NotificationCompat.Action replyAction = new NotificationCompat.Action.Builder(
                         R.drawable.ic_alarm_white, "💬 " + btnText, actionPi)
@@ -747,7 +748,7 @@ public final class HttpShellService {
                         .setOngoing(true)
                         .setAutoCancel(true);
 
-                attachFocusCapsule(ctx, b, title, compactDetail, statusLabel, btnText, capsuleText, actionPi, true);
+                attachFocusCapsule(ctx, b, title, compactDetail, statusLabel, btnText, capsuleText, actionPi, true, brand);
                 b.setOnlyAlertOnce(false);
 
                 try {
@@ -1968,9 +1969,55 @@ public final class HttpShellService {
 
     private static volatile android.graphics.Bitmap sCachedWhaleBmp = null;
     private static volatile android.graphics.drawable.Icon sCachedWhaleIcon = null;
+    private static final java.util.Map<String, android.graphics.Bitmap> sCachedBrandBmps = new java.util.HashMap<>();
+    private static final java.util.Map<String, android.graphics.drawable.Icon> sCachedBrandIcons = new java.util.HashMap<>();
     private static volatile android.graphics.drawable.Icon sCachedCheckIcon = null;
     private static volatile android.graphics.drawable.Icon sCachedCloseIcon = null;
     private static volatile long sLastRunningNotifTime = 0L;
+
+    private static int modelIconRes(ModelBrand brand) {
+        if (brand == null) return R.drawable.ic_whale_logo;
+        return switch (brand.id) {
+            case "deepseek" -> R.drawable.ic_model_deepseek;
+            case "gemini"   -> R.drawable.ic_model_gemini;
+            case "claude"   -> R.drawable.ic_model_claude;
+            case "gpt"      -> R.drawable.ic_model_gpt;
+            case "grok"     -> R.drawable.ic_model_grok;
+            case "qwen"     -> R.drawable.ic_model_qwen;
+            case "kimi"     -> R.drawable.ic_model_kimi;
+            case "glm"      -> R.drawable.ic_model_glm;
+            default         -> R.drawable.ic_whale_logo;
+        };
+    }
+
+    private static synchronized android.graphics.Bitmap getBrandBitmap(Context ctx, ModelBrand brand) {
+        ensureCachedIcons(ctx);
+        ModelBrand active = (brand != null) ? brand : ModelBrand.DEFAULT;
+        if (ModelBrand.DEFAULT.id.equals(active.id)) return sCachedWhaleBmp;
+        if (sCachedBrandBmps.containsKey(active.id)) return sCachedBrandBmps.get(active.id);
+        try {
+            android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeResource(ctx.getResources(), modelIconRes(active));
+            if (bmp != null) {
+                sCachedBrandBmps.put(active.id, bmp);
+                if (Build.VERSION.SDK_INT >= 23) {
+                    sCachedBrandIcons.put(active.id, android.graphics.drawable.Icon.createWithBitmap(bmp));
+                }
+                return bmp;
+            }
+        } catch (Throwable ignored) {}
+        return sCachedWhaleBmp;
+    }
+
+    private static synchronized android.graphics.drawable.Icon getBrandIcon(Context ctx, ModelBrand brand) {
+        getBrandBitmap(ctx, brand);
+        ModelBrand active = (brand != null) ? brand : ModelBrand.DEFAULT;
+        if (Build.VERSION.SDK_INT >= 23) {
+            android.graphics.drawable.Icon ic = sCachedBrandIcons.get(active.id);
+            if (ic != null) return ic;
+            if (sCachedWhaleIcon != null) return sCachedWhaleIcon;
+        }
+        return Build.VERSION.SDK_INT >= 23 ? android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_whale_logo) : null;
+    }
 
     private static android.graphics.drawable.Icon createRoundedBackgroundIcon(Context context, int drawableResId, int iconColor, int backgroundColor, float paddingFactor) {
         if (Build.VERSION.SDK_INT < 23 || context == null) return null;
@@ -2014,15 +2061,24 @@ public final class HttpShellService {
     }
 
     public static void attachFocusCapsule(Context ctx, NotificationCompat.Builder b, String title, String detail, String statusLabel, String actionTitle, String capsuleText, PendingIntent primaryActionPi, boolean enableFloat) {
-        attachFocusCapsule(ctx, b, title, detail, statusLabel, actionTitle, capsuleText, primaryActionPi, null, null, enableFloat, enableFloat);
+        attachFocusCapsule(ctx, b, title, detail, statusLabel, actionTitle, capsuleText, primaryActionPi, null, null, enableFloat, enableFloat, ModelBrand.DEFAULT);
+    }
+
+    public static void attachFocusCapsule(Context ctx, NotificationCompat.Builder b, String title, String detail, String statusLabel, String actionTitle, String capsuleText, PendingIntent primaryActionPi, boolean enableFloat, ModelBrand brand) {
+        attachFocusCapsule(ctx, b, title, detail, statusLabel, actionTitle, capsuleText, primaryActionPi, null, null, enableFloat, enableFloat, brand);
     }
 
     public static void attachFocusCapsule(Context ctx, NotificationCompat.Builder b, String title, String detail, String statusLabel, String actionTitle, String capsuleText, PendingIntent primaryActionPi, String secondaryActionTitle, PendingIntent secondaryActionPi, boolean enableFloat) {
-        attachFocusCapsule(ctx, b, title, detail, statusLabel, actionTitle, capsuleText, primaryActionPi, secondaryActionTitle, secondaryActionPi, enableFloat, enableFloat);
+        attachFocusCapsule(ctx, b, title, detail, statusLabel, actionTitle, capsuleText, primaryActionPi, secondaryActionTitle, secondaryActionPi, enableFloat, enableFloat, ModelBrand.DEFAULT);
     }
 
     public static void attachFocusCapsule(Context ctx, NotificationCompat.Builder b, String title, String detail, String statusLabel, String actionTitle, String capsuleText, PendingIntent primaryActionPi, String secondaryActionTitle, PendingIntent secondaryActionPi, boolean enableFloat, boolean islandFirstFloat) {
-        b.setSubText("大肥鱼");
+        attachFocusCapsule(ctx, b, title, detail, statusLabel, actionTitle, capsuleText, primaryActionPi, secondaryActionTitle, secondaryActionPi, enableFloat, islandFirstFloat, ModelBrand.DEFAULT);
+    }
+
+    public static void attachFocusCapsule(Context ctx, NotificationCompat.Builder b, String title, String detail, String statusLabel, String actionTitle, String capsuleText, PendingIntent primaryActionPi, String secondaryActionTitle, PendingIntent secondaryActionPi, boolean enableFloat, boolean islandFirstFloat, ModelBrand brand) {
+        ModelBrand activeBrand = (brand != null) ? brand : ModelBrand.DEFAULT;
+        b.setSubText(activeBrand.label);
         b.setOnlyAlertOnce(true);
         b.setShowWhen(false);
         b.setVisibility(NotificationCompat.VISIBILITY_PUBLIC);
@@ -2038,11 +2094,11 @@ public final class HttpShellService {
         }
 
         b.setPriority(enableFloat ? NotificationCompat.PRIORITY_HIGH : NotificationCompat.PRIORITY_DEFAULT);
-        ensureCachedIcons(ctx);
+        android.graphics.Bitmap brandBmp = getBrandBitmap(ctx, activeBrand);
         boolean hasDualActions = (secondaryActionPi != null && secondaryActionTitle != null && !secondaryActionTitle.isEmpty());
 
-        if (!hasDualActions && sCachedWhaleBmp != null) {
-            try { b.setLargeIcon(sCachedWhaleBmp); } catch (Throwable ignored) {}
+        if (!hasDualActions && brandBmp != null) {
+            try { b.setLargeIcon(brandBmp); } catch (Throwable ignored) {}
         }
 
         android.os.Bundle extras = b.getExtras();
@@ -2067,11 +2123,12 @@ public final class HttpShellService {
             paramV2.put("business", "schedule_reminder");
             paramV2.put("enableFloat", enableFloat);
             paramV2.put("islandFirstFloat", islandFirstFloat);
-            paramV2.put("ticker", "大肥鱼 " + (capsuleText != null ? capsuleText : "正在执行"));
+            paramV2.put("ticker", activeBrand.label + " " + (capsuleText != null ? capsuleText : "正在执行"));
             paramV2.put("aodTitle", title != null ? title : "DSHA");
             paramV2.put("aodPic", "miui.focus.pic_big_island");
 
-            String highlightColor = TaskCapsule.color(capsuleText);
+            String statusColor = TaskCapsule.color(capsuleText);
+            String highlightColor = ModelBrand.islandHighlightColor(activeBrand, capsuleText);
 
             org.json.JSONObject island = new org.json.JSONObject();
             island.put("islandProperty", 1);
@@ -2081,7 +2138,7 @@ public final class HttpShellService {
             org.json.JSONObject bigIslandArea = new org.json.JSONObject();
             org.json.JSONObject leftImgText = new org.json.JSONObject();
             leftImgText.put("type", 1);
-            if (sCachedWhaleBmp != null) {
+            if (brandBmp != null) {
                 org.json.JSONObject leftPicInfo = new org.json.JSONObject();
                 leftPicInfo.put("type", 1);
                 leftPicInfo.put("pic", "miui.focus.pic_big_island");
@@ -2089,7 +2146,7 @@ public final class HttpShellService {
             }
 
             org.json.JSONObject leftTextInfo = new org.json.JSONObject();
-            leftTextInfo.put("title", "大肥鱼");
+            leftTextInfo.put("title", activeBrand.label);
             leftTextInfo.put("showHighlightColor", true);
             leftImgText.put("textInfo", leftTextInfo);
             bigIslandArea.put("imageTextInfoLeft", leftImgText);
@@ -2106,7 +2163,7 @@ public final class HttpShellService {
             bigIslandArea.put("islandTimeout", 900);
 
             island.put("bigIslandArea", bigIslandArea);
-            if (sCachedWhaleBmp != null) {
+            if (brandBmp != null) {
                 org.json.JSONObject smallIsland = new org.json.JSONObject();
                 org.json.JSONObject smallPicInfo = new org.json.JSONObject();
                 smallPicInfo.put("type", 1);
@@ -2157,8 +2214,8 @@ public final class HttpShellService {
                 hintInfo.put("title", detail != null ? detail : "");
                 hintInfo.put("content", statusLabel != null ? statusLabel : "实时状态");
                 hintInfo.put("type", 2);
-                hintInfo.put("colorContent", highlightColor);
-                hintInfo.put("colorContentDark", highlightColor);
+                hintInfo.put("colorContent", statusColor);
+                hintInfo.put("colorContentDark", statusColor);
 
                 if (primaryActionPi != null && actionTitle != null && !actionTitle.isEmpty()) {
                     org.json.JSONObject actionInfo = new org.json.JSONObject();
@@ -2170,7 +2227,7 @@ public final class HttpShellService {
                 }
                 paramV2.put("hintInfo", hintInfo);
 
-                if (sCachedWhaleBmp != null) {
+                if (brandBmp != null) {
                     org.json.JSONObject picInfo = new org.json.JSONObject();
                     picInfo.put("type", 1);
                     picInfo.put("pic", "miui.focus.icon_feature");
@@ -2189,14 +2246,14 @@ public final class HttpShellService {
 
                 if (Build.VERSION.SDK_INT >= 23) {
                     android.os.Bundle pics = new android.os.Bundle();
-                    android.graphics.drawable.Icon whaleIcon = (sCachedWhaleIcon != null) ? sCachedWhaleIcon : android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_whale_logo);
+                    android.graphics.drawable.Icon brandIcon = getBrandIcon(ctx, activeBrand);
                     android.graphics.drawable.Icon alarmIcon = android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_alarm_white);
                     android.graphics.drawable.Icon checkIcon = (sCachedCheckIcon != null) ? sCachedCheckIcon : android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_check_white);
                     android.graphics.drawable.Icon closeIcon = (sCachedCloseIcon != null) ? sCachedCloseIcon : android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_close_white);
 
-                    pics.putParcelable("miui.focus.pic_big_island", whaleIcon);
-                    pics.putParcelable("miui.focus.pic_small_island", whaleIcon);
-                    pics.putParcelable("miui.focus.icon_feature", whaleIcon);
+                    pics.putParcelable("miui.focus.pic_big_island", brandIcon);
+                    pics.putParcelable("miui.focus.pic_small_island", brandIcon);
+                    pics.putParcelable("miui.focus.icon_feature", brandIcon);
                     pics.putParcelable("miui.focus.pic_action", alarmIcon);
                     pics.putParcelable("miui.focus.pic_check", checkIcon);
                     pics.putParcelable("miui.focus.pic_close", closeIcon);
@@ -2225,9 +2282,10 @@ public final class HttpShellService {
             String q = queryOf(path);
             String title = getParam(q, "title", "正在执行");
             String text = getParam(q, "text", "智能体正在执行自动化任务...");
+            ModelBrand brand = ModelBrand.resolve(getParam(q, "provider", ""), getParam(q, "model", ""));
             isTaskActive = true;
             HarnessService.onTaskStateChanged(ctx, true);
-            showRunningNotification(title, text);
+            showRunningNotification(title, text, brand);
             return "OK";
         } catch (Throwable e) {
             return "ERROR: " + safeError(e);
@@ -2489,6 +2547,10 @@ public final class HttpShellService {
     }
 
     public static void postRunning(Context ctx, String title, String text) {
+        postRunning(ctx, title, text, ModelBrand.DEFAULT);
+    }
+
+    public static void postRunning(Context ctx, String title, String text, ModelBrand brand) {
         if (ctx == null) return;
         try {
             long nowTime = System.currentTimeMillis();
@@ -2539,7 +2601,7 @@ public final class HttpShellService {
                     .addAction(stopAction)
                     .setOngoing(true);
 
-            attachFocusCapsule(ctx, nb, displayTitle, displayDetail, "实时状态", "停止任务", capsuleText, stopPi, false);
+            attachFocusCapsule(ctx, nb, displayTitle, displayDetail, "实时状态", "停止任务", capsuleText, stopPi, false, brand);
 
             if (nm != null) nm.notify(Constants.NOTIF_TASK_RUNNING, nb.build());
         } catch (Throwable ignored) {}
@@ -2555,8 +2617,8 @@ public final class HttpShellService {
         } catch (Throwable ignored) {}
     }
 
-    private void showRunningNotification(String title, String text) {
-        postRunning(ctx, title, text);
+    private void showRunningNotification(String title, String text, ModelBrand brand) {
+        postRunning(ctx, title, text, brand);
     }
 
     private void cancelRunningNotification() {

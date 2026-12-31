@@ -20,8 +20,8 @@ public class TaskCapsuleTest {
         check("修改文件", BLUE, TaskCapsule.running("正在修改文件: 授权已通过.txt"));
         check("搜索文件", BLUE, TaskCapsule.running("正在搜索文件: 正在执行代码"));
         check("执行命令", BLUE, TaskCapsule.running("正在执行命令: git status"));
-        check("运行代码", BLUE, TaskCapsule.running("正在执行代码"));
-        check("运行代码", BLUE, TaskCapsule.running("正在使用工具 run_code"));
+        check("分析任务", BLUE, TaskCapsule.running("正在执行代码"));
+        check("分析任务", BLUE, TaskCapsule.running("正在使用工具 run_code"));
         check("分析画面", BLUE, TaskCapsule.running("正在分析画面"));
         check("规划任务", BLUE, TaskCapsule.running("正在规划任务清单"));
         check("管理目标", BLUE, TaskCapsule.running("正在管理目标"));
