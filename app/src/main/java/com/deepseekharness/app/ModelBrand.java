@@ -88,9 +88,9 @@ final class ModelBrand {
         return (brand != null ? brand : DEFAULT).color;
     }
 
-    /** 大岛右侧显示文案：仅对 4 字及以下短文案在左侧前置 •，不污染 ticker 与 TaskCapsule。 */
+    /** 大岛右侧显示文案：仅对 4 字及以下短文案在末尾追加 •，不污染 ticker 与 TaskCapsule。 */
     static String islandRightText(String capsuleText) {
         String t = (capsuleText == null || capsuleText.trim().isEmpty()) ? "正在执行" : capsuleText.trim();
-        return t.length() <= 4 ? "•" + t : t;
+        return t.length() <= 4 ? t + "•" : t;
     }
 }

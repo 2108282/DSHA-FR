@@ -50,15 +50,15 @@ public class ModelBrandTest {
         assertEquals("#58A6FF", ModelBrand.islandHighlightColor(null, "执行命令"));
     }
 
-    @Test public void prependsBulletOnlyToShortRightIslandLabels() {
-        assertEquals("•读取文件", ModelBrand.islandRightText("读取文件"));
-        assertEquals("•等待授权", ModelBrand.islandRightText("等待授权"));
-        assertEquals("•并行2项", ModelBrand.islandRightText("并行2项"));
+    @Test public void appendsBulletOnlyToShortRightIslandLabels() {
+        assertEquals("读取文件•", ModelBrand.islandRightText("读取文件"));
+        assertEquals("等待授权•", ModelBrand.islandRightText("等待授权"));
+        assertEquals("并行2项•", ModelBrand.islandRightText("并行2项"));
         assertEquals("任务已完成", ModelBrand.islandRightText("任务已完成"));
         assertEquals("任务已失败", ModelBrand.islandRightText("任务已失败"));
         assertEquals("并行12项", ModelBrand.islandRightText("并行12项"));
-        assertEquals("•正在执行", ModelBrand.islandRightText(null));
-        assertEquals("•正在执行", ModelBrand.islandRightText("   "));
+        assertEquals("正在执行•", ModelBrand.islandRightText(null));
+        assertEquals("正在执行•", ModelBrand.islandRightText("   "));
     }
 
     private static void assertBrand(String id, String label, String color, ModelBrand actual) {
