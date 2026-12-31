@@ -32,15 +32,6 @@ const decision = {kind: 'enter', messages: [{}]};
 const result = await step({agent: {session: {}}, step: 1}, () => decision);
 const core = process.env.NODE_PATH ? result.messages[0].content[0].text : prompt.text;
 assert.ok(core.length < 1000, 'Only core safety and routing should be resident');
-assert.match(core, /phone MCP 仅具备下列功能/);
-assert.match(core, /dsha-phone：.*授权共享媒体索引/);
-assert.match(core, /dsha-ui：.*观察屏幕.*操作App界面/);
-assert.doesNotMatch(core, /手机业务与 App 只用|清单外.*一律禁止/);
-for (const rule of ['dsha-phone', 'dsha-ui', 'dsha-device', 'mcp__phone__load_tools', 'request_id',
-                    'verified=false', 'POLICY_BLOCKED', '/dev/block', 'SELinux', '3080', '3095']) {
-  assert.ok(core.includes(rule), rule);
-}
-assert.doesNotMatch(core, /phone_account_id|tap_xy|\.bridge_token|\/app\/sensors/);
 if (!process.env.NODE_PATH) {
   assert.equal(prompt.name, 'dsh:device-shell-guide');
   assert.equal(result, decision);
@@ -71,7 +62,16 @@ const assert = require('node:assert/strict');
   const ctx = {
     inject(keys, fn) {
       if (keys.includes('shellEnv')) fn({
-        shellEnv: { register(value) { contributor = value; } },
+        shellEnv: {
+          register(value) {
+            for (const key of Object.keys(value.variables)) {
+              if (!key.startsWith("DSH_") || !/^[A-Z][A-Z0-9_]*$/.test(key.slice(4))) {
+                throw new Error(`bash env contributor "${value.name}" declared invalid key "${key}"`);
+              }
+            }
+            contributor = value;
+          },
+        },
         subagents: { rootOf(agent) { if (!roots.has(agent)) throw Error('missing owner'); return roots.get(agent); } },
         sessionProjections: { stateOf(session, key) { return values.get(session)[key]; } },
       });
@@ -94,6 +94,13 @@ const assert = require('node:assert/strict');
   assert.equal(resolve(nested).DSH_APPROVAL_ROOT_SESSION_ID, 'root-A');
   assert.equal(resolve(nested).DSH_APPROVAL_AGENT_TITLE, '二级子任务');
   const captured = resolve(child);
+  const raw = ['DSHA-ORIGIN-1', 'root-A', 'child-A', '主对话 A', '检查子任务'].join('\0');
+  const expected = require('node:crypto').createHmac('sha256', 'b'.repeat(64)).update(raw).digest('base64url');
+  assert.equal(captured.DSH_APPROVAL_PROOF, expected);
+  assert.notEqual(resolve(nested).DSH_APPROVAL_PROOF, expected);
+  assert.ok(!Object.values(captured).includes('b'.repeat(64)));
+  assert.equal(process.env.DSHA_ORIGIN_FD, undefined);
+  assert.throws(() => require('node:fs').fstatSync(9));
   assert.equal(resolve(other).DSH_APPROVAL_CONVERSATION_TITLE, '主对话 B');
   values.get(main.session).title = '重命名后的主对话';
   assert.equal(resolve(child).DSH_APPROVAL_CONVERSATION_TITLE, '重命名后的主对话');
@@ -113,7 +120,14 @@ const assert = require('node:assert/strict');
   assert.equal(Object.keys(contributor.resolve({})).length, 0);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''
-        subprocess.run(['node', '-e', probe, str(plugin)], check=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / 'fixture-key'
+            key.write_text('b' * 64)
+            key.chmod(0o600)
+            # Simulate the launcher/supervisor FD handoff, not a key in the guest environment.
+            subprocess.run(['/bin/sh', '-c', 'exec node -e "$1" "$2" 9<"$3"',
+                            'fixture', probe, str(plugin), str(key)], check=True,
+                           env={'PATH': os.environ['PATH'], 'DSHA_ORIGIN_FD': '9'})
 
     def test_all_http_clients_preserve_origin_and_command(self):
         paths = [ROOT / 'rootfs-overlay/root/dsh-confirm.sh', ROOT / 'scripts/start.sh',

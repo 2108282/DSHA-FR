@@ -103,7 +103,11 @@ if [ ! -f "$SCRIPTS_DIR/start.sh" ]; then
     exit 1
 fi
 
-START_OUT=$(run_root_mm "$SCRIPTS_DIR/start.sh $PORT")
+if ! START_OUT=$(run_root_mm "$SCRIPTS_DIR/start.sh $PORT"); then
+    echo "$START_OUT"
+    echo "[错误] 启动失败，不读取旧的鉴权链接。"
+    exit 1
+fi
 echo "$START_OUT"
 
 # 轮询获取鉴权链接与端口

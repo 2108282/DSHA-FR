@@ -1,4 +1,5 @@
 #!/system/bin/sh
+# DSHA-GUARD-EXECUTION-2
 ROOTFS="/data/adb/dsha/rootfs"
 RUN_DIR="/data/adb/dsha/run"
 PID_FILE="$RUN_DIR/dsh.pid"
@@ -240,12 +241,8 @@ mount_if_needed "$ROOTFS/sys" -t sysfs sysfs
 # 挂载基础共享存储（由 storage-guard.sh 统一托管：默认仅挂 Download/DSHA，全局开关开启时再挂 /mnt/手机存储）
 STORAGE_GUARD="/data/adb/dsha/scripts/storage-guard.sh"
 [ -f "$STORAGE_GUARD" ] || STORAGE_GUARD="$(cd "$(dirname "$0")" && pwd)/storage-guard.sh"
-if [ -f "$STORAGE_GUARD" ]; then
-    sh "$STORAGE_GUARD" init-base >/dev/null 2>&1 || true
-else
-    mkdir -p "$ROOTFS/sdcard/Download/DSHA/工作区" "$ROOTFS/root" "$ROOTFS/mnt/手机存储" 2>/dev/null || true
-    ln -sfn /sdcard/Download/DSHA "$ROOTFS/root/内部存储" 2>/dev/null || true
-    ln -sfn /mnt/手机存储 "$ROOTFS/mnt/sdcard" 2>/dev/null || true
+if [ ! -f "$STORAGE_GUARD" ] || ! sh "$STORAGE_GUARD" init-base >/dev/null 2>&1; then
+    echo "警告：共享存储初始化失败，Download/DSHA 可能不可用；继续启动 DSH。" >&2
 fi
 
 # 挂载宿主字体目录至容器内，供给 DSH LibreOfficeKit WASM 引擎完整系统字库
@@ -282,48 +279,24 @@ fi
 chmod 666 "$TOKEN_FILE" 2>/dev/null || true
 CURRENT_TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null)
 
-# 写入确认交互脚本（支持 10 分钟临时免打扰租约、临时文件白名单放行与双端口兼容）
+# 写入确认交互脚本（协议 2，执行协议 1，免审由统一策略与 APK 决定）
 cat << 'CONFIRM_EOF' > "$ROOTFS/root/dsh-confirm.sh"
 #!/bin/bash
-# 用法：dsh-confirm.sh [--force|--guard] <命令...>
-# --guard: 终端已判危，服务仍负责动态开关、免审租约及主对话授权校验。
-
-is_whitelisted_path() {
-  local target="$1"
-  [ -z "$target" ] && return 1
-  if [ "$target" = "/root/.dsh/.auth_lease" ]; then return 0; fi
-  local p
-  p="$(realpath -m "$target" 2>/dev/null || echo "$target")"
-  case "$p" in
-    /|/root|/root/|/root/workspaces|/root/workspaces/|/sdcard|/sdcard/|/sdcard/Download|/sdcard/Download/|/sdcard/Download/DSHA|/sdcard/Download/DSHA/|/storage/emulated/0|/storage/emulated/0/|/storage/emulated/0/Download/DSHA|/storage/emulated/0/Download/DSHA/|/data/adb/dsha/rootfs/root/workspaces|/data/adb/dsha/rootfs/root/workspaces/|/data/adb/dsha/rootfs/root/内部存储|/data/adb/dsha/rootfs/root/内部存储/|/root/内部存储|/root/内部存储/|/tmp|/tmp/) return 1 ;;
-  esac
-  case "$p" in
-    /root/workspaces/*|/data/adb/dsha/rootfs/root/workspaces/*|/sdcard/Download/DSHA/*|/storage/emulated/0/Download/DSHA/*|/root/内部存储/*|/data/adb/dsha/rootfs/root/内部存储/*|/tmp/*|/sdcard/Download/*.png|/sdcard/Download/*.jpg|/sdcard/Download/*.jpeg|/sdcard/Download/*.tmp|/storage/emulated/0/Download/*.png|/storage/emulated/0/Download/*.jpg|/storage/emulated/0/Download/*.jpeg|/storage/emulated/0/Download/*.tmp) return 0 ;;
-  esac
-  return 1
-}
-
-is_safe_cleanup() {
-  local c="$1" arg
-  local cmd_name="${c%% *}"
-  case "$cmd_name" in rm|unlink|rmdir) ;; *) return 1 ;; esac
-  local has_target=0
-  for arg in $c; do
-    case "$arg" in rm|unlink|rmdir|-f|-v|-i|-I|--force|--verbose|--interactive|-r|-R|-rf|-fr|-rfi|-rif|-fir|-fRi|-Rfi|-frI|-rI|-Ir|--recursive|--one-file-system) continue ;; -*) return 1 ;; esac
-    has_target=1
-    is_whitelisted_path "$arg" || return 1
-  done
-  [ "$has_target" -eq 1 ]
-}
-
+# 只负责传输审批；不得根据展示文本、租约文件或路径做免审判断。
 FORCE=0
 CATEGORY="danger_command"
 CUSTOM_REQUEST_ID=""
+HOST_PAYLOAD=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --force) FORCE=1; shift ;;
     --guard) FORCE=2; shift ;;
     --category) [ $# -ge 2 ] || { echo "已拒绝: --category 缺少参数" >&2; exit 1; }; CATEGORY="$2"; shift 2 ;;
+    --host-payload)
+      if [ "$#" -lt 2 ] || [ -n "$HOST_PAYLOAD" ] || ! [[ "$2" =~ ^[a-zA-Z0-9_-]+$ ]] || (( ${#2} > 32768 || ${#2} % 4 == 1 )); then
+        echo "已拒绝: --host-payload 需要无填充 base64url 参数" >&2; exit 1
+      fi
+      HOST_PAYLOAD="$2"; shift 2 ;;
     --host-exec) CATEGORY="host_exec"; shift ;;
     --storage-mount) CATEGORY="storage_mount"; shift ;;
     --request-id) [ $# -ge 2 ] || { echo "已拒绝: --request-id 缺少参数" >&2; exit 1; }; CUSTOM_REQUEST_ID="$2"; shift 2 ;;
@@ -335,9 +308,12 @@ case "$CATEGORY" in
   danger_command|host_exec|storage_mount) ;;
   *) echo "已拒绝: 非法审批分类 ($CATEGORY)" >&2; exit 1 ;;
 esac
+# 旧本地包装器只提交命令描述。仅 APK 核实当前启动快照后才接受它。
+if [ "$CATEGORY" != host_exec ] && [ -n "$HOST_PAYLOAD" ]; then
+  echo "已拒绝: --host-payload 仅限 host_exec" >&2; exit 1
+fi
 CMD="$*"
-# force=1 or privileged categories bypass this local cleanup shortcut and are always validated by the service.
-if [ "$CATEGORY" = "danger_command" ] && [ "$FORCE" != 1 ] && is_safe_cleanup "$CMD"; then exit 0; fi
+[ -n "$CMD" ] || { echo "已拒绝: 缺少审批描述" >&2; exit 1; }
 
 TOKEN=$(cat /root/.dsh/.bridge_token 2>/dev/null)
 if [ -z "$TOKEN" ]; then echo "已拒绝: $CMD（缺少手机确认鉴权令牌）" >&2; exit 1; fi
@@ -373,7 +349,7 @@ approval_http() {
     curl)
       local args=() pair
       while [ $# -gt 0 ]; do pair="$1"; args+=(--data-urlencode "$pair"); shift; done
-      curl -sS --max-time 5 -G "http://127.0.0.1:3095$endpoint" "${args[@]}" -H "X-Token: $TOKEN" 2>/dev/null
+      curl -q --noproxy '*' -sS --max-time 5 -G "http://127.0.0.1:3095$endpoint" "${args[@]}" -H "X-Token: $TOKEN" 2>/dev/null
       ;;
     python3)
       python3 -c '
@@ -383,7 +359,7 @@ params = dict(item.split("=", 1) for item in sys.argv[3:])
 url = "http://127.0.0.1:3095" + endpoint + "?" + urllib.parse.urlencode(params)
 req = urllib.request.Request(url, headers={"X-Token": token})
 try:
-    with urllib.request.urlopen(req, timeout=5) as r: sys.stdout.write(r.read().decode("utf-8", "replace"))
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as r: sys.stdout.write(r.read().decode("utf-8", "replace"))
 except Exception: pass
 ' "$endpoint" "$TOKEN" "$@" 2>/dev/null
       ;;
@@ -402,52 +378,61 @@ req.on("error",()=>{}); req.on("timeout",()=>req.destroy()); req.end();
   esac
 }
 
+# 严格解析顶层协议字段；特权请求还须绑定原 ID 与类别。
 approval_result() {
-  # Capture the complete result string, including legacy parenthetical suffixes.
-  printf '%s' "$1" | sed -n 's/^[[:space:]]*{[^{}]*"result"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+  [ -n "$1" ] || return 0
+  printf '%s' "$1" | /usr/bin/python3 -I -c '
+import json, sys
+def unique(items):
+    obj = dict(items)
+    if len(items) != len(obj): raise ValueError()
+    return obj
+request_id, category = sys.argv[1:]
+obj = json.load(sys.stdin, object_pairs_hook=unique)
+if type(obj) is not dict or type(obj.get("protocol")) is not int or obj["protocol"] != 2: sys.exit(1)
+result = obj.get("result")
+if type(result) is not str or not result or not result.isprintable(): sys.exit(1)
+if category != "danger_command" and result not in ("UNSUPPORTED_ACTION", "UPGRADE_REQUIRED", "ORIGIN_MISMATCH"):
+    if type(obj.get("execution_protocol")) is not int or obj["execution_protocol"] != 1: sys.exit(1)
+    if obj.get("request_id") != request_id or obj.get("category") != category: sys.exit(1)
+sys.stdout.write(result)
+' "$REQUEST_ID" "$CATEGORY" 2>/dev/null
 }
-approval_protocol() {
-  printf '%s' "$1" | sed -n 's/^[[:space:]]*{[^{}]*"protocol"[[:space:]]*:[[:space:]]*2[[:space:]]*[,}].*/2/p' | head -n 1
-}
+OWNER_FIELDS=("request_id=$REQUEST_ID" "root_session_id=$ROOT_SESSION_ID" "session_id=$SESSION_ID" "category=$CATEGORY")
 approval_cancel() {
-  [ -n "$REQUEST_ID" ] || return 0
-  approval_http /confirm/cancel "request_id=$REQUEST_ID" "root_session_id=$ROOT_SESSION_ID" "session_id=$SESSION_ID" >/dev/null 2>&1 || true
+  approval_http /confirm/cancel "${OWNER_FIELDS[@]}" >/dev/null 2>&1 || true
 }
 trap 'approval_cancel; exit 1' INT TERM HUP
 
-SUBMIT_FIELDS=("request_id=$REQUEST_ID" "cmd=$CMD" "force=$FORCE" "category=$CATEGORY" "root_session_id=$ROOT_SESSION_ID" "session_id=$SESSION_ID" "conversation_title=$CONVERSATION_TITLE" "agent_title=$AGENT_TITLE")
-ACCEPTED=0
-RESULT=
-# Same ID and byte-for-byte payload on retries; never switch ports or mint a replacement ID.
-for attempt in 1 2 3; do
-  RESPONSE=$(approval_http /confirm/submit "${SUBMIT_FIELDS[@]}")
-  if [ -n "$RESPONSE" ] && [ "$(approval_protocol "$RESPONSE")" != 2 ]; then
-    echo "审批协议不兼容；请升级 App，拒绝未经 protocol:2 确认的响应" >&2
+SUBMIT_FIELDS=("${OWNER_FIELDS[@]}" "cmd=$CMD" "force=$FORCE" "conversation_title=$CONVERSATION_TITLE" "agent_title=$AGENT_TITLE" "source_proof=${DSH_APPROVAL_PROOF:-}")
+if [ "$CATEGORY" != danger_command ]; then SUBMIT_FIELDS+=("execution_protocol=1"); fi
+if [ -n "$HOST_PAYLOAD" ]; then SUBMIT_FIELDS+=("host_payload=$HOST_PAYLOAD"); fi
+
+check_response() {
+  if ! RESULT=$(approval_result "$1"); then
+    echo "审批协议或请求归属不兼容；请升级 App（需要 protocol:2，特权请求还需要 execution_protocol:1）" >&2
     approval_cancel
-    trap - INT TERM HUP
     exit 1
   fi
-  RESULT=$(approval_result "$RESPONSE")
   case "$RESULT" in
     YES) trap - INT TERM HUP; exit 0 ;;
-    NO) echo "已拒绝: $CMD（用户在手机端拒绝了该操作）" >&2; trap - INT TERM HUP; exit 1 ;;
-    QUEUED|SHOWING) ACCEPTED=1; break ;;
-    POLICY_BLOCKED*|CANCELLED*|QUEUE_TIMEOUT*|CONFIRM_TIMEOUT*|QUEUE_FULL*|INVALID_REQUEST*|CONFLICT*|NOT_FOUND*|FORBIDDEN*|STOPPED*|FAILED*|UNAUTHORIZED*) echo "审批服务拒绝 $CMD: $RESULT" >&2; trap - INT TERM HUP; exit 1 ;;
-    *)
-      if [ -n "$RESPONSE" ]; then
-        echo "审批协议不兼容或响应无效；请升级 App，已失败关闭: $RESPONSE" >&2
-        approval_cancel
-        trap - INT TERM HUP
-        exit 1
-      fi
-      sleep 1
-      ;;
+    NO) echo "已拒绝: $CMD（用户在手机端拒绝了该操作）" >&2; exit 1 ;;
+    QUEUED|SHOWING|'') return 0 ;;
+    ORIGIN_MISMATCH) echo '已拒绝: 无法核对本次启动的会话来源，请检查模块与 APK 版本' >&2; exit 1 ;;
+    UNSUPPORTED_ACTION) echo '已拒绝: 未支持此宿主操作，只接受 APK 支持的结构化操作' >&2; exit 1 ;;
+    UPGRADE_REQUIRED) echo '请升级 APK 和模块后再申请' >&2; exit 1 ;;
+    *) echo "审批服务拒绝 $CMD: $RESULT" >&2; exit 1 ;;
   esac
+}
+# 仅空响应可重试提交，同一 ID、原封不动的参数，不重试执行。
+for attempt in 1 2 3; do
+  check_response "$(approval_http /confirm/submit "${SUBMIT_FIELDS[@]}")"
+  [ -z "$RESULT" ] || break
+  [ "$attempt" = 3 ] || sleep 1
 done
-if [ "$ACCEPTED" != 1 ]; then
-  echo "审批提交结果未知；为避免重复执行，已关闭请求（request_id=$REQUEST_ID）" >&2
+if [ -z "$RESULT" ]; then
+  echo "审批提交结果未知，已请求取消（request_id=$REQUEST_ID）" >&2
   approval_cancel
-  trap - INT TERM HUP
   exit 1
 fi
 
@@ -459,28 +444,7 @@ case "$POLL_INTERVAL" in ''|*[!0-9]*) POLL_INTERVAL=1 ;; esac
 [ "$POLL_INTERVAL" -ge 1 ] 2>/dev/null && [ "$POLL_INTERVAL" -le 5 ] 2>/dev/null || POLL_INTERVAL=1
 START_TIME=$(date +%s)
 while :; do
-  RESPONSE=$(approval_http /confirm/status "request_id=$REQUEST_ID" "root_session_id=$ROOT_SESSION_ID" "session_id=$SESSION_ID")
-  if [ -n "$RESPONSE" ] && [ "$(approval_protocol "$RESPONSE")" != 2 ]; then
-    echo "审批协议不兼容；请升级 App，拒绝未经 protocol:2 确认的响应" >&2
-    approval_cancel
-    trap - INT TERM HUP
-    exit 1
-  fi
-  RESULT=$(approval_result "$RESPONSE")
-  case "$RESULT" in
-    YES) trap - INT TERM HUP; exit 0 ;;
-    NO) echo "已拒绝: $CMD（用户在手机端拒绝了该操作）" >&2; trap - INT TERM HUP; exit 1 ;;
-    QUEUED|SHOWING|'') ;;
-    POLICY_BLOCKED*|CANCELLED*|QUEUE_TIMEOUT*|CONFIRM_TIMEOUT*|QUEUE_FULL*|INVALID_REQUEST*|CONFLICT*|NOT_FOUND*|FORBIDDEN*|STOPPED*|FAILED*|UNAUTHORIZED*) echo "审批失败关闭: $RESULT ($CMD)" >&2; trap - INT TERM HUP; exit 1 ;;
-    *)
-      if [ -n "$RESPONSE" ]; then
-        echo "审批协议不兼容或响应无效；请升级 App，已失败关闭: $RESPONSE" >&2
-        approval_cancel
-        trap - INT TERM HUP
-        exit 1
-      fi
-      ;;
-  esac
+  check_response "$(approval_http /confirm/status "${OWNER_FIELDS[@]}")"
   NOW=$(date +%s)
   if [ $((NOW - START_TIME)) -ge "$WAIT_LIMIT" ]; then
     echo "审批等待超时，已取消请求: $REQUEST_ID" >&2
@@ -495,7 +459,7 @@ chmod 755 "$ROOTFS/root/dsh-confirm.sh"
 
 # 每次启动更新守卫策略，旧 rootfs 也会升级；此处为原生 chroot 内路径。
 cat << 'POLICY_EOF' > "$ROOTFS/root/dsh-guard-policy.sh"
-# DSHA-GUARD-V13: shared by function and PATH guards; no child process on flag reads.
+# DSHA-GUARD-V14: shared by function and PATH guards; no child process on flag reads.
 # 作用域仅限 agent 发起的模型 shell 调用，不得扩散到全环境：
 #  - DSH_SHELL 由 DSH 核心的 shellEnv 每次调用时注入，只贴给 model 的 bash/pwsh 执行，
 #    不继承给 pnpm、插件、start.sh/stop.sh 等程序派生的子进程 —— 唯一可靠的判据。
@@ -512,36 +476,141 @@ __dsha_guard_active() {
   fi
   return 0
 }
-__dsha_critical_path() {
-  local target="$1" path
-  [ -n "$target" ] || return 1
-  target="$(/usr/bin/realpath -m -- "$target" 2>/dev/null)" || return 1
-  for path in /root/.dsh /usr/local/lib/node_modules /usr/local/bin /etc /usr/lib /system /data/data; do
-    case "$target" in "$path"|"$path"/*) return 0 ;; esac
-    # Moving an ancestor also moves its protected descendants.
-    case "$path/" in "${target%/}/"*) return 0 ;; esac
-  done
-  return 1
+# 直接检查 argv；审批后复核实际路径和文件标识。这是防误操作，不是原子文件系统隔离。
+__dsha_decide() {
+  /usr/bin/python3 -I - "$@" <<'DSHA_POLICY_PY'
+import getopt, hashlib, os, re, stat, sys
+from pathlib import Path
+
+op, *args = sys.argv[1:]
+cwd = Path.cwd()
+workspace = Path('/root/workspaces')
+critical = tuple(map(Path, ('/root/.dsh', '/usr/local/lib/node_modules', '/usr/local/bin',
+    '/etc', '/usr/lib', '/system', '/data/data', '/sdcard', '/storage', '/mnt/手机存储', '/mnt/sdcard', '/root/内部存储')))
+locked = tuple(map(Path, ('/dev/block', '/sys/fs/selinux', '/root/dsh-bin', '/root/dsh-confirm.sh',
+    '/root/dsh-guard.sh', '/root/dsh-guard-policy.sh', '/root/.dsh/.bridge_token',
+    '/root/.dsh/.guard_enabled', '/root/.dsh/.auth_lease', '/data/adb/dsha/scripts')))
+mounts, snapshot = [], [cwd]
+ask = False
+
+def deny(reason):
+    sys.exit('[POLICY_BLOCKED] ' + reason)
+
+def under(a, b):
+    return a == b or b in a.parents
+
+def project(p):
+    return p.relative_to(workspace).parts[0] if workspace in p.parents else None
+
+def identity(p):
+    try: st = p.lstat()
+    except (FileNotFoundError, NotADirectoryError): return None
+    if stat.S_ISBLK(st.st_mode): deny('禁止修改块设备')
+    return st.st_dev, st.st_ino, st.st_mode, st.st_ctime_ns
+
+def clean(p):
+    if Path('/tmp') in p.parents: return True
+    if not project(cwd) or project(p) != project(cwd): return False
+    parts = p.relative_to(workspace / project(cwd)).parts
+    outputs = {'build', 'dist', 'target', 'node_modules', '__pycache__', '.pytest_cache', '.cache', '.gradle'}
+    return bool(parts) and (bool(set(parts) & outputs) or p.name.endswith(('.tmp', '.pyc')))
+
+def inspect(arg, tree=False, append=False):
+    global ask
+    if not arg: deny('目标为空')
+    raw = cwd / arg
+    real = raw.resolve()
+    lexical = Path(os.path.abspath(raw))
+    entry = raw.parent.resolve() / raw.name if raw.name != '..' else real
+    for p in {lexical, entry, real}:
+        if any(under(p, x) or tree and under(x, p) for x in locked): deny('禁止修改设备或审批组件及其父目录')
+        if tree and any(under(x, p) for x in mounts): deny('目标包含活动挂载点，请缩小范围')
+        if not append and (any(under(p, x) or under(x, p) for x in critical)
+                or p == workspace or p.parent == workspace
+                or project(p) != project(cwd) and (project(p) is not None or op == 'mv')):
+            ask = True
+    snapshot.append((entry, real, identity(entry), identity(real)))
+    if op in ('rm', 'rmdir', 'unlink'):
+        if lexical != real or not clean(real) or any(under(real, m) for m in mounts): ask = True
+
+if op in ('rm', 'rmdir', 'unlink', 'mv', 'find', 'wipe'):
+    with open('/proc/self/mountinfo') as f:
+        for line in f:
+            m = Path(re.sub(r'\\([0-7]{3})', lambda t: chr(int(t[1], 8)), line.split()[4]))
+            if m != Path('/'): mounts.append(m)
+
+if op == 'find':
+    roots, depth, mutate = [], None, False
+    while args and (args[0] in ('-H','-L','-P','--','-D') or args[0].startswith('-O')):
+        if args.pop(0) == '-D' and args: args.pop(0)
+    while args and not args[0].startswith('-') and args[0] not in ('!', '('): roots.append(args.pop(0))
+    while args:
+        token = args.pop(0)
+        if token == '-files0-from': deny('无法预检动态检索根目录')
+        if token == '-maxdepth' and args: depth = args.pop(0)
+        elif token in ('-exec','-execdir','-ok','-okdir'):
+            mutate = True
+            while args:
+                value = args.pop(0)
+                if value in (';', '+'): break
+                if '/' in value: inspect(value.split('=',1)[-1])
+        elif token == '-delete': mutate = True
+        elif token in ('-fprint','-fprint0','-fprintf','-fls') and args:
+            ask = True
+            inspect(args.pop(0))
+            if token == '-fprintf' and args: args.pop(0)
+        elif token in ('-name','-iname','-path','-ipath','-regex','-iregex','-printf','-lname','-ilname','-wholename','-iwholename') and args: args.pop(0)
+    for root in roots or ['.']:
+        if str(Path(root).resolve()) in ('/', '/sdcard', '/mnt/手机存储', '/mnt/sdcard', '/storage', '/storage/emulated', '/storage/emulated/0', '/data', '/data/adb') and depth not in ('0','1','2','3'):
+            deny('禁止全盘递归 find 扫描，请缩小范围')
+        if mutate:
+            ask = True
+            inspect(root, tree=True)
+elif op == 'mv':
+    try:
+        opts, paths = getopt.gnu_getopt(args, 'bfiunvS:t:TZ', ['backup=', 'force','interactive','no-clobber','strip-trailing-slashes','suffix=','target-directory=','no-target-directory','update','verbose','context','help','version'])
+    except getopt.GetoptError: deny('无法确定 mv 目标，请使用明确的源和目标')
+    targets = [v for k,v in opts if k in ('-t','--target-directory')]
+    if len(targets) > 1 or not paths: deny('无法确定 mv 目标')
+    dest = Path(targets[0] if targets else paths.pop())
+    directory = targets or (dest.is_dir() and not any(k in ('-T','--no-target-directory') for k,v in opts))
+    for src in paths:
+        inspect(src, tree=True)
+        inspect(str(dest / Path(src).name if directory else dest), tree=True)
+elif op == 'redirect':
+    for arg in args: inspect(arg[1:], append=arg[0] == '+')
+else:
+    cleanup = op in ('rm', 'rmdir', 'unlink')
+    ask, options, seen = not cleanup, True, False
+    for arg in args:
+        if options and arg.startswith('-'):
+            if arg == '--': options = False
+            if arg not in ('-f','-v','-i','-I','--force','--verbose','--interactive','-r','-R','-rf','-fr','-rfi','-rif','-fir','-fRi','-Rfi','-frI','-rI','-Ir','--recursive','--one-file-system'): ask = True
+            if op == 'rmdir' and (arg.startswith('--p') or not arg.startswith('--') and 'p' in arg): deny('不支持隐式逐层删除父目录')
+            continue
+        if op == 'dd':
+            if not arg.startswith('of='): continue
+            arg = arg[3:]
+        inspect(arg, tree=op in ('rm','rmdir','wipe'))
+        seen = True
+    if not seen: ask = True
+print('confirm:' + hashlib.sha256(os.fsencode(repr(snapshot))).hexdigest() if ask else 'allow')
+DSHA_POLICY_PY
 }
-__dsha_needs_confirm() {
-  local name="$1" arg
-  shift
-  __dsha_guard_active || return 1
-  case "$name" in
-    mv)
-      for arg in "$@"; do
-        case "$arg" in --target-directory=*) arg="${arg#*=}" ;; -t?*) arg="${arg#-t}" ;; -*) continue ;; esac
-        __dsha_critical_path "$arg" && return 0
-      done
-      return 1 ;;
-    find)
-      for arg in "$@"; do
-        case "$arg" in -delete|-exec|-execdir|-ok|-okdir) return 0 ;; esac
-      done
-      return 1 ;;
-    *) return 0 ;;
-  esac
+
+__dsha_review() {
+  [ "${DSH_SHELL:-0}" = 1 ] || return 0
+  local decision current description name="$1"
+  if [ "$name" = redirect ]; then description="$2"; shift 2; set -- redirect "$@"
+  else printf -v description '%q ' "$@"; description=${description% }; fi
+  decision=$(__dsha_decide "$@") || return 1
+  case "$decision" in allow) return 0 ;; confirm:*) ;; *) return 1 ;; esac
+  __dsha_guard_active || return 0
+  /root/dsh-confirm.sh --guard -- "$description" || return 1
+  current=$(__dsha_decide "$@") || return 1
+  [ "$current" = "$decision" ] || { echo '[POLICY_BLOCKED] 审批期间目标已变更，请重新确认' >&2; return 1; }
 }
+
 __dsha_adb_danger() {
   local arg found=0 text=''
   __dsha_guard_active || return 1
@@ -552,42 +621,52 @@ __dsha_adb_danger() {
   [ -n "$text" ] || return 1
   [[ "$text" =~ (^|[^a-z])(rm|rmdir|unlink|truncate|wipe|dd|mkfs|fdisk|format|reboot|shutdown|poweroff|halt)([^a-z]|$)|-delete|base64|\|[[:space:]]*(sh|bash)|eval|sh[[:space:]]+-c|toybox|pm[[:space:]]+clear|uninstall ]]
 }
+
+__dsha_dispatch() {
+  local name="$1" real="$2" arg recursive=0 one_fs=0
+  shift 2
+  if [ "$name" = rm ]; then
+    for arg in "$@"; do
+      case "$arg" in
+        --) break ;;
+        --one-file-system) one_fs=1 ;;
+        --r|--re|--rec|--recu|--recur|--recurs|--recursi|--recursiv|--recursive) recursive=1 ;;
+        --*) ;;
+        -*[rR]*) recursive=1 ;;
+      esac
+    done
+    if [ "$recursive" = 1 ] && [ "$one_fs" = 0 ]; then set -- --one-file-system "$@"; fi
+  fi
+  __dsha_review "$name" "$@" || return 1
+  exec "$real" "$@"
+}
 POLICY_EOF
 cat << 'GUARD_EOF' > "$ROOTFS/root/dsh-guard.sh"
-# DSHA-GUARD-V12: source repeatedly without stacking traps or changing BASH_ENV.
+# DSHA-GUARD-V14: source repeatedly without stacking traps or changing BASH_ENV.
 source /root/dsh-guard-policy.sh
-__dsha_run_guarded() {
-  local name="$1" executable="$2"
-  shift 2
-  if __dsha_needs_confirm "$name" "$@"; then
-    if [ "$name" = mv ]; then /root/dsh-confirm.sh --guard "$name $*" || return 1
-    else /root/dsh-confirm.sh "$name $*" || return 1; fi
-  fi
-  "$executable" "$@"
-}
-rm() { __dsha_run_guarded rm /usr/bin/rm "$@"; }
-rmdir() { __dsha_run_guarded rmdir /usr/bin/rmdir "$@"; }
-unlink() { __dsha_run_guarded unlink /usr/bin/unlink "$@"; }
-truncate() { __dsha_run_guarded truncate /usr/bin/truncate "$@"; }
-find() { __dsha_run_guarded find /usr/bin/find "$@"; }
-dd() { __dsha_run_guarded dd /usr/bin/dd "$@"; }
-mkfs() { __dsha_run_guarded mkfs /usr/sbin/mkfs "$@"; }
-mkfs.ext4() { __dsha_run_guarded mkfs.ext4 /usr/sbin/mkfs.ext4 "$@"; }
-mkfs.vfat() { __dsha_run_guarded mkfs.vfat /usr/sbin/mkfs.vfat "$@"; }
-fdisk() { __dsha_run_guarded fdisk /usr/sbin/fdisk "$@"; }
-reboot() { __dsha_run_guarded reboot /usr/sbin/reboot "$@"; }
-shutdown() { __dsha_run_guarded shutdown /usr/sbin/shutdown "$@"; }
-halt() { __dsha_run_guarded halt /usr/sbin/halt "$@"; }
-poweroff() { __dsha_run_guarded poweroff /usr/sbin/poweroff "$@"; }
-wipe() { __dsha_run_guarded wipe /usr/sbin/wipe "$@"; }
-mv() { __dsha_run_guarded mv /usr/bin/mv "$@"; }
-adb() {
-  if __dsha_adb_danger "$@"; then /root/dsh-confirm.sh "adb $*" || return 1; fi
-  # The PATH wrapper performs the same check; call the real binary only once.
-  if [ -x /root/.dsh-real/adb ]; then /root/.dsh-real/adb "$@"; else command adb "$@"; fi
-}
+rm() { /root/dsh-bin/rm "$@"; }
+rmdir() { /root/dsh-bin/rmdir "$@"; }
+unlink() { /root/dsh-bin/unlink "$@"; }
+truncate() { /root/dsh-bin/truncate "$@"; }
+find() { /root/dsh-bin/find "$@"; }
+dd() { /root/dsh-bin/dd "$@"; }
+mkfs() { /root/dsh-bin/mkfs "$@"; }
+mkfs.ext4() { /root/dsh-bin/mkfs.ext4 "$@"; }
+mkfs.vfat() { /root/dsh-bin/mkfs.vfat "$@"; }
+fdisk() { /root/dsh-bin/fdisk "$@"; }
+reboot() { /root/dsh-bin/reboot "$@"; }
+shutdown() { /root/dsh-bin/shutdown "$@"; }
+halt() { /root/dsh-bin/halt "$@"; }
+poweroff() { /root/dsh-bin/poweroff "$@"; }
+wipe() { /root/dsh-bin/wipe "$@"; }
+mv() { /root/dsh-bin/mv "$@"; }
+adb() { /root/dsh-bin/adb "$@"; }
 nsenter() {
-  /root/dsh-bin/nsenter "$@"
+  if [[ ${DSH_SHELL:-0} == 1 || ${DSH_CONFIRM:-0} == 1 || -n ${DSH_SESSION_ID:-} ]]; then
+    /root/dsh-bin/nsenter "$@"
+  else
+    command nsenter "$@"
+  fi
 }
 # Lex only redirection operands, never eval the command. Quoted text containing '>'
 # is data. >, >| and &> overwrite; >> appends and >& duplicates descriptors.
@@ -596,7 +675,9 @@ __dsha_guard_redirection() {
   local __dsha_text="$1" __dsha_i=0 __dsha_ch __dsha_quote='' __dsha_word='' __dsha_target=0 __dsha_escaped=0 __dsha_var __dsha_rest
   [[ "$__dsha_text" == *'>'* ]] || return 0
   [[ "$__dsha_text" != '[['* ]] || return 0
-  __dsha_guard_active || return 0
+  [ "${DSH_SHELL:-0}" = 1 ] || return 0
+  local -a __dsha_writes=()
+  local __dsha_mode='='
   while (( __dsha_i < ${#__dsha_text} )); do
     __dsha_ch="${__dsha_text:__dsha_i:1}"
     ((__dsha_i+=1))
@@ -608,15 +689,13 @@ __dsha_guard_redirection() {
       case "$__dsha_ch" in
         "'"|'"') __dsha_quote="$__dsha_ch"; continue ;;
         '>')
-          if [ "$__dsha_target" = 1 ] && __dsha_critical_path "$__dsha_word"; then
-            /root/dsh-confirm.sh --guard "$__dsha_text"; return $?
-          fi
-          __dsha_word=''; __dsha_target=1
-          case "${__dsha_text:__dsha_i:1}" in '>'|'&') __dsha_target=0; ((__dsha_i+=1)) ;; '|') ((__dsha_i+=1)) ;; esac
+          if [ "$__dsha_target" = 1 ] && [ -n "$__dsha_word" ]; then __dsha_writes+=("$__dsha_mode$__dsha_word"); fi
+          __dsha_word=''; __dsha_target=1; __dsha_mode='='
+          case "${__dsha_text:__dsha_i:1}" in '>' ) __dsha_mode='+'; ((__dsha_i+=1)) ;; '&') __dsha_target=0; ((__dsha_i+=1)) ;; '|') ((__dsha_i+=1)) ;; esac
           continue ;;
         ' '|$'\t'|$'\n'|';'|'|'|'&'|'<'|')'|'(')
           if [ "$__dsha_target" = 1 ] && [ -n "$__dsha_word" ]; then
-            if __dsha_critical_path "$__dsha_word"; then /root/dsh-confirm.sh --guard "$__dsha_text"; return $?; fi
+            __dsha_writes+=("$__dsha_mode$__dsha_word")
             __dsha_target=0
           fi
           __dsha_word=''; continue ;;
@@ -632,10 +711,10 @@ __dsha_guard_redirection() {
     fi
     __dsha_word+="$__dsha_ch"
   done
-  if [ "$__dsha_target" = 1 ] && __dsha_critical_path "$__dsha_word"; then
-    /root/dsh-confirm.sh --guard "$__dsha_text"; return $?
-  fi
-  return 0
+  if [ "$__dsha_target" = 1 ] && [ -n "$__dsha_word" ]; then __dsha_writes+=("$__dsha_mode$__dsha_word"); fi
+  [ "${#__dsha_writes[@]}" -ne 0 ] || return 0
+  if [ "${#__dsha_writes[@]}" = 1 ] && [ "${__dsha_writes[0]:1}" = /dev/null ]; then return 0; fi
+  __dsha_review redirect "$__dsha_text" "${__dsha_writes[@]}"
 }
 __dsha_guard_debug() {
   [[ "$1" == *'>'* ]] || return 0
@@ -665,139 +744,28 @@ fi
 # 针对 rm 注入专属的 --one-file-system 自动防护逻辑
 cat << 'RM_WRAPPER_EOF' > "$DSH_BIN/rm"
 #!/bin/bash
-SELF="rm"
-REAL="/bin/rm"
-[ ! -x "$REAL" ] && REAL="/usr/bin/rm"
-
-# 1. 递归删除（-r/-R/--recursive）自动追加 --one-file-system
-IS_RECURSIVE=0
-for arg in "$@"; do
-  case "$arg" in
-    -*r*|-*R*|--recursive) IS_RECURSIVE=1 ;;
-  esac
+SELF=${0##*/}
+REAL=""
+for p in /usr/local/bin /usr/bin /bin /usr/sbin /sbin; do
+  if [ -x "$p/$SELF" ] && [ "$p/$SELF" != "$0" ]; then REAL="$p/$SELF"; break; fi
 done
-
-if [ "$IS_RECURSIVE" = "1" ]; then
-  case " $* " in
-    *" --one-file-system "*) ;;
-    *) set -- --one-file-system "$@" ;;
-  esac
-fi
-
-# 2. 与函数级守卫共享动态开关
-source /root/dsh-guard-policy.sh
-if __dsha_needs_confirm "$SELF" "$@"; then
-  if ! /root/dsh-confirm.sh "$SELF $*"; then
-    echo "已拒绝: $SELF $*" >&2
-    exit 1
-  fi
-fi
-
-# 3. 执行真实命令并捕获跨设备跳过提示（纯文本输出）
-ERR_LOG=$(mktemp 2>/dev/null || echo "/tmp/.rm_err_$$")
-"$REAL" "$@" 2>"$ERR_LOG"
-STATUS=$?
-
-if [ -s "$ERR_LOG" ]; then
-  cat "$ERR_LOG" >&2
-  if grep -E -q "different device|different file system" "$ERR_LOG"; then
-    echo "[DSHA 提示]: 检测到目标路径包含活动挂载目录，已安全跳过，请检查是否需要进一步手动卸载清理！" >&2
-  fi
-fi
-"$REAL" -f "$ERR_LOG" 2>/dev/null || true
-exit $STATUS
+if [ -z "$REAL" ]; then echo "找不到真实命令: $SELF" >&2; exit 127; fi
+source /root/dsh-guard-policy.sh || exit 1
+__dsha_dispatch "$SELF" "$REAL" "$@"
 RM_WRAPPER_EOF
 chmod 755 "$DSH_BIN/rm"
 
 # find 保留移动端功耗保护，再按动态策略确认修改操作
 cat << 'FIND_WRAPPER_EOF' > "$DSH_BIN/find"
 #!/bin/bash
-# DSHA 移动端性能与能耗守护拦截器：禁止全盘/大范围递归 find 扫盘
-SELF=$(basename "$0")
+SELF=${0##*/}
 REAL=""
 for p in /usr/local/bin /usr/bin /bin /usr/sbin /sbin; do
   if [ -x "$p/$SELF" ] && [ "$p/$SELF" != "$0" ]; then REAL="$p/$SELF"; break; fi
 done
-[ -z "$REAL" ] && REAL=$(ls /usr/local/bin/$SELF /usr/bin/$SELF /bin/$SELF 2>/dev/null | grep -v "$0" | head -1)
 if [ -z "$REAL" ]; then echo "找不到真实命令: $SELF" >&2; exit 127; fi
-
-IS_DANGEROUS=0
-HAS_MAXDEPTH=0
-MAXDEPTH_VAL=999
-PREV=""
-PATHS=()
-
-for arg in "$@"; do
-  if [ "$PREV" = "-maxdepth" ]; then
-    HAS_MAXDEPTH=1
-    MAXDEPTH_VAL="$arg"
-    PREV=""
-    continue
-  fi
-  if [ "$arg" = "-maxdepth" ]; then
-    PREV="-maxdepth"
-    continue
-  fi
-  if [[ ! "$arg" =~ ^- ]] && [ "$arg" != "!" ] && [ "$arg" != "(" ] && [ "$arg" != ")" ]; then
-    PATHS+=("$arg")
-  fi
-done
-
-if [ ${#PATHS[@]} -eq 0 ]; then
-  PATHS+=(".")
-fi
-
-for p in "${PATHS[@]}"; do
-  ABS_P=""
-  if [ "$p" = "." ]; then
-    ABS_P="$PWD"
-  elif [[ "$p" = /* ]]; then
-    ABS_P="$p"
-  else
-    ABS_P="$PWD/$p"
-  fi
-  ABS_P="${ABS_P%/}"
-  [ -z "$ABS_P" ] && ABS_P="/"
-
-  # 检测是否为根目录、系统根或海量 FUSE 用户数据目录（含动态共享存储挂载点与别名）
-  if [ "$ABS_P" = "/" ] || \
-     [ "$ABS_P" = "/sdcard" ] || \
-     [ "$ABS_P" = "/mnt/手机存储" ] || \
-     [ "$ABS_P" = "/mnt/sdcard" ] || \
-     [ "$ABS_P" = "/storage" ] || \
-     [ "$ABS_P" = "/storage/emulated" ] || \
-     [ "$ABS_P" = "/storage/emulated/0" ] || \
-     [ "$ABS_P" = "/data" ] || \
-     [ "$ABS_P" = "/data/adb" ]; then
-    if [ "$HAS_MAXDEPTH" -eq 0 ] || [ "$MAXDEPTH_VAL" -gt 3 ]; then
-      IS_DANGEROUS=1
-      break
-    fi
-  fi
-done
-
-source /root/dsh-guard-policy.sh
-# 全盘扫盘拦截与确认拦截共用同一开关（含 DSH_SHELL 作用域），
-# 用户自己的终端不再被常驻拦截；agent 的 shell 调用仍会被拦下。
-if [ "$IS_DANGEROUS" = 1 ] && __dsha_guard_active; then
-  cat >&2 << 'EOF'
-[POLICY_BLOCKED] 移动端功耗与性能安全拦截：
-检测到试图对 Android 根目录、/sdcard 或 /mnt/手机存储（含 /mnt/sdcard）全盘执行无限制递归 find 扫描！
-原因：手机端共享存储挂载于 FUSE 用户态文件系统，扫描数百 GB 海量文件会导致 CPU 持续满载、发热严重并引起整机系统卡死。
-
-解决方案（请选择以下安全方式）：
-  1. 优先使用 DSH 内置原生工具：glob（找文件）或 grep（搜内容，带 include 过滤）；
-  2. 收敛检索范围：限定在当前工作区、/data/adb/dsha/ 或 /sdcard/Download/DSHA/ 等明确子目录；
-  3. 若必须使用 find，请显式限制检索深度（例如加上 -maxdepth 2）；
-  4. 如需在手机中查询图片/视频/音频，使用 Android 原生零 I/O 媒体库命令：
-     content query --uri content://media/external/file --projection _data --where "_display_name LIKE '%name%'"
-EOF
-  exit 1
-fi
-if __dsha_needs_confirm find "$@"; then
-  /root/dsh-confirm.sh "find $*" || exit 1
-fi
-exec "$REAL" "$@"
+source /root/dsh-guard-policy.sh || exit 1
+__dsha_dispatch "$SELF" "$REAL" "$@"
 FIND_WRAPPER_EOF
 chmod 755 "$DSH_BIN/find"
 
@@ -810,16 +778,12 @@ for p in /usr/local/bin /usr/bin /bin /usr/sbin /sbin; do
   if [ -x "$p/$SELF" ] && [ "$p/$SELF" != "$0" ]; then REAL="$p/$SELF"; break; fi
 done
 if [ -z "$REAL" ]; then echo "找不到真实命令: $SELF" >&2; exit 127; fi
-source /root/dsh-guard-policy.sh
-if __dsha_needs_confirm "$SELF" "$@"; then
-  if [ "$SELF" = mv ]; then /root/dsh-confirm.sh --guard "$SELF $*" || exit 1
-  else /root/dsh-confirm.sh "$SELF $*" || exit 1; fi
-fi
-exec "$REAL" "$@"
+source /root/dsh-guard-policy.sh || exit 1
+__dsha_dispatch "$SELF" "$REAL" "$@"
 WRAPPER_EOF
 chmod 755 "$DSH_BIN/$C"
 done
-echo 12 > "$DSH_BIN/.version"
+echo 14 > "$DSH_BIN/.version"
 
 # adb 包装也读取统一动态策略，已有 rootfs 不再保留静态环境开关版本。
 cat << 'ADB_WRAPPER_EOF' > "$DSH_BIN/adb"
@@ -837,169 +801,291 @@ if [ -z "$REAL" ]; then
 fi
 if [ -z "$REAL" ]; then
   echo "找不到真实 $SELF：rootfs 里没装它（App 的 ADB 功能走 Android 侧，不依赖这个）。" >&2
-  echo "想看系统日志可以直接用 /system/bin/logcat" >&2
   exit 127
 fi
-source /root/dsh-guard-policy.sh
+source /root/dsh-guard-policy.sh || exit 1
+if [ "${DSH_SHELL:-0}" = 1 ]; then
+  for arg in "$@"; do
+    case "$arg" in */dev/block*|*/sys/fs/selinux*) echo '[POLICY_BLOCKED] 禁止修改底层设备' >&2; exit 1 ;; esac
+  done
+fi
 if __dsha_adb_danger "$@"; then
-  /root/dsh-confirm.sh "adb $*" || exit 1
+  printf -v description '%q ' adb "$@"
+  /root/dsh-confirm.sh --guard -- "${description% }" || exit 1
 fi
 exec "$REAL" "$@"
 ADB_WRAPPER_EOF
 chmod 755 "$DSH_BIN/adb"
 
-# 容器内 nsenter 独立审批守卫（仅作用于 Chroot 容器内，绝不改动宿主 nsenter 或宿主 Root 权限）
-mkdir -p "$ROOTFS/root/.dsh-real" 2>/dev/null || true
-if [ -f "$ROOTFS/usr/bin/nsenter" ] && ! grep -q "DSHA-NSENTER-GUARD" "$ROOTFS/usr/bin/nsenter" 2>/dev/null; then
-    cp -af "$ROOTFS/usr/bin/nsenter" "$ROOTFS/root/.dsh-real/nsenter" 2>/dev/null || true
-    chmod 755 "$ROOTFS/root/.dsh-real/nsenter" 2>/dev/null || true
-fi
-cat << 'NSENTER_WRAPPER_EOF' > "$DSH_BIN/nsenter"
-#!/bin/bash
-# DSHA-NSENTER-GUARD: 容器内 nsenter 独立审批包装器（独立于普通危险命令开关）
-REAL="/root/.dsh-real/nsenter"
-if [ ! -x "$REAL" ]; then
-  if [ -x /usr/bin/nsenter ] && ! grep -q "DSHA-NSENTER-GUARD" /usr/bin/nsenter 2>/dev/null; then
-    REAL="/usr/bin/nsenter"
-  else
-    echo "找不到容器真实 nsenter 二进制" >&2
-    exit 127
-  fi
-fi
-if [ "${DSH_SHELL:-0}" = 1 ]; then
-  /root/dsh-confirm.sh --category host_exec "nsenter $*" || exit 1
-fi
-exec "$REAL" "$@"
-NSENTER_WRAPPER_EOF
-chmod 755 "$DSH_BIN/nsenter"
-if [ -x "$ROOTFS/root/.dsh-real/nsenter" ]; then
-    cp -f "$DSH_BIN/nsenter" "$ROOTFS/usr/bin/nsenter" 2>/dev/null || true
-    chmod 755 "$ROOTFS/usr/bin/nsenter" 2>/dev/null || true
-fi
-
-# 宿主 Android 命令穿透包装（统一走容器宿主操作 host_exec 独立审批，绝不绕过 nsenter 审批）
-for HCMD in am pm cmd input screencap dumpsys getprop logcat; do
-cat << HCMD_EOF > "$DSH_BIN/$HCMD"
-#!/bin/bash
-REAL_NSENTER="/root/.dsh-real/nsenter"
-if [ ! -x "\$REAL_NSENTER" ]; then
-  REAL_NSENTER="/usr/bin/nsenter"
-fi
-if [ "\${DSH_SHELL:-0}" = 1 ]; then
-  /root/dsh-confirm.sh --category host_exec "$HCMD \$*" || exit 1
-fi
-exec "\$REAL_NSENTER" -t 1 -m /system/bin/$HCMD "\$@"
-HCMD_EOF
-chmod 755 "$DSH_BIN/$HCMD"
-done
-
-# 容器内共享存储按需挂载助手：状态查询 / 独立审批申请 / 临时解挂（经 3095 桥 + storage-guard.sh）
-cat << 'STORAGE_CLI_EOF' > "$DSH_BIN/dsha-storage"
-#!/bin/bash
-# 用法：
-#   dsha-storage status              查询当前共享存储真实挂载状态与剩余时间
-#   dsha-storage mount [说明原因]    按需申请完整手机共享存储（/mnt/手机存储，单次10分钟）
-#   dsha-storage release             提前解除当前临时挂载（不影响用户手动全局开关）
-set -u
-
-TOKEN=$(cat /root/.dsh/.bridge_token 2>/dev/null || true)
-if [ -z "$TOKEN" ]; then
-  echo "缺少 3095 桥鉴权令牌 (/root/.dsh/.bridge_token)" >&2
-  exit 1
-fi
-
-bridge_get() {
-  local endpoint="$1"; shift
-  if command -v curl >/dev/null 2>&1; then
-    local args=() pair
-    while [ $# -gt 0 ]; do pair="$1"; args+=(--data-urlencode "$pair"); shift; done
-    curl -sS --max-time 15 -G "http://127.0.0.1:3095$endpoint" "${args[@]}" -H "X-Token: $TOKEN" 2>/dev/null
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c '
-import sys, urllib.parse, urllib.request
-endpoint, token = sys.argv[1], sys.argv[2]
-params = dict(item.split("=", 1) for item in sys.argv[3:])
-qs = ("?" + urllib.parse.urlencode(params)) if params else ""
-req = urllib.request.Request("http://127.0.0.1:3095" + endpoint + qs, headers={"X-Token": token})
-with urllib.request.urlopen(req, timeout=15) as r:
-    sys.stdout.write(r.read().decode("utf-8", "replace"))
-' "$endpoint" "$TOKEN" "$@" 2>/dev/null
-  else
-    node -e '
-const http = require("http"); const [endpoint, token, ...items] = process.argv.slice(1);
-const params = new URLSearchParams(); for (const item of items) { const i=item.indexOf("="); params.append(item.slice(0,i), item.slice(i+1)); }
-const qs = params.toString() ? "?" + params.toString() : "";
-const req=http.request({hostname:"127.0.0.1",port:3095,path:endpoint+qs,headers:{"X-Token":token},timeout:15000},res=>{let b="";res.on("data",x=>b+=x);res.on("end",()=>process.stdout.write(b));});
-req.on("error",()=>{}); req.end();
-' "$endpoint" "$TOKEN" "$@" 2>/dev/null
-  fi
+# DSHA-MODE-BEGIN: 一次启动一个快照。旧 guard-stage 只表示旧版本的裁剪进度，不是模式偏好。
+read_root_mode() {
+    local pref=/data/user/0/com.dsha.fr/no_backup/dsha-root-mode-v1
+    DSHA_ROOT_MODE=restricted
+    [ ! -L "${pref%/*}" ] && [ ! -L "$pref" ] || return 1
+    [ -e "$pref" ] || return 0
+    [ -f "$pref" ] || return 1
+    if printf %s legacy | cmp -s - "$pref"; then
+        DSHA_ROOT_MODE=legacy
+    else
+        printf %s restricted | cmp -s - "$pref" || return 1
+    fi
 }
-
-extract_result() {
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d.get("result",""))' 2>/dev/null
-  else
-    node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(0,"utf8")); console.log(d.result||"");' 2>/dev/null
-  fi
+# 检查真实容器依赖、鉴权与协议。响应不能选择模式，读取失败也不能降级。
+check_guard_bridge() {
+    chroot "$ROOTFS" /usr/bin/setpriv --no-new-privs --bounding-set="$DSH_DROP_CAPS" \
+        --inh-caps=-all --ambient-caps=-all -- /usr/bin/python3 -I - "$DSHA_ROOT_MODE" << 'GUARD_READY_EOF'
+import http.client, json, sys
+from pathlib import Path
+try:
+    if 'DSHA-ORIGIN-1' not in Path('/root/dsha-device-shell-guide/lib/index.js').read_text():
+        sys.exit(1)
+    token = Path('/root/.dsh/.bridge_token').read_text().strip()
+    conn = http.client.HTTPConnection('127.0.0.1:3095', timeout=5)
+    conn.request('GET', '/app/guard/ready', headers={'X-Token': token})
+    r = conn.getresponse()
+    expected = dict(protocol=2, execution_protocol=1, guard_version=2, mode=sys.argv[1])
+    reply = json.loads(r.read(4096))
+    if not token or r.status != 200 or reply != expected or any(type(reply[k]) is not type(v) for k, v in expected.items()):
+        sys.exit(1)
+except Exception:
+    sys.exit(1)
+GUARD_READY_EOF
 }
-
-ACTION="${1:-status}"
-shift 2>/dev/null || true
-
-case "$ACTION" in
-  status)
-    RESP=$(bridge_get /app/storage/status)
-    [ -n "$RESP" ] || { echo "无法连接 3095 设备桥" >&2; exit 1; }
-    printf '%s' "$RESP" | extract_result
-    ;;
-  mount)
-    ROOT_SESSION_ID=${DSH_APPROVAL_ROOT_SESSION_ID:-}
-    SESSION_ID=${DSH_SESSION_ID:-}
-    if [ -z "$ROOT_SESSION_ID" ] || [ -z "$SESSION_ID" ]; then
-      echo "已拒绝: 共享存储挂载申请缺少有效会话标识（DSH_APPROVAL_ROOT_SESSION_ID / DSH_SESSION_ID）" >&2
-      exit 1
-    fi
-    STATUS_TEXT=$(bridge_get /app/storage/status | extract_result)
-    if printf '%s\n' "$STATUS_TEXT" | grep -q '^STATE=GLOBAL$' && printf '%s\n' "$STATUS_TEXT" | grep -q '^MOUNTED=1$'; then
-      printf '%s\n' "$STATUS_TEXT"
-      exit 0
-    fi
-    REASON="$*"
-    REQUEST_ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr 'A-F' 'a-f')
-    case "$REQUEST_ID" in *-*) ;; *) REQUEST_ID="$(date +%s%N)-$$-${RANDOM}${RANDOM}" ;; esac
-    DESC="挂载完整手机共享存储 /mnt/手机存储"
-    [ -n "$REASON" ] && DESC="$DESC（原因：$REASON）"
-    /root/dsh-confirm.sh --category storage_mount --request-id "$REQUEST_ID" "$DESC" || exit 1
-    EXEC_RESP=$(bridge_get /app/storage/execute \
-      "request_id=$REQUEST_ID" \
-      "root_session_id=$ROOT_SESSION_ID" \
-      "session_id=$SESSION_ID")
-    [ -n "$EXEC_RESP" ] || { echo "共享存储挂载执行失败：3095 桥无响应" >&2; exit 1; }
-    EXEC_TEXT=$(printf '%s' "$EXEC_RESP" | extract_result)
-    printf '%s\n' "$EXEC_TEXT"
-    if printf '%s\n' "$EXEC_TEXT" | grep -q '^MOUNTED=1$'; then
-      exit 0
-    fi
+record_root_mode() (
+    umask 077
+    # A fresh key per launch. Only the runtime contributor gets an inherited descriptor.
+    origin=/data/adb/dsha/guard-origin-v1
+    [ ! -L "$origin" ] && [ ! -d "$origin" ] || exit 1
+    pending=$(mktemp "$origin.XXXXXX") || exit 1
+    od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$pending" || exit 1
+    [ "$(wc -c < "$pending")" -eq 64 ] && mv -f "$pending" "$origin" || exit 1
+    active=/data/adb/dsha/guard-active-v1
+    [ ! -L "$active" ] && [ ! -d "$active" ] || exit 1
+    tmp=$(mktemp "$active.XXXXXX") || exit 1
+    printf %s "$DSHA_ROOT_MODE" > "$tmp" && mv -f "$tmp" "$active"
+)
+DSH_DROP_CAPS='-sys_module,-sys_rawio,-sys_boot'
+DSH_DROP_CAPS="$DSH_DROP_CAPS,-sys_admin,-sys_chroot"
+if ! read_root_mode || ! check_guard_bridge; then
+    echo "STATUS:FAILED 受限 Root 配置、依赖或 APK 审批协议不匹配，拒绝降级启动" >&2
     exit 1
-    ;;
-  release)
-    ROOT_SESSION_ID=${DSH_APPROVAL_ROOT_SESSION_ID:-}
-    SESSION_ID=${DSH_SESSION_ID:-}
-    if [ -z "$ROOT_SESSION_ID" ] || [ -z "$SESSION_ID" ]; then
-      echo "已拒绝: 缺少有效会话标识" >&2
-      exit 1
+fi
+# DSHA-MODE-END
+
+# 先安装受控客户端，再按本次可信快照选择本地兼容入口。
+install_action_clients() {
+    [ ! -L "$DSH_BIN" ] && [ ! -L "$DSH_BIN/dsha-action.py" ] || return 1
+    cat << 'ACTION_CLIENT_EOF' > "$DSH_BIN/dsha-action.py" || return 1
+#!/usr/bin/python3 -I
+"""Approval client: never execute a host program here or retry an execution."""
+import base64
+import http.client
+import json
+import os
+import signal
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from urllib.parse import urlencode
+
+
+def fail(message):
+    sys.exit(message)
+
+
+def bridge(endpoint, **params):
+    conn = http.client.HTTPConnection('127.0.0.1:3095', timeout=19)
+    try:
+        conn.request('GET', endpoint + '?' + urlencode(params), headers={'X-Token': token})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError('bridge error')
+        result = json.loads(response.read(192 * 1024))
+        return result if isinstance(result, dict) else {}
+    except (OSError, ValueError, http.client.HTTPException):
+        return {}
+    finally:
+        conn.close()
+
+
+def storage_state(reply):
+    raw = reply.get('result', '')
+    if not isinstance(raw, str):
+        return {}
+    fields = dict(line.split('=', 1) for line in raw.splitlines() if '=' in line)
+    return fields
+
+
+def mounted(reply, batch=None):
+    fields = storage_state(reply)
+    if fields.get('MOUNTED') != '1':
+        return False
+    if fields.get('STATE') == 'GLOBAL':
+        return fields.get('GLOBAL_ENABLED') == '1'
+    remaining = fields.get('REMAINING_SEC', '')
+    return (batch and fields.get('STATE') == 'TEMPORARY' and fields.get('BATCH_ID') == batch
+            and remaining.isdecimal() and len(remaining) <= 3 and 0 < int(remaining) <= 600)
+
+
+def matches(reply):
+    return (type(reply.get('protocol')) is int and reply['protocol'] == 2
+            and type(reply.get('execution_protocol')) is int and reply['execution_protocol'] == 1
+            and reply.get('request_id') == request_id and reply.get('category') == category)
+
+
+def approve(*args):
+    proc = subprocess.Popen(['/root/dsh-confirm.sh', '--category', category, '--request-id', request_id, *args])
+    try:
+        code = proc.wait()
+    except (KeyboardInterrupt, SystemExit):
+        proc.terminate()
+        proc.wait(timeout=10)
+        raise
+    if code:
+        sys.exit(1)
+
+
+name, *args = sys.argv[1:]
+if name == 'xdg-open':
+    fail('请通过手机原生 open 打开应用或链接；文件请使用原生分享或导出。')
+try:
+    token = Path('/root/.dsh/.bridge_token').read_text().strip()
+except OSError:
+    token = ''
+if not token:
+    fail('缺少设备桥鉴权信息。')
+owner = dict(root_session_id=os.getenv('DSH_APPROVAL_ROOT_SESSION_ID', ''),
+             session_id=os.getenv('DSH_SESSION_ID', ''))
+storage = name == 'dsha-storage'
+action = args[0] if args else 'status'
+if storage and action == 'status':
+    reply = bridge('/app/storage/status')
+    fields = storage_state(reply)
+    print(reply.get('result') or '无法查询共享存储状态。')
+    sys.exit(0 if fields.get('STATE') in ('BASE', 'TEMPORARY', 'GLOBAL', 'RELEASING') else 1)
+if not all(owner.values()):
+    fail('已拒绝：特权请求缺少会话标识。')
+if storage and action == 'release':
+    reply = bridge('/app/storage/release', **owner,
+                   source_proof=os.getenv('DSH_APPROVAL_PROOF', ''),
+                   conversation_title=os.getenv('DSH_APPROVAL_CONVERSATION_TITLE', ''),
+                   agent_title=os.getenv('DSH_APPROVAL_AGENT_TITLE', ''))
+    fields = storage_state(reply)
+    print(reply.get('result') or '释放结果未知，请查询实际挂载状态。')
+    sys.exit(0 if (fields.get('STATE') == 'BASE' and fields.get('MOUNTED') == '0') or mounted(reply) else 1)
+if storage and action != 'mount':
+    fail('用法：dsha-storage status|mount [原因]|release')
+
+category = 'storage_mount' if storage else 'host_exec'
+request_id = str(uuid.uuid4())
+ref = dict(owner, category=category, request_id=request_id, execution_protocol=1)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
+if storage:
+    status = bridge('/app/storage/status')
+    if mounted(status):
+        print(status['result'])
+        sys.exit(0)
+    approve('--', ' '.join(args[1:]) or '访问手机共享存储')
+    reply = bridge('/app/storage/execute', **ref)
+    if mounted(reply, request_id):
+        print(reply['result'])
+        sys.exit(0)
+else:
+    raw = json.dumps([name, *args], separators=(',', ':')).encode()
+    payload = base64.urlsafe_b64encode(raw).decode().rstrip('=')
+    approve('--host-payload', payload, '--', name)
+    reply = bridge('/app/diagnostic/execute', **ref)
+    if matches(reply) and type(reply.get('exit_code')) is int and 0 <= reply['exit_code'] <= 255:
+        try:
+            out, err = (base64.b64decode(reply[k], validate=True) for k in ('stdout', 'stderr'))
+        except (ValueError, KeyError, TypeError):
+            pass
+        else:
+            sys.stdout.buffer.write(out)
+            sys.stderr.buffer.write(err)
+            sys.exit(reply['exit_code'])
+
+# A lost execution response is not an invitation to execute again.
+status = bridge('/confirm/status', **ref)
+state = status.get('execution_state') if matches(status) else 'UNKNOWN'
+if state == 'NOT_STARTED':
+    reason = status.get('state') or status.get('result')
+    if reason in ('POLICY_BLOCKED', 'CANCELLED', 'FAILED', 'DENIED', 'STOPPED', 'QUEUE_TIMEOUT', 'CONFIRM_TIMEOUT'):
+        fail(f'未执行：{reason}，未重试（request_id={request_id}）。')
+if storage:
+    actual = bridge('/app/storage/status')
+    if state == 'SUCCEEDED' and mounted(actual, request_id):
+        print(actual['result'])
+        sys.exit(0)
+    if actual.get('result'):
+        print(actual['result'], file=sys.stderr)
+if state == 'FAILED':
+    fail(f'执行失败，未重试（request_id={request_id}）。')
+if state == 'SUCCEEDED':
+    fail(f'执行已完成，但结果未取回或挂载已变化，未重试（request_id={request_id}）。')
+fail(f'执行结果未知，未重试（request_id={request_id}，{state}）。')
+ACTION_CLIENT_EOF
+    chmod 755 "$DSH_BIN/dsha-action.py" || return 1
+    for HCMD in am pm cmd input screencap dumpsys getprop logcat nsenter xdg-open dsha-storage settings; do
+        [ ! -L "$DSH_BIN/$HCMD" ] || return 1
+        cat << 'ACTION_WRAPPER_EOF' > "$DSH_BIN/$HCMD" || return 1
+#!/bin/bash
+# DSHA-NSENTER-GUARD: no local host fallback
+exec /usr/bin/python3 -I /root/dsh-bin/dsha-action.py "${0##*/}" "$@"
+ACTION_WRAPPER_EOF
+        chmod 755 "$DSH_BIN/$HCMD" || return 1
+    done
+    # 只保存发行版工具，绝不把历史包装器当原程序（会递归）。
+    local saved="$ROOTFS/root/.dsh-real" system_bin="$ROOTFS/usr/bin/nsenter"
+    [ ! -L "$saved" ] && [ ! -L "$saved/terminal" ] && [ ! -L "$saved/nsenter" ] || return 1
+    mkdir -p "$saved/terminal" || return 1
+    if [ -x "$system_bin" ] && [ ! -L "$system_bin" ] && ! grep -aq 'DSHA-NSENTER-GUARD' "$system_bin"; then
+        cp -f "$system_bin" "$saved/nsenter" && chmod 755 "$saved/nsenter" || return 1
     fi
-    RESP=$(bridge_get /app/storage/release "root_session_id=$ROOT_SESSION_ID" "session_id=$SESSION_ID")
-    [ -n "$RESP" ] || { echo "无法连接 3095 设备桥" >&2; exit 1; }
-    printf '%s' "$RESP" | extract_result
-    ;;
-  *)
-    echo "Usage: $0 {status|mount [reason]|release}" >&2
+    if [ ! -x "$saved/nsenter" ] || grep -aq 'DSHA-NSENTER-GUARD' "$saved/nsenter"; then
+        [ "$DSHA_ROOT_MODE" = restricted ] || return 1
+    else
+        # 非 DSH 手工终端有独立 PATH。仅在明确关闭时才安装到 DSH 的 PATH。
+        for HCMD in nsenter am pm cmd input screencap dumpsys getprop logcat settings; do
+            [ ! -L "$saved/terminal/$HCMD" ] || return 1
+            cat << 'LOCAL_WRAPPER_EOF' > "$saved/terminal/$HCMD" || return 1
+#!/bin/bash
+# DSHA-NSENTER-GUARD: 旧模式只在本地执行，APK 仅处理 host_exec 审批。
+# 受限进程不可切换到本地路径（NNP 由内核继承，子进程无法清除）。
+/usr/bin/grep -q '^NoNewPrivs:[[:space:]]*0$' /proc/self/status || exit 1
+cmd=${0##*/}
+case "$cmd" in nsenter|am|pm|cmd|input|screencap|dumpsys|getprop|logcat|settings) ;; *) exit 1 ;; esac
+if [[ ${DSH_SHELL:-0} == 1 || ${DSH_CONFIRM:-0} == 1 || -n ${DSH_SESSION_ID:-} ]]; then
+    printf -v description '%q ' "$cmd" "$@"
+    /root/dsh-confirm.sh --category host_exec -- "${description% }" || exit 1
+fi
+if [[ $cmd == nsenter ]]; then exec /root/.dsh-real/nsenter "$@"; fi
+exec /root/.dsh-real/nsenter -t 1 -m "/system/bin/$cmd" "$@"
+LOCAL_WRAPPER_EOF
+            chmod 755 "$saved/terminal/$HCMD" || return 1
+            if [ "$DSHA_ROOT_MODE" = legacy ]; then
+                cp -f "$saved/terminal/$HCMD" "$DSH_BIN/$HCMD" || return 1
+            fi
+        done
+        [ ! -L "$system_bin" ] && cp -f "$DSH_BIN/nsenter" "$system_bin" && chmod 755 "$system_bin" || return 1
+    fi
+    for old in usr/local/bin/xdg-open usr/bin/xdg-open; do
+        slot="$ROOTFS/$old"
+        [ -f "$slot" ] || continue
+        # Do not replace distro utilities or the maintenance terminal's saved binary.
+        # Only upgrade an old DSHA-generated script; absolute binaries have no DSH capabilities.
+        if ! grep -aqE 'DSHA-NSENTER-GUARD|/.*nsenter .*system/bin/' "$slot"; then continue; fi
+        [ ! -L "$slot" ] || return 1
+        cp -f "$DSH_BIN/${old##*/}" "$slot" || return 1
+        chmod 755 "$slot" || return 1
+    done
+}
+if ! install_action_clients; then
+    echo "STATUS:FAILED 宿主审批客户端安装失败，请检查模块与底包" >&2
     exit 1
-    ;;
-esac
-STORAGE_CLI_EOF
-chmod 755 "$DSH_BIN/dsha-storage"
+fi
 
 # pnpm 安全包装器（多工作区白名单放行，非工作区禁止 build / run build）
 cat << 'PNPM_EOF' > "$DSH_BIN/pnpm"
@@ -1239,6 +1325,7 @@ mkdir -p /root/.dsh/logs 2>/dev/null || true
 rm -f "$NODE_PID_FILE" "$EXIT_FILE" 2>/dev/null || true
 "$@" &
 child=$!
+exec 9<&-
 echo "$child" > "$NODE_PID_FILE" 2>/dev/null || true
 trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
 wait "$child"
@@ -1255,7 +1342,17 @@ NODE_SUPERVISOR_EOF
 chmod 755 "$ROOTFS/root/.dsh/dsha-node-supervisor.sh"
 rm -f "$ROOTFS/root/.dsh/.dsh-node.pid" "$ROOTFS/root/.dsh/logs/last-exit.json" 2>/dev/null || true
 trap '' HUP 2>/dev/null || true
-chroot "$ROOTFS" /usr/bin/setsid /usr/bin/env -i \
+# 只给本次 DSH 进程树设置限制；仅匹配可信的显式关闭值才保留原启动权限。
+if ! record_root_mode; then
+    echo "STATUS:FAILED 无法保存本次启动模式" >&2
+    exit 1
+fi
+case "$DSHA_ROOT_MODE" in
+    restricted) set -- /usr/bin/setpriv --no-new-privs --bounding-set="$DSH_DROP_CAPS" --inh-caps=-all --ambient-caps=-all -- ;;
+    legacy) set -- ;;
+    *) exit 1 ;;
+esac
+chroot "$ROOTFS" "$@" /usr/bin/setsid /usr/bin/env -i \
     HOME=/root \
     USER=root \
     LOGNAME=root \
@@ -1264,12 +1361,12 @@ chroot "$ROOTFS" /usr/bin/setsid /usr/bin/env -i \
     TERM=xterm-256color \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
-    DSH_CONFIRM=1 \
+    DSH_CONFIRM=1 DSHA_ORIGIN_FD=9 \
     DSH_BUNDLED_SKILL_DIR=/root/dsha-device-shell-guide/skills \
     NODE_PATH=/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules \
     UV_THREADPOOL_SIZE=3 \
     $PRELOAD_OPT \
-    nice -n 10 /bin/sh /root/.dsh/dsha-node-supervisor.sh /usr/local/bin/node --v8-pool-size=2 /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js web $PATCH_ARG --no-open --port "$PORT" --host 127.0.0.1 $EXTRA_ARGS > "$LOG_FILE" 2>&1 &
+    nice -n 10 /bin/sh /root/.dsh/dsha-node-supervisor.sh /usr/local/bin/node --v8-pool-size=2 /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js web $PATCH_ARG --no-open --port "$PORT" --host 127.0.0.1 $EXTRA_ARGS 9</data/adb/dsha/guard-origin-v1 > "$LOG_FILE" 2>&1 &
 
 SUPERVISOR_PID=$!
 NEW_PID=""

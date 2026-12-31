@@ -2,7 +2,7 @@
 """Render only terminal guard overlay files from the module start heredocs.
 
 Source ported from magisk-apk 79bdbc1. Module extensions retain rm's cross-device
-protection and confirm's lease/cleanup whitelist. No APK checkout is required.
+protection and shared argv policy. No APK checkout is required.
 Run with --check to verify the tracked overlay without modifying files.
 """
 import argparse
@@ -30,7 +30,7 @@ def rendered_files():
         'dsh-bin/rm': heredoc(text, 'RM_WRAPPER_EOF'),
         'dsh-bin/find': heredoc(text, 'FIND_WRAPPER_EOF'),
         'dsh-bin/adb': heredoc(text, 'ADB_WRAPPER_EOF'),
-        'dsh-bin/.version': '12\n',
+        'dsh-bin/.version': '14\n',
     }
     commands = re.search(r'^for C in (.+); do\ncat << \'WRAPPER_EOF\'', text, re.M).group(1).split()
     for command in commands:

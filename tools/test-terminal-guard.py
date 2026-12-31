@@ -6,7 +6,6 @@ import re
 import shlex
 import subprocess
 import tempfile
-import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -40,8 +39,13 @@ class TerminalGuardTest(unittest.TestCase):
         self.bin = self.base / 'stub-bin'
         self.bin.mkdir()
         (self.root / '.dsh').mkdir(parents=True)
+        (self.root / '.dsh/.bridge_token').write_text('inert-test-token')
         self.flag = self.root / '.dsh/.guard_enabled'
         self.flag.write_text('1\n')
+        self.scratch = self.base / 'scratch'
+        self.scratch.mkdir()
+        self.mounts = self.base / 'mountinfo'
+        self.mounts.write_text('')
         self.log = self.base / 'calls'
         self.confirm_log = self.base / 'confirmations'
         self.env = dict(os.environ, HOME=str(self.root), BASH_ENV='', DSH_CONFIRM='0', DSH_SHELL='1', CALLS=str(self.log), CONFIRMS=str(self.confirm_log), DENY='0', TMPDIR=str(self.base))
@@ -50,7 +54,7 @@ class TerminalGuardTest(unittest.TestCase):
         self.executable(self.root / 'dsh-confirm.sh', '#!/bin/bash\nprintf "%s\\n" "$*" >> "$CONFIRMS"\n[ "$DENY" != 1 ]\n')
         (self.root / 'dsh-guard-policy.sh').write_text(self.rewrite(self.policy))
         (self.root / 'dsh-guard.sh').write_text(self.rewrite(self.guard))
-        self.wrappers = self.base / 'wrappers'
+        self.wrappers = self.root / 'dsh-bin'
         self.wrappers.mkdir()
         for command in COMMANDS:
             self.executable(self.wrappers / command, self.rewrite((OVERLAY / 'dsh-bin' / command).read_text()))
@@ -65,6 +69,9 @@ class TerminalGuardTest(unittest.TestCase):
         # All writable/protected paths are temporary. Real commands are replaced by
         # inert stubs; realpath is the sole executable helper (read-only resolution).
         text = text.replace('/usr/bin/realpath', '__READ_ONLY_REALPATH__')
+        text = text.replace('/usr/bin/python3', '__PYTHON__')
+        text = text.replace('/proc/self/mountinfo', str(self.mounts)).replace("'/tmp'", repr(str(self.scratch)))
+        text = text.replace('/dev/block', str(self.base / 'blocked'))
         text = text.replace('/root', str(self.root))
         for path in ('/usr/local/lib/node_modules', '/usr/local/bin', '/usr/lib', '/etc', '/system', '/data/data'):
             text = text.replace(path, str(self.base) + path)
@@ -74,7 +81,7 @@ class TerminalGuardTest(unittest.TestCase):
         # /usr/local/bin in wrappers was mapped to a temp directory; leave that inert.
         for command in COMMANDS:
             text = text.replace(str(self.base / 'usr/local/bin') + '/' + command, str(self.bin / command))
-        return text.replace('__READ_ONLY_REALPATH__', '/usr/bin/realpath').replace(str(self.bin) + '/bash', '/bin/bash')
+        return text.replace('__PYTHON__', '/usr/bin/python3').replace('__READ_ONLY_REALPATH__', '/usr/bin/realpath').replace(str(self.bin) + '/bash', '/bin/bash')
 
     def run_shell(self, code, guarded=True, **env):
         prefix = 'source ' + shlex.quote(str(self.root / 'dsh-guard.sh')) + '\n' if guarded else ''
@@ -106,15 +113,10 @@ class TerminalGuardTest(unittest.TestCase):
 
     def test_dynamic_flag_and_environment_fallback(self):
         # V13：DSH_SHELL 是唯一激活来源，flag 只做减法。
-        self.run_shell(f'''rm one
-printf 0 > {self.flag}
-rm two
-printf 1 > {self.flag}
-rm three
-: > {self.flag}
-rm legacy
-''')
-        self.assertEqual(len(self.lines(self.confirm_log)), 5)
+        # Only the external stub, not an agent redirection, may toggle the flag.
+        self.executable(self.bin / 'switch', f'#!/bin/bash\nprintf "%s" "$1" > {self.flag}\n')
+        self.run_shell(f'rm one; {self.bin}/switch 0; rm two; {self.bin}/switch 1; rm three; {self.bin}/switch; rm legacy')
+        self.assertEqual(len(self.lines(self.confirm_log)), 3)
         self.assertEqual(len(self.lines(self.log)), 4)
         self.flag.unlink()
         self.run_shell('rm shell', DSH_SHELL='1')
@@ -122,7 +124,7 @@ rm legacy
         self.run_shell('rm confirm', DSH_CONFIRM='1', DSH_SHELL='0')
         # 无 DSH_SHELL = 用户自己的终端 / 插件子进程，一律放行。
         self.run_shell('rm install', DSH_SHELL='0')
-        self.assertEqual(len(self.lines(self.confirm_log)), 6)
+        self.assertEqual(len(self.lines(self.confirm_log)), 4)
         self.assertEqual(len(self.lines(self.log)), 7)
 
     def test_every_dangerous_function_is_inert_and_guarded(self):
@@ -143,11 +145,11 @@ mv root/.dsh/config ordinary
 mv link/config ordinary
 mv --target-directory={self.root}/.dsh ordinary
 mv -t{self.root}/.dsh ordinary
-mv {self.root} moved
+mv {self.root} moved || test $? -eq 1
 ''')
-        self.assertEqual(len(self.lines(self.confirm_log)), 6)
-        self.assertTrue(all(line.startswith('--guard mv ') for line in self.lines(self.confirm_log)))
-        self.assertEqual(len(self.lines(self.log)), 7)
+        self.assertEqual(len(self.lines(self.confirm_log)), 5)
+        self.assertTrue(all(line.startswith('--guard -- mv ') for line in self.lines(self.confirm_log)))
+        self.assertEqual(len(self.lines(self.log)), 6)
 
     def test_find_read_only_and_mutating_options(self):
         self.run_shell('find synthetic -name x\nfind synthetic -delete\nfind synthetic -execdir echo inert \\;')
@@ -171,15 +173,15 @@ mv {self.root} moved
 
     def test_find_wrapper_power_guard_honors_scope(self):
         wrapper = self.wrappers / 'find'
-        # 用户自己的终端（无 DSH_SHELL）与 App 关掉开关时都不再生效；
+        # 用户终端不受模型策略控制；关闭弹窗不可覆盖模型硬禁止。
         # agent 的 shell 调用（DSH_SHELL=1）仍被拦下。
         self.flag.write_text('1')
         self.run_shell(f'{wrapper} / -delete', guarded=False, DSH_SHELL='0')
         self.run_shell(f'{wrapper} /sdcard -maxdepth 4 -delete', guarded=False, DSH_SHELL='0')
         self.flag.write_text('0')
-        proc = self.run_shell(f'{wrapper} / -delete', guarded=False)
-        self.assertNotIn('[POLICY_BLOCKED]', proc.stderr)
-        self.assertEqual(len(self.lines(self.log)), 3)
+        proc = self.run_shell(f'{wrapper} / -delete || test $? -eq 1', guarded=False)
+        self.assertIn('[POLICY_BLOCKED]', proc.stderr)
+        self.assertEqual(len(self.lines(self.log)), 2)
         self.assertEqual(self.lines(self.confirm_log), [])
 
     def test_find_wrapper_bounded_and_scoped_queries_use_only_stub(self):
@@ -284,18 +286,70 @@ printf '%s' "${BASH_REMATCH[1]}"
         self.assertEqual(len(self.lines(self.confirm_log)), 1)
         self.assertEqual(len(self.lines(self.log)), 2)
 
-    def test_confirmation_modes_use_stub_transport(self):
-        # Exercise both generated confirm scripts without contacting any bridge.
-        curl = self.base / 'transport/curl'
-        curl.parent.mkdir()
-        self.executable(curl, '#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\nprintf \'{"result":"YES"}\'\n')
-        scripts = [self.confirm, start_heredoc(START.read_text(), 'CONFIRM_EOF')]
-        for index, source in enumerate(scripts):
-            path = self.base / ('confirm-' + str(index))
-            self.executable(path, self.rewrite(source))
-            for option, expected in (('--guard', 2), ('--force', 1), ('', 0)):
-                self.run_shell(f'{path} {option} "mv synthetic critical"', guarded=False, PATH=str(curl.parent) + ':' + os.environ['PATH'])
-                self.assertIn('force=' + str(expected), self.lines(self.log)[-1])
+    def test_shared_policy_and_argv(self):
+        work = self.root / 'workspaces/project'
+        work.mkdir(parents=True)
+        target = work / 'build/带 空格 *'
+        elsewhere = self.root / 'workspaces/other/build/file'
+        self.executable(self.bin / 'rm', '#!/bin/bash\nprintf "%s\\0" "$@" > "$CALLS"\n')
+        for prefix in ('', str(self.wrappers) + '/'):
+            self.run_shell(f'cd {work}; {prefix}rm -rf {shlex.quote(str(target))}')
+            self.assertEqual(self.log.read_bytes().split(b'\0'), [b'--one-file-system', b'-rf', bytes(target), b''])
+            self.assertEqual(self.lines(self.confirm_log), [])
+            self.log.write_text('')
+            self.run_shell(f'cd {work}; {prefix}rm -rf {shlex.quote(str(target))} {elsewhere} || :', DENY='1')
+            self.assertEqual(len(self.lines(self.confirm_log)), 1)
+            self.assertEqual(self.lines(self.log), [])
+            self.confirm_log.write_text('')
+            for action in ('find /sdcard/../sdcard -name x', f'dd of={self.base}/blocked/synthetic',
+                           f'mv ordinary {self.flag}', f'rm {self.root}/dsh-confirm.sh'):
+                proc = self.run_shell(prefix + action + ' || :')
+                self.assertIn('POLICY_BLOCKED', proc.stderr)
+            self.assertEqual(self.lines(self.confirm_log), [])
+            self.assertEqual(self.lines(self.log), [])
+
+    def test_mount_swap_and_redirection(self):
+        self.mounts.write_text(f'1 2 3:4 / {self.scratch}/mount rw - tmpfs tmpfs rw\n')
+        self.run_shell(f'rm -rf {self.scratch}/mount || :; rm -rf {self.scratch} || :')
+        self.run_shell(f'printf 0 > {self.root}/.dsh/config > {self.flag}; :')
+        self.assertEqual(self.flag.read_text(), '1\n')
+        self.assertEqual(self.lines(self.confirm_log), [])
+        self.executable(self.root / 'dsh-confirm.sh', '#!/bin/bash\n: > changed\n')
+        proc = self.run_shell('rm changed || :')
+        self.assertIn('POLICY_BLOCKED', proc.stderr)
+        self.assertEqual(self.lines(self.log), [])
+
+    def test_confirmation_transport(self):
+        source = self.confirm
+        fake = r"""approval_http() {
+  printf '%s\n' "$*" >> "$CALLS"
+  if [ "$1" = /confirm/status ]; then printf %s "$STATUS"; else printf %s "$SUBMIT"; fi
+}
+"""
+        source = source[:source.index('approval_http() {')] + fake + source[source.index('approval_result() {'):]
+        path = self.base / 'confirm'
+        self.executable(path, self.rewrite(source))
+        (self.root / '.dsh/.auth_lease').write_text('9999999999\n')
+        for opt, expected in (('--guard',2), ('--force',1), ('',0)):
+            self.run_shell(f'{path} {opt} "rm /tmp/test"', guarded=False, SUBMIT='{"protocol":2,"result":"YES"}')
+            self.assertIn('force=' + str(expected), self.lines(self.log)[-1])
+        self.assertEqual(len(self.lines(self.log)), 3)
+        for cat in ('host_exec', 'storage_mount'):
+            opt = '--host-payload e30' if cat == 'host_exec' else ''
+            cmd = f'{path} --category {cat} --request-id id123 {opt} -- description'
+            yes = '{"protocol":2,"execution_protocol":1,"category":"'+cat+'","request_id":"id123","result":"YES"}'
+            env = dict(DSH_SESSION_ID='child', DSH_APPROVAL_ROOT_SESSION_ID='parent', SUBMIT=yes.replace('YES','QUEUED'))
+            self.run_shell(cmd, guarded=False, **env, STATUS=yes)
+            submit, status = self.lines(self.log)[-2:]
+            self.assertIn('/confirm/submit', submit)
+            self.assertIn('execution_protocol=1', submit)
+            self.assertEqual('host_payload=e30' in submit, cat == 'host_exec')
+            self.assertIn('/confirm/status', status)
+            for field in ('category='+cat,'request_id=id123','root_session_id=parent','session_id=child'):
+                self.assertIn(field, submit)
+                self.assertIn(field, status)
+            for bad in (yes.replace('id123','other'),yes.replace(cat,'other'),yes.replace(':1,',':true,'),yes[:-1],yes.replace('YES','INVALID_REQUEST')):
+                self.run_shell(cmd+'; test $? -ne 0', guarded=False, **env, STATUS=bad)
 
     def test_module_rm_keeps_cross_device_guard_and_dynamic_flag(self):
         wrapper = self.wrappers / 'rm'
@@ -310,17 +364,6 @@ printf '%s' "${BASH_REMATCH[1]}"
         before = self.lines(self.log)
         self.run_shell(f'{wrapper} -r synthetic || :', guarded=False, DENY='1')
         self.assertEqual(self.lines(self.log), before)
-
-    def test_confirm_local_lease_and_cleanup_whitelist_preserved(self):
-        path = self.base / 'confirm-local'
-        self.executable(path, self.rewrite(self.confirm))
-        # An active local lease needs no bridge or capability probe.
-        (self.root / '.dsh/.auth_lease').write_text(str(int(time.time()) + 600))
-        self.run_shell(f'{path} --guard "mv synthetic critical"', guarded=False)
-        self.assertEqual(self.lines(self.log), [])
-        (self.root / '.dsh/.auth_lease').unlink()
-        self.run_shell(f'{path} "rm --one-file-system /tmp/synthetic-cleanup"', guarded=False)
-        self.assertEqual(self.lines(self.log), [])
 
     def test_existing_debug_trap_preserved(self):
         proc = self.run_shell(f'''set -T

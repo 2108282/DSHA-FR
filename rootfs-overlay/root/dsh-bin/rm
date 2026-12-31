@@ -1,42 +1,9 @@
 #!/bin/bash
-SELF="rm"
-REAL="/bin/rm"
-[ ! -x "$REAL" ] && REAL="/usr/bin/rm"
-
-# 1. 递归删除（-r/-R/--recursive）自动追加 --one-file-system
-IS_RECURSIVE=0
-for arg in "$@"; do
-  case "$arg" in
-    -*r*|-*R*|--recursive) IS_RECURSIVE=1 ;;
-  esac
+SELF=${0##*/}
+REAL=""
+for p in /usr/local/bin /usr/bin /bin /usr/sbin /sbin; do
+  if [ -x "$p/$SELF" ] && [ "$p/$SELF" != "$0" ]; then REAL="$p/$SELF"; break; fi
 done
-
-if [ "$IS_RECURSIVE" = "1" ]; then
-  case " $* " in
-    *" --one-file-system "*) ;;
-    *) set -- --one-file-system "$@" ;;
-  esac
-fi
-
-# 2. 与函数级守卫共享动态开关
-source /root/dsh-guard-policy.sh
-if __dsha_needs_confirm "$SELF" "$@"; then
-  if ! /root/dsh-confirm.sh "$SELF $*"; then
-    echo "已拒绝: $SELF $*" >&2
-    exit 1
-  fi
-fi
-
-# 3. 执行真实命令并捕获跨设备跳过提示（纯文本输出）
-ERR_LOG=$(mktemp 2>/dev/null || echo "/tmp/.rm_err_$$")
-"$REAL" "$@" 2>"$ERR_LOG"
-STATUS=$?
-
-if [ -s "$ERR_LOG" ]; then
-  cat "$ERR_LOG" >&2
-  if grep -E -q "different device|different file system" "$ERR_LOG"; then
-    echo "[DSHA 提示]: 检测到目标路径包含活动挂载目录，已安全跳过，请检查是否需要进一步手动卸载清理！" >&2
-  fi
-fi
-"$REAL" -f "$ERR_LOG" 2>/dev/null || true
-exit $STATUS
+if [ -z "$REAL" ]; then echo "找不到真实命令: $SELF" >&2; exit 127; fi
+source /root/dsh-guard-policy.sh || exit 1
+__dsha_dispatch "$SELF" "$REAL" "$@"

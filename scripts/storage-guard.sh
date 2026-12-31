@@ -35,7 +35,7 @@ MONO_UPTIME_FILE="${DSHA_MONO_UPTIME_FILE:-/proc/uptime}"
 MOUNT_BIN="${DSHA_MOUNT_BIN:-mount}"
 UMOUNT_BIN="${DSHA_UMOUNT_BIN:-umount}"
 STAT_BIN="${DSHA_STAT_BIN:-stat}"
-DEFAULT_TTL_SEC="${DSHA_STORAGE_TTL_SEC:-600}"
+DEFAULT_TTL_SEC=600
 RELEASE_RETRY_SEC="${DSHA_STORAGE_RETRY_SEC:-30}"
 WATCH_SPAWN="${DSHA_STORAGE_WATCH_SPAWN:-1}"
 SKIP_GUARD_TMPFS="${DSHA_STORAGE_SKIP_GUARD_TMPFS:-0}"
@@ -74,11 +74,11 @@ now_mono() {
             *) printf '%s\n' "$sec"; return 0 ;;
         esac
     fi
-    date +%s 2>/dev/null || echo 0
+    return 1  # 不混用墙钟和 uptime
 }
 
 sanitize_token() {
-    printf '%s' "$1" | tr -cd 'A-Za-z0-9_.:-' | cut -c1-128
+    printf '%s' "$1" | tr -cd 'A-Za-z0-9_.:-' | cut -c1-200
 }
 
 sanitize_reason() {
@@ -106,6 +106,19 @@ write_atomic() {
     local value="$2"
     local tmp="${target}.tmp.$$"
     printf '%s\n' "$value" > "$tmp" 2>/dev/null && mv -f "$tmp" "$target" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+}
+
+# 状态、重入和回收使用同一时钟，异常读数不得延长授权。
+lease_remaining() {
+    local now_m granted_m exp_m
+    now_m=$(now_mono) || return 1
+    granted_m=$(read_file_trimmed "$GRANTED_MONO_FILE")
+    exp_m=$(read_file_trimmed "$EXPIRES_MONO_FILE")
+    case "$granted_m" in ''|*[!0-9]*) return 1 ;; esac
+    case "$exp_m" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$granted_m" -le "$now_m" ] && [ "$now_m" -lt "$exp_m" ] &&
+        [ "$exp_m" -eq "$((granted_m + DEFAULT_TTL_SEC))" ] || return 1
+    printf '%s\n' "$((exp_m - now_m))"
 }
 
 read_state() {
@@ -190,7 +203,7 @@ has_any_mount_entry() {
     fi
 }
 
-# 真实挂载校验：同时校验挂载表、内核设备号一致与目录可读探活
+# 真实挂载校验：同时校验挂载表、内核设备号及 inode 一致与目录可读探活
 is_bind_mount_alive() {
     local target="${1%/}"
     local source="${2%/}"
@@ -198,8 +211,8 @@ is_bind_mount_alive() {
     [ -d "$source" ] || return 1
     [ -d "$target" ] || return 1
     local host_dev target_dev
-    host_dev=$("$STAT_BIN" -c %d "$source" 2>/dev/null)
-    target_dev=$("$STAT_BIN" -c %d "$target" 2>/dev/null)
+    host_dev=$("$STAT_BIN" -Lc %d:%i "$source" 2>/dev/null)
+    target_dev=$("$STAT_BIN" -Lc %d:%i "$target" 2>/dev/null)
     if [ -z "$host_dev" ] || [ -z "$target_dev" ] || [ "$host_dev" != "$target_dev" ]; then
         return 1
     fi
@@ -297,21 +310,42 @@ cleanup_legacy_parent_full_mounts() {
     done
 }
 
+base_ready() {
+    is_bind_mount_alive "$BASE_SDCARD_DSHA" "$HOST_DSHA_DIR" &&
+        is_bind_mount_alive "$BASE_EMULATED_DSHA" "$HOST_DSHA_DIR" &&
+        [ "$(readlink "$ROOTFS/root/内部存储" 2>/dev/null)" = /sdcard/Download/DSHA ]
+}
+
 mount_base_dsha() {
-    mkdir -p "$HOST_DSHA_DIR/工作区" 2>/dev/null || true
+    local target
+    [ -r "$PROC_MOUNTS" ] && [ -d "$HOST_STORAGE" ] || return 1
+    # 工作区只在宿主源创建；未挂载时绝不向容器内同名空目录写入。
+    mkdir -p "$HOST_DSHA_DIR/工作区" 2>/dev/null || return 1
     cleanup_legacy_parent_full_mounts
+    if has_any_mount_entry "$ROOTFS/sdcard" || has_any_mount_entry "$ROOTFS/storage/emulated/0"; then
+        return 1
+    fi
     for target in "$BASE_SDCARD_DSHA" "$BASE_EMULATED_DSHA"; do
-        mkdir -p "$target" 2>/dev/null || true
+        [ ! -L "$target" ] || return 1
         if has_non_guard_mount_entry "$target"; then
             if is_bind_mount_alive "$target" "$HOST_DSHA_DIR"; then
                 continue
             fi
-            "$UMOUNT_BIN" "$target" >/dev/null 2>&1 || "$UMOUNT_BIN" -l "$target" >/dev/null 2>&1 || true
+            "$UMOUNT_BIN" "$target" >/dev/null 2>&1 || "$UMOUNT_BIN" -l "$target" >/dev/null 2>&1 || return 1
         fi
-        "$MOUNT_BIN" -o bind "$HOST_DSHA_DIR" "$target" >/dev/null 2>&1 || true
+        mkdir -p "$target" 2>/dev/null || return 1
+        "$MOUNT_BIN" -o bind "$HOST_DSHA_DIR" "$target" >/dev/null 2>&1 || return 1
+        is_bind_mount_alive "$target" "$HOST_DSHA_DIR" || return 1
     done
-    mkdir -p "$BASE_SDCARD_DSHA/工作区" 2>/dev/null || true
     ensure_symlinks
+    [ "$(readlink "$ROOTFS/root/内部存储" 2>/dev/null)" = /sdcard/Download/DSHA ]
+}
+
+require_base() {
+    mount_base_dsha && return 0
+    # 不覆盖已有租约或回收状态，避免 watcher 丢失仍需回收的动态挂载。
+    emit_status "base_mount_failed"
+    return 1
 }
 
 mount_full_storage_locked() {
@@ -357,7 +391,15 @@ mount_full_storage_locked() {
     fi
 
     local now_m
-    now_m=$(now_mono)
+    if ! now_m=$(now_mono) && [ "$target_state" = "TEMPORARY" ]; then
+        if try_normal_umount_full; then
+            install_empty_dir_guard
+            set_state "ERROR" "monotonic_clock_unavailable"
+        else
+            defer_release "clock_error_waiting_release"
+        fi
+        return 1
+    fi
     write_atomic "$BATCH_FILE" "$batch_id"
     write_atomic "$GRANTED_MONO_FILE" "$now_m"
     write_atomic "$ROOT_SESSION_FILE" "$root_session"
@@ -376,7 +418,8 @@ mount_full_storage_locked() {
 }
 
 emit_status() {
-    local st global_en mounted rem now_m exp_m batch reason
+    local st global_en mounted rem batch reason base_ok=0
+    base_ready && base_ok=1
     st=$(read_state)
     global_en=0
     is_global_enabled && global_en=1
@@ -386,17 +429,14 @@ emit_status() {
     reason=$(read_file_trimmed "$REASON_FILE")
     rem=0
 
-    if [ "$st" = "TEMPORARY" ]; then
-        now_m=$(now_mono)
-        exp_m=$(read_file_trimmed "$EXPIRES_MONO_FILE")
-        case "$exp_m" in
-            ''|*[!0-9]*) exp_m=0 ;;
-        esac
-        if [ "$exp_m" -gt "$now_m" ]; then
-            rem=$((exp_m - now_m))
-        else
-            rem=0
-        fi
+    if [ -n "${1:-}" ]; then
+        st="ERROR"
+        reason="$1"
+    elif [ "$st" = "BASE" ] && [ "$base_ok" = 0 ] && [ "$ACTION" != umount-all ]; then
+        st="ERROR"
+        reason="base_mount_unavailable"
+    elif [ "$st" = "TEMPORARY" ]; then
+        rem=$(lease_remaining) || rem=0
     fi
 
     printf 'STATE=%s\n' "$st"
@@ -404,6 +444,7 @@ emit_status() {
     printf 'MOUNTED=%s\n' "$mounted"
     printf 'PATH=/mnt/手机存储\n'
     printf 'ALIAS=/mnt/sdcard\n'
+    printf 'BASE_READY=%s\n' "$base_ok"
     printf 'BASE_PATH=/sdcard/Download/DSHA\n'
     printf 'REMAINING_SEC=%s\n' "$rem"
     printf 'BATCH_ID=%s\n' "$batch"
@@ -411,9 +452,10 @@ emit_status() {
 }
 
 cmd_init_base() {
+    local rc=0
     acquire_lock || exit 1
     trap 'release_lock' EXIT INT TERM
-    mount_base_dsha
+    require_base || return 1
     if is_global_enabled; then
         local batch_id
         batch_id=$(read_file_trimmed "$BATCH_FILE")
@@ -424,17 +466,13 @@ cmd_init_base() {
             set_state "GLOBAL" "global_enabled"
             stop_watcher
         else
-            mount_full_storage_locked "GLOBAL" "$batch_id" 0 "" "global_init" || true
+            mount_full_storage_locked "GLOBAL" "$batch_id" 0 "" "global_init" || rc=$?
         fi
     else
         local st
         st=$(read_state)
         if [ "$st" = "TEMPORARY" ] && is_full_mounted_real; then
-            local now_m exp_m
-            now_m=$(now_mono)
-            exp_m=$(read_file_trimmed "$EXPIRES_MONO_FILE")
-            case "$exp_m" in ''|*[!0-9]*) exp_m=0 ;; esac
-            if [ "$exp_m" -gt "$now_m" ]; then
+            if lease_remaining >/dev/null; then
                 # 仍在有效临时租约期内的 term.sh 等重入，保持当前状态不刷新计时
                 release_lock
                 trap - EXIT INT TERM
@@ -467,6 +505,7 @@ cmd_init_base() {
     release_lock
     trap - EXIT INT TERM
     emit_status
+    return "$rc"
 }
 
 cmd_mount_temp() {
@@ -479,18 +518,21 @@ cmd_mount_temp() {
             *) shift ;;
         esac
     done
-    case "$ttl_sec" in
-        ''|*[!0-9]*) ttl_sec="$DEFAULT_TTL_SEC" ;;
-    esac
-    [ "$ttl_sec" -gt 0 ] || ttl_sec="$DEFAULT_TTL_SEC"
-    [ -n "$batch_id" ] || batch_id=$(gen_batch_id)
+    if [ "$ttl_sec" != "$DEFAULT_TTL_SEC" ] || [ -z "$batch_id" ] || [ -z "$root_session" ]; then
+        emit_status "invalid_temp_request"
+        return 1
+    fi
 
     acquire_lock || exit 1
     trap 'release_lock' EXIT INT TERM
-    mount_base_dsha
+    require_base || return 1
 
     # 已处于用户开启的全局挂载态：绝不降级为临时挂载
-    if is_global_enabled && is_full_mounted_real; then
+    if is_global_enabled; then
+        if ! is_full_mounted_real; then
+            emit_status "global_mount_unavailable"
+            return 1
+        fi
         set_state "GLOBAL" "already_global"
         release_lock
         trap - EXIT INT TERM
@@ -498,20 +540,20 @@ cmd_mount_temp() {
         return 0
     fi
 
-    # 同一授权批次的幂等重入：不刷新既有单调到期时间
-    local cur_state cur_batch now_m exp_m
-    cur_state=$(read_state)
-    cur_batch=$(read_file_trimmed "$BATCH_FILE")
-    if [ "$cur_state" = "TEMPORARY" ] && [ "$cur_batch" = "$batch_id" ] && is_full_mounted_real; then
-        now_m=$(now_mono)
-        exp_m=$(read_file_trimmed "$EXPIRES_MONO_FILE")
-        case "$exp_m" in ''|*[!0-9]*) exp_m=0 ;; esac
-        if [ "$exp_m" -gt "$now_m" ]; then
-            release_lock
-            trap - EXIT INT TERM
-            emit_status
-            return 0
+    # 同批次只可查询尚有效的同一租约，不换归属、不重挂、不续期。
+    if [ "$(read_file_trimmed "$BATCH_FILE")" = "$batch_id" ]; then
+        if [ "$(read_state)" != "TEMPORARY" ] ||
+            [ "$(read_file_trimmed "$ROOT_SESSION_FILE")" != "$root_session" ] ||
+            ! lease_remaining >/dev/null || ! is_full_mounted_real; then
+            emit_status "batch_unavailable"
+            return 1
         fi
+        emit_status
+        return 0
+    fi
+    if ! now_mono >/dev/null; then
+        emit_status "monotonic_clock_unavailable"
+        return 1
     fi
 
     local rc=0
@@ -525,7 +567,7 @@ cmd_mount_temp() {
 cmd_global_on() {
     acquire_lock || exit 1
     trap 'release_lock' EXIT INT TERM
-    mount_base_dsha
+    require_base || return 1
     write_atomic "$GLOBAL_FLAG_FILE" "1"
     local batch_id
     batch_id=$(gen_batch_id)
@@ -567,11 +609,23 @@ cmd_global_off() {
     emit_status
 }
 
+# 普通和延迟解挂均未完成时维持回收，不能报 BASE。
+defer_release() {
+    local rbatch
+    rbatch=$(gen_batch_id)
+    write_atomic "$BATCH_FILE" "$rbatch"
+    write_atomic "$EXPIRES_MONO_FILE" "0"
+    write_atomic "$ROOT_SESSION_FILE" ""
+    set_state "RELEASING" "$1"
+    start_watcher "$rbatch"
+}
+
 cmd_release() {
-    local force_lazy=0
+    local force_lazy=0 rc=0 owner=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --force-lazy) force_lazy=1; shift ;;
+            --root-session) [ -n "${2:-}" ] || return 1; owner="$2"; shift 2 ;;
             *) shift ;;
         esac
     done
@@ -585,6 +639,12 @@ cmd_release() {
         emit_status
         return 0
     fi
+    # 仅管理端可不带归属；普通请求不得提前解除另一个对话的有效挂载。
+    if [ -n "$owner" ] && [ "$(read_state)" = TEMPORARY ] &&
+       [ "$(read_file_trimmed "$ROOT_SESSION_FILE")" != "$owner" ]; then
+        emit_status "wrong_owner"
+        return 1
+    fi
     stop_watcher
     write_atomic "$EXPIRES_MONO_FILE" "0"
     write_atomic "$ROOT_SESSION_FILE" ""
@@ -594,17 +654,13 @@ cmd_release() {
             install_empty_dir_guard
             write_atomic "$BATCH_FILE" ""
             set_state "BASE" "released"
-        elif [ "$force_lazy" = "1" ]; then
-            force_lazy_umount_full || true
+        elif [ "$force_lazy" = "1" ] && force_lazy_umount_full; then
             install_empty_dir_guard
             write_atomic "$BATCH_FILE" ""
             set_state "BASE" "released_lazy"
         else
-            local rbatch
-            rbatch=$(gen_batch_id)
-            write_atomic "$BATCH_FILE" "$rbatch"
-            set_state "RELEASING" "busy_waiting_release"
-            start_watcher "$rbatch"
+            defer_release "busy_waiting_release"
+            [ "$force_lazy" = "1" ] && rc=1
         fi
     else
         install_empty_dir_guard
@@ -614,6 +670,7 @@ cmd_release() {
     release_lock
     trap - EXIT INT TERM
     emit_status
+    return "$rc"
 }
 
 # 冻结前安全回收：全局挂载保留；临时/等待解挂优先普通解挂，仍被占用时仅对独立动态挂载点做延迟分离
@@ -635,9 +692,13 @@ cmd_freeze_prep() {
     if has_non_guard_mount_entry "$FULL_MOUNT_POINT"; then
         if try_normal_umount_full; then
             action="RELEASED_NORMAL"
-        else
-            force_lazy_umount_full || true
+        elif force_lazy_umount_full; then
             action="RELEASED_LAZY_DETACH"
+        else
+            defer_release "freeze_waiting_release"
+            printf 'ACTION=RELEASE_PENDING\n'
+            emit_status
+            return 1
         fi
     fi
     install_empty_dir_guard
@@ -655,7 +716,7 @@ cmd_tick() {
     acquire_lock || return 1
     trap 'release_lock' EXIT INT TERM
 
-    local st cur_batch now_m exp_m
+    local st cur_batch rem
     st=$(read_state)
     cur_batch=$(read_file_trimmed "$BATCH_FILE")
 
@@ -674,11 +735,7 @@ cmd_tick() {
     fi
 
     if [ "$st" = "TEMPORARY" ]; then
-        now_m=$(now_mono)
-        exp_m=$(read_file_trimmed "$EXPIRES_MONO_FILE")
-        case "$exp_m" in ''|*[!0-9]*) exp_m=0 ;; esac
-        if [ "$now_m" -lt "$exp_m" ]; then
-            local rem=$((exp_m - now_m))
+        if rem=$(lease_remaining); then
             release_lock
             trap - EXIT INT TERM
             printf 'TICK=WAIT:%s\n' "$rem"
@@ -732,7 +789,7 @@ cmd_watch() {
     [ -n "$batch_id" ] || exit 0
     while true; do
         local res
-        res=$(cmd_tick "$batch_id" 2>/dev/null || echo "TICK=IDLE")
+        res=$(cmd_tick "$batch_id" 2>/dev/null) || res="TICK=RETRY:$RELEASE_RETRY_SEC"
         case "$res" in
             TICK=WAIT:*)
                 local wait_s="${res#TICK=WAIT:}"
@@ -748,7 +805,9 @@ cmd_watch() {
                 sleep "$retry_s"
                 ;;
             *)
-                rm -f "$WATCHER_PID_FILE" 2>/dev/null || true
+                if [ "$(read_file_trimmed "$WATCHER_PID_FILE")" = "$$" ]; then
+                    rm -f "$WATCHER_PID_FILE" 2>/dev/null || true
+                fi
                 exit 0
                 ;;
         esac
@@ -758,8 +817,11 @@ cmd_watch() {
 cmd_umount_all() {
     acquire_lock || exit 1
     trap 'release_lock' EXIT INT TERM
+    if ! force_lazy_umount_full; then
+        emit_status "umount_all_failed"
+        return 1
+    fi
     stop_watcher
-    force_lazy_umount_full || true
     remove_empty_dir_guard
     for target in "$BASE_EMULATED_DSHA" "$BASE_SDCARD_DSHA" "$ROOTFS/storage/emulated/0" "$ROOTFS/sdcard"; do
         local tries=0

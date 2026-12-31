@@ -12,11 +12,16 @@ if [ -z "$REAL" ]; then
 fi
 if [ -z "$REAL" ]; then
   echo "找不到真实 $SELF：rootfs 里没装它（App 的 ADB 功能走 Android 侧，不依赖这个）。" >&2
-  echo "想看系统日志可以直接用 /system/bin/logcat" >&2
   exit 127
 fi
-source /root/dsh-guard-policy.sh
+source /root/dsh-guard-policy.sh || exit 1
+if [ "${DSH_SHELL:-0}" = 1 ]; then
+  for arg in "$@"; do
+    case "$arg" in */dev/block*|*/sys/fs/selinux*) echo '[POLICY_BLOCKED] 禁止修改底层设备' >&2; exit 1 ;; esac
+  done
+fi
 if __dsha_adb_danger "$@"; then
-  /root/dsh-confirm.sh "adb $*" || exit 1
+  printf -v description '%q ' adb "$@"
+  /root/dsh-confirm.sh --guard -- "${description% }" || exit 1
 fi
 exec "$REAL" "$@"

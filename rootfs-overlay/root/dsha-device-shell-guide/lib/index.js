@@ -1,21 +1,39 @@
 /** DSHA 设备能力引导：使用 DSH 的消息工厂与已提交事件判重。 */
 import { createRequire } from 'node:module';
+import { createHmac } from 'node:crypto';
+import { closeSync, fstatSync, readFileSync } from 'node:fs';
 
-// 消除 LD_PRELOAD 环境变量泄漏至子进程与宿主 Android nsenter 命令
+// DSHA-ORIGIN-1. The launcher opens the private key outside rootfs. Never put it
+// in a command line, the guest filesystem, or the environment inherited by tools.
+// This checks routing metadata, not the integrity of the entire UID 0 runtime.
+function takeOriginKey() {
+  if (process.env.DSHA_ORIGIN_FD !== '9') return;
+  delete process.env.DSHA_ORIGIN_FD;
+  try {
+    const file = fstatSync(9);
+    if (!file.isFile() || file.size !== 64 || (file.mode & 0o077)) return;
+    try {
+      const key = readFileSync(9, 'ascii');
+      if (/^[0-9a-f]{64}$/.test(key)) return key;
+    } finally { closeSync(9); }
+  } catch { /* The APK rejects unsigned privileged requests. */ }
+}
+const originKey = takeOriginKey();
+
+// 消除 LD_PRELOAD 环境变量泄漏至子进程
 if (process.env.LD_PRELOAD) {
   delete process.env.LD_PRELOAD;
 }
 export const name = 'dsh-device-shell-guide';
 
-// 常驻层只概括 phone 的实际能力；工具和子操作在对应技能中展开。
+// 常驻层仅保留容器环境、工具边界与硬底线；具体用法按需读取对应技能分片。
 const PROMPT = [
-  '【DSHA Native】Android Root容器(uid=0)，中文。phone MCP 仅具备下列功能，按用户实际需求调用：',
-  'dsha-phone：查可启动应用、打开应用/链接、查联系人、查询和发送短信、管理日历、按文件名查授权共享媒体索引及分享URI、读写剪贴板、发通知、拨号、闹钟、计时器、分享、打开地图地点/指定设置页、查通话账户/SIM和请求状态。',
-  'dsha-ui：仅在用户要观察屏幕或操作App界面时读屏/截图、采集列表、点击/长按、输入、滚动、按系统键；handoff 仅用于用户要求接管或登录、验证码、支付等本人操作。',
-  '设备、导出与共享存储按需挂载另用 dsha-device（仅此用3095桥）。容器默认仅挂载 /sdcard/Download/DSHA，需读写手机其他共享目录时再按需申请挂载 /mnt/手机存储（单次10分钟）。无技能目录按需读 /root/dsha-device-shell-guide/skills/<名>/SKILL.md；缺定义时若有 mcp__phone__load_tools，按原名加载再调。拒绝或不可用须说明，禁止用 HTTP、/exec、ADB 或 Root 绕过。',
-  '授权明确且信息齐全按APK策略直调，勿重复授权。写请求按要求用唯一request_id；dispatched仅提交，verified=false不等于失败。原ID查状态，不重发、不换通道重做、不读屏验证。',
-  'PTC 按需加载后，下一模型步骤再调用新工具。有状态动作顺序执行，用 inspect 展示图像或必要字段，不打印 Base64。仅长时间 handoff 且上限允许时给 run_code 设置 timeoutMs: 720000，普通调用不延长。',
-  '本机禁止杀死 DSH（3080）或原生桥（3095），勿用 killall node 等广泛杀进程命令。禁止全盘遍历 /、/sdcard 或 /mnt/手机存储，禁止写入/擦除/格式化 /dev/block、改 SELinux 或刷机。重启须用户授权；危险命令、容器内 nsenter 宿主操作、共享存储挂载三类审批相互独立，触发确认后等待授权，不重复执行，禁止绕过 POLICY_BLOCKED。',
+  '【DSHA Native】中文 Android 端 Agent。',
+  '1. 默认处于 Android chroot 容器内（uid=0），容器默认挂载 /sdcard/Download/DSHA。访问容器外其他手机共享目录时，按需通过 dsha-device（3095 桥 / dsha-storage）申请挂载 /mnt/手机存储；挂载后直接用文件工具读写。',
+  '2. 若有 mcp__phone__load_tools：phone MCP 是基础操控手机服务工具，并非 Linux 代码项目工具；仅具备 dsha-phone、dsha-ui 两个技能对应的功能，按用户实际需求调用，其他功能本 MCP 不具备。',
+  '3. 禁止杀死 DSH（3080）或原生桥（3095）服务进程，勿用 killall node 等广泛杀进程命令。禁止全盘遍历 /、/sdcard 或 /mnt/手机存储，禁止写入/擦除/格式化 /dev/block、改 SELinux 或刷机。重启须用户授权。',
+  '4. 容器内享有高权限，但危险命令、宿主操作与容器外共享存储挂载存在审批。触发审批或拦截后等待授权确认并说明，不重复执行、不换通道绕过，禁止绕过 POLICY_BLOCKED。',
+  '5. 如果理解不清楚，具体看 /root/dsha-device-shell-guide/skills/<名>/SKILL.md（含 dsha-phone、dsha-ui、dsha-device）。',
 ].join('\n');
 
 function approvalTitle(value) {
@@ -32,6 +50,7 @@ export function apply(ctx) {
     sourceCtx.shellEnv.register({
       name: 'dsha-command-approval-source',
       variables: {
+        DSH_APPROVAL_PROOF: { description: 'Launch-scoped origin proof for the approval client; do not display.' },
         DSH_APPROVAL_ROOT_SESSION_ID: { description: 'Main conversation ID for command approval routing.' },
         DSH_APPROVAL_CONVERSATION_TITLE: { description: 'Main conversation title for command approval display.' },
         DSH_APPROVAL_AGENT_TITLE: { description: 'Subagent task title for command approval display.' },
@@ -44,12 +63,19 @@ export function apply(ctx) {
           const child = root !== agent;
           // A fork can inherit its parent's chat title; use the child's own task descriptor.
           const identity = child ? sourceCtx.sessionProjections.stateOf(agent.session, 'subagent').identity : undefined;
+          const rootId = root.session.header.id;
+          const sessionId = agent.session.header.id;
+          const conversation = approvalTitle(title) || '未命名对话';
+          const task = child
+            ? approvalTitle(identity && agent.session.isOwnSeq(identity.seq) ? identity.label : '') || '未命名子代理'
+            : '';
+          const proof = originKey ? createHmac('sha256', originKey)
+            .update(['DSHA-ORIGIN-1', rootId, sessionId, conversation, task].join('\0')).digest('base64url') : '';
           return {
-            DSH_APPROVAL_ROOT_SESSION_ID: root.session.header.id,
-            DSH_APPROVAL_CONVERSATION_TITLE: approvalTitle(title) || '未命名对话',
-            DSH_APPROVAL_AGENT_TITLE: child
-              ? approvalTitle(identity && agent.session.isOwnSeq(identity.seq) ? identity.label : '') || '未命名子代理'
-              : '',
+            DSH_APPROVAL_ROOT_SESSION_ID: rootId,
+            DSH_APPROVAL_CONVERSATION_TITLE: conversation,
+            DSH_APPROVAL_AGENT_TITLE: task,
+            DSH_APPROVAL_PROOF: proof,
           };
         } catch {
           // Missing runtime ownership must not misattribute a child command to itself.

@@ -35,6 +35,7 @@ class StorageGuardHarness:
         self.bin_dir.mkdir(parents=True)
         self.proc_mounts.write_text('', encoding='utf-8')
         self.set_mono(1000)
+        self.mode = ''
 
         self.mount_bin = self.bin_dir / 'mock-mount'
         self.umount_bin = self.bin_dir / 'mock-umount'
@@ -50,6 +51,14 @@ if "-t" in args and "tmpfs" in args:
     line = f"{{src}} {{dst}} tmpfs ro,mode=000 0 0\\n"
 elif "-o" in args and "bind" in args:
     src = args[-2].rstrip("/")
+    if src.endswith('/Download/DSHA'):
+        if os.environ['MOCK_MODE'] == 'base_error': sys.exit(1)
+        if '/storage/emulated/0/' in args[-1]:
+            if os.environ['MOCK_MODE'] == 'second_error': sys.exit(1)
+            if os.environ['MOCK_MODE'] == 'second_noop': sys.exit(0)
+    if src == os.environ['DSHA_HOST_STORAGE']:
+        if os.environ['MOCK_MODE'] == 'bind_error': sys.exit(1)
+        if os.environ['MOCK_MODE'] == 'bind_noop': sys.exit(0)
     dst = args[-1].rstrip("/")
     line = f"{{src}} {{dst}} ext4 rw 0 0\\n"
 else:
@@ -86,6 +95,7 @@ if idx is None:
     sys.exit(1)
 
 source = lines[idx].split()[0]
+if lazy and os.environ['MOCK_MODE'] == 'lazy_error': sys.exit(1)
 if os.path.exists(busy_flag) and not lazy and source != "dsha_storage_guard":
     sys.exit(1)
 
@@ -107,6 +117,10 @@ with open(mounts_file, "r", encoding="utf-8") as f:
         parts = line.split()
         if len(parts) >= 2 and parts[1].rstrip("/") == target:
             if parts[0] != "dsha_storage_guard":
+                if (os.environ['MOCK_MODE'] == 'wrong_inode' and '%d:%i' in sys.argv
+                        and '/storage/emulated/0/' in target):
+                    print('100:2')
+                    sys.exit(0)
                 print("100")
                 sys.exit(0)
             else:
@@ -125,7 +139,8 @@ print("200")
             self.busy_flag.unlink()
 
     def env(self) -> dict:
-        env = dict(os.environ)
+        # Do not inherit runtime overrides or shell wrappers from the calling environment.
+        env = {'PATH': f'{self.bin_dir}:/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'}
         env.update({
             'DSHA_ROOTFS': str(self.rootfs),
             'DSHA_RUN_DIR': str(self.run_dir),
@@ -135,7 +150,7 @@ print("200")
             'DSHA_MOUNT_BIN': str(self.mount_bin),
             'DSHA_UMOUNT_BIN': str(self.umount_bin),
             'DSHA_STAT_BIN': str(self.stat_bin),
-            'DSHA_STORAGE_TTL_SEC': '600',
+            'MOCK_MODE': self.mode,
             'DSHA_STORAGE_RETRY_SEC': '30',
             'DSHA_STORAGE_WATCH_SPAWN': '0',
             'DSHA_STORAGE_GUARD_SCRIPT': str(SCRIPT),
@@ -192,6 +207,71 @@ class StorageGuardTest(unittest.TestCase):
 
             self.assertEqual(os.readlink(h.rootfs / 'mnt/sdcard'), '/mnt/手机存储')
             self.assertEqual(os.readlink(h.rootfs / 'root/内部存储'), '/sdcard/Download/DSHA')
+
+    def test_base_requires_both_verified_paths_without_local_workspace(self):
+        for mode in ('base_error', 'second_error', 'second_noop', 'wrong_inode'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                h = StorageGuardHarness(Path(td))
+                h.mode = mode
+                st = h.run('init-base', check=False)
+                self.assertNotEqual(st['_rc'], 0)
+                self.assertEqual((st['STATE'], st['REASON'], st['BASE_READY']),
+                                 ('ERROR', 'base_mount_failed', '0'))
+                self.assertEqual(h.run('status')['STATE'], 'ERROR')
+                self.assertFalse((h.rootfs / 'sdcard/Download/DSHA/工作区').exists())
+                self.assertTrue((h.host_storage / 'Download/DSHA/工作区').is_dir())
+                h.mode = ''
+                recovered = h.run('init-base')
+                self.assertEqual((recovered['STATE'], recovered['BASE_READY']), ('BASE', '1'))
+                h.proc_mounts.write_text('')
+                self.assertEqual(h.run('status')['STATE'], 'ERROR')
+
+    def test_base_error_neither_escalates_nor_stops_pending_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = StorageGuardHarness(Path(td))
+            h.mode = 'base_error'
+            temp = ('mount-temp', '--batch', 'a', '--root-session', 'rootA')
+            for args in (temp, ('global-on',)):
+                st = h.run(*args, check=False)
+                self.assertNotEqual(st['_rc'], 0)
+                self.assertEqual((st['STATE'], st['GLOBAL_ENABLED'], st['MOUNTED']), ('ERROR', '0', '0'))
+            h.mode = ''
+            h.run(*temp)
+            h.proc_mounts.write_text(''.join(row for row in h.mounts_text().splitlines(True)
+                                              if '/Download/DSHA' not in row))
+            h.mode = 'base_error'
+            self.assertNotEqual(h.run('init-base', check=False)['_rc'], 0)
+            self.assertEqual(h.run('status')['BASE_READY'], '0')
+            h.set_mono(1600)
+            h.set_busy(True)
+            self.assertEqual(h.run('tick', 'a')['TICK'], 'RETRY:30')
+            h.set_busy(False)
+            self.assertEqual(h.run('tick', 'a')['TICK'], 'RELEASED')
+            self.assertEqual(h.run('status')['MOUNTED'], '0')
+
+    def test_base_storage_failure_warns_without_blocking_start_or_terminal(self):
+        for entry in ('start.sh', 'term.sh'):
+            script = (ROOT / 'scripts' / entry).read_text()
+            self.assertEqual(script, (ROOT / 'magisk-module/scripts' / entry).read_text())
+            start = script.index('if [ ! -f "$STORAGE_GUARD" ]')
+            end = script.index('# 恢复标准终端设置' if entry == 'term.sh' else '# 挂载宿主字体目录', start)
+            block = script[start:end]
+            self.assertIn('sh "$STORAGE_GUARD" init-base', block)
+            self.assertNotIn('chroot', block)
+            self.assertNotIn('mount ', block)
+            with tempfile.TemporaryDirectory() as td:
+                guard = Path(td) / 'guard'
+                for code in (None, 1, 0):
+                    with self.subTest(entry=entry, code=code):
+                        if code is not None:
+                            guard.write_text(f'exit {code}')
+                        result = subprocess.run(['/bin/sh', '-ec', block + '\necho continued'],
+                                                capture_output=True, text=True,
+                                                env={'PATH': '/usr/bin:/bin', 'STORAGE_GUARD': str(guard)})
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout.strip(), 'continued')
+                        self.assertEqual('警告' in result.stderr, code != 0)
+                        self.assertNotIn('STATUS:FAILED', result.stderr)
 
     def test_temp_mount_monotonic_ttl_and_same_batch_idempotency(self):
         with tempfile.TemporaryDirectory() as td:
@@ -290,6 +370,77 @@ class StorageGuardTest(unittest.TestCase):
             self.assertEqual(gfrz['ACTION'], 'PRESERVED_GLOBAL')
             self.assertEqual(gfrz['STATE'], 'GLOBAL')
             self.assertEqual(gfrz['MOUNTED'], '1')
+
+    def test_expired_changed_owner_and_lost_mount_cannot_reenter(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = StorageGuardHarness(Path(td))
+            old = ('mount-temp', '--batch', 'old', '--root-session', 'A')
+            h.run(*old)
+            self.assertNotEqual(h.run('release', '--root-session', 'B', check=False)['_rc'], 0)
+            h.set_mono(1100)
+            self.assertNotEqual(h.run(*old[:-1], 'B', check=False)['_rc'], 0)
+            self.assertEqual(h.run('status')['REMAINING_SEC'], '500')
+            h.set_mono(1600)
+            self.assertNotEqual(h.run(*old, check=False)['_rc'], 0)
+            h.set_busy(True)
+            self.assertEqual(h.run('tick', 'old')['TICK'], 'RETRY:30')
+            self.assertNotEqual(h.run(*old, check=False)['_rc'], 0)
+            self.assertEqual(h.run('status')['STATE'], 'RELEASING')
+            h.set_busy(False)
+            fresh = ('mount-temp', '--batch', 'fresh', '--root-session', 'B')
+            self.assertEqual(h.run(*fresh)['REMAINING_SEC'], '600')
+            self.assertEqual(h.run('tick', 'old')['TICK'], 'STALE_BATCH')
+            h.proc_mounts.write_text('')
+            self.assertNotEqual(h.run(*fresh, check=False)['_rc'], 0)
+            self.assertEqual(h.run('status')['MOUNTED'], '0')
+
+    def test_mount_failures_and_missing_global(self):
+        for mode in ['bind_error', 'bind_noop']:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                h = StorageGuardHarness(Path(td))
+                h.mode = mode
+                args = ('mount-temp', '--batch', 'b', '--root-session', 'A')
+                st = h.run(*args, check=False)
+                self.assertNotEqual(st['_rc'], 0)
+                self.assertEqual((st['STATE'], st['MOUNTED']), ('ERROR', '0'))
+                self.assertIn('dsha_storage_guard', h.mounts_text())
+                h.mode = ''
+                h.run('global-on')
+                self.assertEqual(h.run(*args)['STATE'], 'GLOBAL')
+                h.proc_mounts.write_text('')
+                self.assertNotEqual(h.run(*args, check=False)['_rc'], 0)
+                h.mode = mode
+                self.assertNotEqual(h.run('init-base', check=False)['_rc'], 0)
+                h.mode = ''
+                self.assertEqual(h.run('init-base')['STATE'], 'GLOBAL')
+
+    def test_failed_lazy_detach_keeps_release_pending(self):
+        for cmd in [('freeze-prep',), ('release', '--force-lazy')]:
+            with self.subTest(cmd=cmd), tempfile.TemporaryDirectory() as td:
+                h = StorageGuardHarness(Path(td))
+                h.run('mount-temp', '--batch', 'b', '--root-session', 'A')
+                h.set_busy(True)
+                h.mode = 'lazy_error'
+                st = h.run(*cmd, check=False)
+                self.assertNotEqual(st['_rc'], 0)
+                self.assertEqual((st['STATE'], st['MOUNTED']), ('RELEASING', '1'))
+                self.assertNotIn('RELEASED', st.get('ACTION', ''))
+                self.assertEqual(h.run('tick', st['BATCH_ID'])['TICK'], 'RETRY:30')
+                h.set_busy(False)
+                self.assertEqual(h.run('tick', st['BATCH_ID'])['TICK'], 'RELEASED')
+
+    def test_invalid_clock_or_custom_duration_cannot_extend_lease(self):
+        with tempfile.TemporaryDirectory() as td:
+            h = StorageGuardHarness(Path(td))
+            args = ('mount-temp', '--batch', 'b', '--root-session', 'A')
+            self.assertNotEqual(h.run(*args, '--ttl', '601', check=False)['_rc'], 0)
+            h.mono_file.write_text('invalid')
+            self.assertNotEqual(h.run(*args, check=False)['_rc'], 0)
+            h.set_mono(1000)
+            h.run(*args)
+            h.set_mono(999)
+            self.assertEqual(h.run('status')['REMAINING_SEC'], '0')
+            self.assertEqual(h.run('tick', 'b')['TICK'], 'RELEASED')
 
     def test_global_off_and_concurrent_lock_safety(self):
         with tempfile.TemporaryDirectory() as td:
