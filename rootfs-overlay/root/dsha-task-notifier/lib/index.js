@@ -310,9 +310,8 @@ export function apply(ctx) {
     if (busy?.kind === 'ask') return show(s, 'ask', busy.text, true)
     if (type === 'decision') return show(s, 'running', decisionText(value), true)
     if (type === 'tools') {
-      // 屏蔽 run_code 外层容器，避免过场闪烁；失败和提问收尾仍照常处理。
+      // 屏蔽 run_code 外层容器，避免过场闪烁；提问收尾仍照常处理，单步失败不再推送运行卡。
       if (busy?.kind === 'silent') {
-        if (value) return show(s, 'running', '工具执行失败，正在处理', last?.kind === 'ask')
         if (s.view?.kind === 'ask') {
           s.view = s.lastRunning ?? null
           render(last?.kind === 'ask')
@@ -322,7 +321,6 @@ export function apply(ctx) {
       // 只忽略本次子调用退回到父容器的切换，不能按文案误伤独立调用。
       const wrapper = finishedParent != null && busy?.id === finishedParent && s.view?.kind === 'running'
       if (busy && !wrapper) return show(s, 'running', busy.text, last?.kind === 'ask')
-      if (value) return show(s, 'running', '工具执行失败，正在处理', last?.kind === 'ask')
       // 正文不触发刷新，turn/end、审批和新轮次仍会撤销待发动作。
       if (s.view?.kind === 'ask') {
         s.view = s.lastRunning ?? null
