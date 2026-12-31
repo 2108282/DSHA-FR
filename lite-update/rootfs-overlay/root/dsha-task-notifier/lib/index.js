@@ -21,6 +21,7 @@ const DECISION_FLAGS = [
   '/root/内部存储/.approval_decision'
 ]
 const TOKEN_PATH = '/root/.dsh/.bridge_token'
+const THROTTLE_MS = 2000
 
 let cachedToken = ''
 function bridgeToken() {
@@ -68,6 +69,55 @@ const RESULTS = {
 function summary(text) {
   const clean = text.replace(/\s+/g, ' ').trim()
   return clean.length > 60 ? clean.slice(0, 60) + '…' : clean
+}
+
+// 通知可能在锁屏显示。只取已知操作的可读目标，不转发脚本、正文、补丁、手机输入或工具返回体。
+function formatTool(data, label) {
+  const name = data.name
+  if (/^mcp__phone__(?:tap|tap_xy|screen|scroll|type|key|collect)$/.test(name)) return '正在执行屏幕操作'
+  if (!/^(?:read|read_image|write|edit|apply_patch|grep|glob|bash|shell|skill|web_search|web_fetch)$/.test(name)) return label
+  let args = data.arguments
+  if (typeof args === 'string') {
+    if (args.length > 262144) return label
+    try { args = JSON.parse(args) } catch { return label }
+  }
+  if (!args || typeof args !== 'object') return label
+  let detail
+  switch (name) {
+    case 'bash': case 'shell': {
+      // 仅显示已知命令与子命令，不回显命令行参数、赋值或多段命令。
+      if (typeof args.command !== 'string') return label
+      const words = args.command.trim().split(/\s+/, 2)
+      if (!/^(?:git|node|npm|pnpm|yarn|python3?|java|javac|gradle|ls|pwd|cat|rg|grep|diff|cmp|stat|tar|unzip|curl|sh|bash)$/.test(words[0])) return label
+      detail = words[0]
+      if (detail === 'git' && /^(?:status|diff|log|show|branch|add|commit|push|pull|fetch|checkout|switch|restore|merge|rebase|rev-parse|ls-files)$/.test(words[1])) detail += ' ' + words[1]
+      break
+    }
+    case 'apply_patch': {
+      // 仅识别标准补丁头中的单文件目标，多文件或格式异常时只显示动作。
+      if (typeof args.input !== 'string' || args.input.length > 262144) return label
+      const target = /^\*\*\* Begin Patch\r?\n\*\*\* (?:Update|Add|Delete) File: ([^\r\n]+)\r?\n/.exec(args.input)
+      if (!target || /\n\*\*\* (?:Update|Add|Delete) File: /.test(args.input.slice(target[0].length - 1))) return label
+      detail = target[1]
+      break
+    }
+    case 'skill': detail = args.name; break
+    case 'grep': case 'glob': detail = args.pattern; break
+    case 'web_search': detail = args.query ?? (Array.isArray(args.queries) ? args.queries[0] : null); break
+    case 'web_fetch': {
+      try {
+        const url = new URL(args.url)
+        if (url.protocol === 'https:' || url.protocol === 'http:') detail = url.hostname
+      } catch { return label }
+      break
+    }
+    default: detail = args.file_path ?? args.path ?? args.filePath
+  }
+  if (typeof detail !== 'string' || !detail.trim() || detail.length > 512) return label
+  if (!/^[\p{L}\p{N} ._/*-]+$/u.test(detail)) return label
+  if (/password|passwd|secret|token|authorization|cookie|bearer|api[_.-]?key|private[ _-]?key|credential|\.env\b|\.ssh\b|id_rsa|id_ed25519|github_pat_|gh[pousr]_|\bsk-|密钥|密码|验证码|[a-z0-9_-]{32,}|\d{7,}/i.test(detail)) return label
+  const chars = Array.from(detail.trim())
+  return `${label}: ${chars.length > 40 ? '…' + chars.slice(-39).join('') : detail.trim()}`
 }
 
 function hasPendingWork(ctx, agents, s, checkRunning) {
@@ -125,7 +175,7 @@ export function apply(ctx) {
     if (!target) return
     const { text, kind } = target.view
     if (last?.target === target && last.kind === kind && last.text === text) return
-    const wait = 2000 - (Date.now() - (last?.time ?? 0))
+    const wait = THROTTLE_MS - (Date.now() - (last?.time ?? 0))
     if (!immediate && kind === 'running' && last?.kind === 'running' && wait > 0) {
       trailingTimer = setTimeout(() => render(true), wait)
       trailingTimer.unref?.()
@@ -186,19 +236,23 @@ export function apply(ctx) {
     }
   }
 
-  const states = observe(ctx, (s, type, value) => {
+  const states = observe(ctx, (s, type, value, finishedParent) => {
     if (type === 'drop') {
       clearTimeout(s.completionTimer)
       s.view = null
       if (last?.target === s) last = undefined
       if (value === 'agent') {
         if (s.child) resumeParents(s)
-        render(true)
+        render()
       }
       return
     }
     if (type === 'end') {
-      if (activity(s)) return
+      // 完成可能先于工具回执。等待回执期间不再发送本轮的运行进度。
+      if (activity(s)) {
+        if (s.view?.kind === 'running') s.view = null
+        return
+      }
       s.view = null
       if (s.child) {
         resumeParents(s)
@@ -210,7 +264,8 @@ export function apply(ctx) {
         const result = RESULTS[s.reason.kind] ?? ['⚠️ 任务异常中断', '点击返回对话查看']
         notify(s, ...result)
       }
-      render(true)
+      // 只有原卡所属会话结束才需要立即切换，子会话收尾不能抢发主会话的尾项。
+      render(last?.target === s)
       return
     }
     if (type === 'start') {
@@ -232,12 +287,18 @@ export function apply(ctx) {
     if (busy?.kind === 'ask') return show(s, 'ask', busy.text, true)
     if (type === 'decision') return show(s, 'running', decisionText(value), true)
     if (type === 'tools') {
-      if (busy || value) return show(s, 'running', busy?.text ?? '工具执行失败，正在处理', last?.kind === 'ask')
-      // 工具结束后保持原卡，不补发节流中的过期动作；提问结束则恢复原运行卡。
-      s.view = s.lastRunning ?? null
-      render(last?.kind === 'ask')
+      // 只忽略本次子调用退回到父容器的切换，不能按文案误伤独立的代码调用。
+      const wrapper = finishedParent != null && busy?.id === finishedParent && s.view?.kind === 'running'
+      if (busy && !wrapper) return show(s, 'running', busy.text, last?.kind === 'ask')
+      if (value) return show(s, 'running', '工具执行失败，正在处理', last?.kind === 'ask')
+      // 保留 2s 窗口内最后一个动作及原定时器。只有提问结束才恢复上一张已发运行卡；
+      // 正文不触发刷新，turn/end、审批和新轮次仍会撤销待发动作。
+      if (s.view?.kind === 'ask') {
+        s.view = s.lastRunning ?? null
+        render(last?.kind === 'ask')
+      }
     }
-  })
+  }, formatTool)
 
   // 3. 作用域注入 agents 服务，安全、非阻塞地管理 Agent 生命周期
   ctx.inject(['agents'], (agentScope) => {

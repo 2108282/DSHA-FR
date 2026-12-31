@@ -143,13 +143,130 @@ test('回复生成时保留运行卡且不发正文，下一动作和完成摘�
   assert.deepEqual(h.results().map(x => x.text), ['最终结果'])
 })
 
-test('工具很快结束时，节流定时器不能在回复阶段补发旧状态', async t => {
+test('短工具保留窗口尾项：1999ms 不刷新，2000ms 只发动作，生成的正文保持静默', async t => {
   const h = mount(t), s = h.session()
-  await h.tick(1)
-  s.event('tool/call', { name: 'read', callId: 'fast' }); await h.tick(100)
-  s.event('tool/result', { callId: 'fast' }); s.text('正文'); await h.tick(5000)
+  await h.tick(100)
+  s.event('tool/call', { name: 'read', callId: 'fast', arguments: '{"file_path":"src/a.js"}' }); await h.tick(100)
+  s.event('tool/result', { callId: 'fast' }); s.text('正文'); await h.tick(1799)
   assert.deepEqual(h.by('task/running').map(x => x.text), ['智能体正在分析并执行任务...'])
   assert.equal(h.lines().at(-1).text, '正文')
+  await h.tick(1)
+  assert.equal(h.by('task/running').at(-1).text, '正在读取文件: src/a.js')
+  s.message('最终正文'); await h.tick(5000)
+  assert.equal(h.by('task/running').length, 2)
+  assert.doesNotMatch(JSON.stringify(h.lines()), /src\/a\.js/)
+})
+
+test('连续动作不重置两秒窗口；同类不同文件会刷新，新一轮与终态不补发旧动作', async t => {
+  const h = mount(t), s = h.session()
+  const run = (name, callId, args) => {
+    s.event('tool/call', { name, callId, arguments: args })
+    s.event('tool/result', { message: { toolCallId: callId } })
+  }
+  await h.tick(300); run('read', 'a', {file_path: 'a.js'})
+  await h.tick(600); run('grep', 'b', {pattern: 'Notification'})
+  await h.tick(900); run('edit', 'c', {file_path: 'b.js', new_string: 'SECRET'})
+  await h.tick(199); assert.equal(h.by('task/running').length, 1)
+  await h.tick(1); assert.equal(h.by('task/running').at(-1).text, '正在修改文件: b.js')
+  run('edit', 'd', {file_path: 'c.js'}); await h.tick(2000)
+  assert.equal(h.by('task/running').at(-1).text, '正在修改文件: c.js')
+  run('bash', 'e', {command: 'git status'}); await h.tick(10)
+  s.message('完成'); s.end(); await h.tick(2100)
+  assert.equal(h.results().length, 1)
+  assert.equal(h.by('task/running').length, 3)
+  s.start(); await h.tick(10); run('read', 'old', {path: 'old.js'}); s.start(); await h.tick(2500)
+  assert.doesNotMatch(JSON.stringify(h.sent), /old\.js|SECRET/)
+})
+
+test('子会话结束或释放不能提前发出主会话的尾项', async t => {
+  const h = mount(t), s = h.session()
+  await h.tick(100)
+  s.event('tool/call', { name: 'edit', callId: 'e', arguments: { file_path: 'src/a.js' } })
+  s.event('tool/result', { callId: 'e' })
+  const child = h.session('sub', { parentSession: s.agent.id })
+  await h.tick(100); child.end(); await h.tick(100)
+  h.emit('agent/disposed', { agent: child.agent }); await h.tick(1699)
+  assert.equal(h.by('task/running').length, 1)
+  await h.tick(1)
+  assert.equal(h.by('task/running').at(-1).text, '正在修改文件: src/a.js')
+})
+
+test('终态先于工具回执时不再补发运行通知，仍等回执再发结果', async t => {
+  const h = mount(t), s = h.session()
+  await h.tick(100)
+  s.event('tool/call', { name: 'read', callId: 'r', arguments: { file_path: 'late.js' } })
+  s.message('最终结果'); s.end(); await h.tick(2100)
+  assert.equal(h.by('task/running').length, 1)
+  assert.equal(h.results().length, 0)
+  s.event('tool/result', { callId: 'r' }); await h.tick(1500)
+  assert.deepEqual(h.results().map(r => r.text), ['最终结果'])
+})
+
+test('独立的代码调用仍活跃时，不将它误作已结束工具的 PTC 父调用', async t => {
+  const h = mount(t), s = h.session()
+  await h.tick(100)
+  s.event('tool/call', { name: 'read', callId: 'a' })
+  s.event('tool/call', { name: 'run_code', callId: 'r' })
+  s.event('tool/result', { callId: 'a' }); await h.tick(1900)
+  assert.equal(h.by('task/running').at(-1).text, '正在执行代码')
+})
+
+test('PTC 包装器收尾不覆盖短子调用；命令只显示命令和安全子命令', async t => {
+  const h = mount(t), s = h.session()
+  await h.tick(100)
+  s.event('tool/call', { name: 'run_code', callId: 'r', arguments: {code: 'SECRET'} })
+  s.event('tool/ptc-dispatch-start', { parentCallId: 'r', subCallId: 'b', name: 'bash', arguments: {command: 'git status -- SECRET'} })
+  s.event('tool/ptc-dispatch', { subCallId: 'b' }); s.event('tool/result', { callId: 'r' })
+  await h.tick(1900)
+  assert.equal(h.by('task/running').at(-1).text, '正在执行命令: git status')
+  assert.doesNotMatch(JSON.stringify(h.sent), /SECRET/)
+})
+
+test('通知详情按工具白名单选取；不展示口令、脚本、手机输入、原始 URL 和返回内容', async t => {
+  const h = mount(t), s = h.session()
+  await h.tick(10)
+  let seq = 0
+  for (const [name, args, expected] of [
+    ['grep', {pattern:'Notification'}, '正在搜索文件: Notification'],
+    ['apply_patch', {input: '*** Begin Patch\n*** Update File: src/模块.js\n@@\n+SECRET\n*** End Patch'}, '正在修改文件: src/模块.js'],
+    ['apply_patch', {input: '*** Begin Patch\n*** Update File: .env\n@@\n+SECRET\n*** End Patch'}, '正在修改文件'],
+    ['apply_patch', {input: '*** Begin Patch\n*** Delete File: first.js\n*** Add File: next.js\n+SECRET\n*** End Patch'}, '正在修改文件'],
+    ['read_image', {file_path:'image.png'}, '正在分析画面: image.png'],
+    ['web_search', {queries:['HyperOS 通知','SECRET']}, '正在联网查资料: HyperOS 通知'],
+    ['web_fetch', {url:'https://example.org/path?key=SECRET'}, '正在联网查资料: example.org'],
+    ['skill', {name:'dsh-doc'}, '正在加载技能: dsh-doc'],
+    ['read', {file_path:'/root/.env'}, '正在读取文件'],
+    ['edit', {file_path:'api_token_SECRET', old_string:'SECRET'}, '正在修改文件'],
+    ['bash', {command:'curl -H "' + 'Auth' + 'orization' + ': ' + 'Bea' + 'rer' + ' SECRET"'}, '正在执行命令: curl'],
+    ['web_search', {queries:['密码 SECRET']}, '正在联网查资料'],
+    ['mcp__phone__type', {text:'SECRET'}, '正在执行屏幕操作'],
+    ['run_code', {code:'SECRET', description:'SECRET'}, '正在执行代码'],
+    ['write', '{bad SECRET', '正在修改文件'],
+  ]) {
+    const callId = `${name}-${++seq}`
+    s.event('tool/call', { name, callId, arguments: args })
+    s.event('tool/result', { callId, content: 'SECRET' })
+    await h.tick(2000)
+    assert.equal(h.by('task/running').at(-1).text, expected)
+  }
+  assert.doesNotMatch(JSON.stringify(h.sent), /SECRET|\.env|Bearer|https:/)
+})
+
+test('审批覆盖窗口内待发的操作，授权后不重放；PTC 失败不冒充整轮失败', async t => {
+  const h = mount(t), s = h.session()
+  await h.tick(100)
+  s.event('tool/call', { name: 'run_code', callId: 'r' })
+  s.event('tool/ptc-dispatch-start', { name: 'read', parentCallId: 'r', subCallId: 'a', arguments: {file_path: 'before.js'} })
+  s.event('approval/asked', { id: 'p' }); await h.tick(2400)
+  assert.equal(h.by('task/running').length, 1)
+  s.event('approval/decided', { id: 'p', outcome: 'allowed-once' }); await h.tick(1)
+  s.event('tool/ptc-dispatch', { subCallId: 'a', isError: true }); s.event('tool/result', { callId: 'r' })
+  await h.tick(1998)
+  assert.match(h.by('task/running').at(-1).text, /授权已通过/)
+  await h.tick(1)
+  assert.equal(h.by('task/running').at(-1).text, '工具执行失败，正在处理')
+  assert.doesNotMatch(JSON.stringify(h.sent), /before[.]js/)
+  assert.equal(h.results().length, 0)
 })
 
 test('提问结束后恢复原运行卡，不让旧提问阻塞后续工具通知', async t => {

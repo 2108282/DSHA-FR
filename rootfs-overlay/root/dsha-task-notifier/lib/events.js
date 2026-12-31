@@ -25,7 +25,7 @@ const TOOL_LABELS = [
   [/^(?:bash|shell|command|exec|terminal|shizuku)/i, '正在执行命令'],
 ]
 
-// 绝不从工具参数、代码或返回体中挑选任意字符串展示。唯一例外是提问的可见题干。
+// 悬浮条默认只用动作标签；通知插件可另行筛选详情。提问单独取可见题干。
 function toolLabel(name) {
   return TOOL_LABELS.find(([re]) => re.test(name))?.[1] ?? '正在使用工具'
 }
@@ -51,7 +51,7 @@ export function activity(s) {
   // run_code 是容器，不和内部工具重复计数。多层嵌套只显示仍活跃的叶子。
   const leaves = [...s.calls.values()].filter(call => !parents.has(call.id))
   if (leaves.length > 1) return { kind: 'tool', text: `正在执行 ${leaves.length} 项工具` }
-  if (leaves.length) return { kind: 'tool', text: leaves[0].label }
+  if (leaves.length) return { kind: 'tool', id: leaves[0].id, text: leaves[0].label }
   return null
 }
 
@@ -88,7 +88,7 @@ function resetOutput(s) {
 }
 
 // 一个 apply 拥有一个状态表；只监听实时事件，不回放日志、不写入会话。
-export function observe(ctx, update) {
+export function observe(ctx, update, formatTool) {
   const states = new Map()
   function drop(s, cause) {
     states.delete(s.id)
@@ -220,16 +220,20 @@ export function observe(ctx, update) {
           const id = data.subCallId ?? data.callId ?? data.name
           if (s.calls.has(id) || s.finished.has(id)) return
           resetOutput(s)
+          const label = toolLabel(data.name)
           s.calls.set(id, { id, parent: data.parentCallId ?? data.rootCallId,
-            label: toolLabel(data.name), question: questionOf(data) })
+            label: formatTool?.(data, label) ?? label, question: questionOf(data) })
           return update(s, 'tools')
         }
         case 'tool/result':
         case 'tool/ptc-dispatch': {
           const id = data.subCallId ?? data.message?.toolCallId ?? data.callId ?? data.name
-          if (!s.calls.delete(id)) return
+          const call = s.calls.get(id)
+          if (!call) return
+          s.calls.delete(id)
           s.finished.add(id)
-          return update(s, s.ended ? 'end' : 'tools', Boolean(data.isError || data.message?.isError || data.error))
+          const failed = Boolean(data.isError || data.message?.isError || data.error)
+          return update(s, s.ended ? 'end' : 'tools', failed, call.parent)
         }
         case 'approval/asked': {
           const id = data.id ?? data.callId ?? 'legacy'
