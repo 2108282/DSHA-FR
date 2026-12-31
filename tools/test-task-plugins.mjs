@@ -202,13 +202,48 @@ test('终态先于工具回执时不再补发运行通知，仍等回执再发�
   assert.deepEqual(h.results().map(r => r.text), ['最终结果'])
 })
 
-test('独立的代码调用仍活跃时，不将它误作已结束工具的 PTC 父调用', async t => {
+test('独立的代码调用保持静默，不冲掉上一个动作、不计入并行数，但仍阻止提前终态', async t => {
   const h = mount(t), s = h.session()
   await h.tick(100)
-  s.event('tool/call', { name: 'read', callId: 'a' })
+  s.event('tool/call', { name: 'read', callId: 'a', arguments: { file_path: 'src/a.js' } })
   s.event('tool/call', { name: 'run_code', callId: 'r' })
-  s.event('tool/result', { callId: 'a' }); await h.tick(1900)
-  assert.equal(h.by('task/running').at(-1).text, '正在执行代码')
+  await h.tick(2000)
+  assert.equal(h.by('task/running').at(-1).text, '正在读取文件: src/a.js')
+  s.event('tool/result', { callId: 'a' }); await h.tick(2100)
+  assert.equal(h.by('task/running').at(-1).text, '正在读取文件: src/a.js')
+  s.message('最终结果'); s.end(); await h.tick(2000)
+  assert.equal(h.results().length, 0)
+  s.event('tool/result', { callId: 'r' }); await h.tick(1500)
+  assert.deepEqual(h.results().map(r => r.text), ['最终结果'])
+})
+
+test('model / provider 从 agent.model.current 与 modelSelection 投影透传，缺失时不传', async t => {
+  const h = mount(t), s = h.session()
+  s.agent.model = { current: () => ({ provider: 'anthropic', model: 'claude-sonnet-4' }) }
+  s.event('tool/call', { name: 'read', callId: 'r1', arguments: { file_path: 'a.js' } })
+  await h.tick(2000)
+  assert.equal(h.by('task/running').at(-1).provider, 'anthropic')
+  assert.equal(h.by('task/running').at(-1).model, 'claude-sonnet-4')
+  s.event('tool/result', { callId: 'r1' })
+  s.agent.model = { current: () => undefined }
+  s.projection.modelSelection = { lastUsed: { provider: 'deepseek', model: 'deepseek-chat' } }
+  s.event('tool/call', { name: 'read', callId: 'r2', arguments: { file_path: 'a.js' } })
+  await h.tick(2000)
+  assert.equal(h.by('task/running').at(-1).provider, 'deepseek')
+  assert.equal(h.by('task/running').at(-1).model, 'deepseek-chat')
+  s.event('tool/result', { callId: 'r2' })
+  s.message('完成'); s.end(); await h.tick(1600)
+  assert.equal(h.results().at(-1).provider, 'deepseek')
+  assert.equal(h.results().at(-1).model, 'deepseek-chat')
+})
+
+test('模型缺失时不附带 provider/model 参数，保持向后兼容', async t => {
+  const h = mount(t), s = h.session()
+  await h.tick(100)
+  s.event('tool/call', { name: 'bash', callId: 'b', arguments: { command: 'git status' } })
+  await h.tick(2000)
+  assert.equal('provider' in h.by('task/running').at(-1), false)
+  assert.equal('model' in h.by('task/running').at(-1), false)
 })
 
 test('PTC 包装器收尾不覆盖短子调用；命令只显示命令和安全子命令', async t => {
@@ -240,7 +275,6 @@ test('通知详情按工具白名单选取；不展示口令、脚本、手机�
     ['bash', {command:'curl -H "' + 'Auth' + 'orization' + ': ' + 'Bea' + 'rer' + ' SECRET"'}, '正在执行命令: curl'],
     ['web_search', {queries:['密码 SECRET']}, '正在联网查资料'],
     ['mcp__phone__type', {text:'SECRET'}, '正在执行屏幕操作'],
-    ['run_code', {code:'SECRET', description:'SECRET'}, '正在执行代码'],
     ['write', '{bad SECRET', '正在修改文件'],
   ]) {
     const callId = `${name}-${++seq}`

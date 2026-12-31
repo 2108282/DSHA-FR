@@ -48,10 +48,12 @@ export function activity(s) {
     if (call.question) return { kind: 'ask', text: call.question }
     if (call.parent) parents.add(call.parent)
   }
-  // run_code 是容器，不和内部工具重复计数。多层嵌套只显示仍活跃的叶子。
+  // run_code 是纯外层容器：不作展示叶子，也不计入并行工具数；但只要仍在 s.calls 中，仍返回 silent 阻塞提前终态。
   const leaves = [...s.calls.values()].filter(call => !parents.has(call.id))
-  if (leaves.length > 1) return { kind: 'tool', text: `正在执行 ${leaves.length} 项工具` }
-  if (leaves.length) return { kind: 'tool', id: leaves[0].id, text: leaves[0].label }
+  const visible = leaves.filter(call => call.name !== 'run_code')
+  if (visible.length > 1) return { kind: 'tool', text: `正在执行 ${visible.length} 项工具` }
+  if (visible.length) return { kind: 'tool', id: visible[0].id, text: visible[0].label }
+  if (leaves.length) return { kind: 'silent' }
   return null
 }
 
@@ -221,7 +223,7 @@ export function observe(ctx, update, formatTool) {
           if (s.calls.has(id) || s.finished.has(id)) return
           resetOutput(s)
           const label = toolLabel(data.name)
-          s.calls.set(id, { id, parent: data.parentCallId ?? data.rootCallId,
+          s.calls.set(id, { id, name: data.name, parent: data.parentCallId ?? data.rootCallId,
             label: formatTool?.(data, label) ?? label, question: questionOf(data) })
           return update(s, 'tools')
         }

@@ -149,6 +149,20 @@ function hasPendingWork(ctx, agents, s, checkRunning) {
   return Boolean(queues?.['next-turn']?.length || queues?.['next-step']?.length || inbox?.view?.admitting?.length)
 }
 
+function modelOf(ctx, agents, s) {
+  let agent = s.agent
+  try { agent = agents?.get?.(s.id) ?? agent } catch {}
+  const pick = (src) => {
+    const provider = typeof src?.provider === 'string' ? src.provider.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 64) : ''
+    const model = typeof src?.model === 'string' ? src.model.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 128) : ''
+    return (provider || model) ? { provider, model } : null
+  }
+  try { const cur = pick(agent?.model?.current?.()); if (cur) return cur } catch {}
+  try { const proj = ctx.sessionProjections?.stateOf?.(s.session, 'modelSelection'); const used = pick(proj?.pending ?? proj?.lastUsed); if (used) return used } catch {}
+  try { const opt = pick(agent?.options); if (opt) return opt } catch {}
+  return { provider: '', model: '' }
+}
+
 export function apply(ctx) {
   let agents, last, trailingTimer, owner
   let disposed = false
@@ -174,16 +188,21 @@ export function apply(ctx) {
     }
     if (!target) return
     const { text, kind } = target.view
-    if (last?.target === target && last.kind === kind && last.text === text) return
+    const { provider, model } = modelOf(ctx, agents, target)
+    if (last?.target === target && last.kind === kind && last.text === text
+      && last.provider === provider && last.model === model) return
     const wait = THROTTLE_MS - (Date.now() - (last?.time ?? 0))
     if (!immediate && kind === 'running' && last?.kind === 'running' && wait > 0) {
       trailingTimer = setTimeout(() => render(true), wait)
       trailingTimer.unref?.()
       return
     }
-    const sent = last = { target, text, kind, time: Date.now() }
+    const sent = last = { target, text, kind, provider, model, time: Date.now() }
     if (kind === 'running') target.lastRunning = target.view
-    post(`/app/task/${kind}`, { title: kind === 'ask' ? '💬 助手提问' : '正在执行', text },
+    const params = { title: kind === 'ask' ? '💬 助手提问' : '正在执行', text }
+    if (provider) params.provider = provider
+    if (model) params.model = model
+    post(`/app/task/${kind}`, params,
       () => !owner && last === sent && Boolean(target.view))
   }
 
@@ -195,7 +214,11 @@ export function apply(ctx) {
   function notify(s, title, text) {
     if (s.notified) return
     s.notified = true
-    post('/app/notify', { title, text }, () => states.get(s.id) === s &&
+    const { provider, model } = modelOf(ctx, agents, s)
+    const params = { title, text }
+    if (provider) params.provider = provider
+    if (model) params.model = model
+    post('/app/notify', params, () => states.get(s.id) === s &&
       (s.reason.kind !== 'completed' || (!s.stoppedFromPhone && !hasChild(s) && !hasPendingWork(ctx, agents, s, true))))
     // /app/notify 会清空 APK 唯一的运行卡，仍有其他会话时恢复它。
     last = undefined
@@ -287,11 +310,19 @@ export function apply(ctx) {
     if (busy?.kind === 'ask') return show(s, 'ask', busy.text, true)
     if (type === 'decision') return show(s, 'running', decisionText(value), true)
     if (type === 'tools') {
-      // 只忽略本次子调用退回到父容器的切换，不能按文案误伤独立的代码调用。
+      // 屏蔽 run_code 外层容器，避免过场闪烁；失败和提问收尾仍照常处理。
+      if (busy?.kind === 'silent') {
+        if (value) return show(s, 'running', '工具执行失败，正在处理', last?.kind === 'ask')
+        if (s.view?.kind === 'ask') {
+          s.view = s.lastRunning ?? null
+          render(last?.kind === 'ask')
+        }
+        return
+      }
+      // 只忽略本次子调用退回到父容器的切换，不能按文案误伤独立调用。
       const wrapper = finishedParent != null && busy?.id === finishedParent && s.view?.kind === 'running'
       if (busy && !wrapper) return show(s, 'running', busy.text, last?.kind === 'ask')
       if (value) return show(s, 'running', '工具执行失败，正在处理', last?.kind === 'ask')
-      // 保留 2s 窗口内最后一个动作及原定时器。只有提问结束才恢复上一张已发运行卡；
       // 正文不触发刷新，turn/end、审批和新轮次仍会撤销待发动作。
       if (s.view?.kind === 'ask') {
         s.view = s.lastRunning ?? null

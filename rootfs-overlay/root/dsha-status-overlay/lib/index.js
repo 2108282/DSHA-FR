@@ -168,6 +168,10 @@ export function apply(ctx) {
       return
     }
     if (type === 'tools') {
+      if (busy?.kind === 'silent') {
+        if (value) display(s, 'tool', '⚙ 工具执行失败，正在处理')
+        return
+      }
       s.line = s.think = ''
       const label = busy?.text ?? (value ? '工具执行失败，正在处理' : '正在生成回复')
       if (busy) display(s, 'tool', `⚙ ${label}`)
