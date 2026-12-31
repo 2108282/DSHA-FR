@@ -35,7 +35,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 宿主侧 HTTP 设备与运行时桥（端口 3095），保留经鉴权的 Root 命令与确认接口。
+ * 宿主侧 HTTP 设备与运行时桥（端口 3095），仅处理经鉴权的结构化操作与确认，不提供通用命令接口。
  * rootfs 内的 agent 可用 bash 工具执行：
  *   curl -s "http://127.0.0.1:3095/app/help?token=$T"
  * 其中 T 取自 /root/.dsh/.bridge_token；返回 JSON：{"result":"..."}
@@ -135,7 +135,17 @@ public final class HttpShellService {
     private final java.util.concurrent.atomic.AtomicBoolean askBusy =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
+    private final CountDownLatch bound = new CountDownLatch(1);
     private ServerSocket server;
+
+    /** Called by the APK launch worker, never the UI thread. IPv6 alone is insufficient. */
+    public static boolean awaitApprovalBridge() throws InterruptedException {
+        HttpShellService current = instance;
+        if (current == null || !current.bound.await(5, TimeUnit.SECONDS)) return false;
+        ServerSocket listener = current.server;
+        return instance == current && current.running && listener != null && listener.isBound()
+                && !listener.isClosed() && !authToken.isEmpty();
+    }
     /** IPv6 回环监听（兼容脚本用 localhost 解析成 ::1 的场景；绑不上则忽略） */
     private ServerSocket server6;
     private volatile boolean running;
@@ -389,6 +399,7 @@ public final class HttpShellService {
                 server.setReuseAddress(true);
                 server.bind(new java.net.InetSocketAddress(
                         java.net.InetAddress.getByName("127.0.0.1"), PORT));
+                bound.countDown();
                 noteBindOk();
                 acceptLoop(server);
             } catch (java.net.BindException e) {
@@ -445,6 +456,8 @@ public final class HttpShellService {
         if (!owner) return; // 非持有者：什么都别动，否则会把真桥的状态清掉
         owner = false;
         running = false;
+        bound.countDown();
+        revokeAuthLease();
         mainHandler.removeCallbacks(approvalPump);
         isTaskActive = false;
         HarnessService.onTaskStateChanged(ctx, false);
@@ -593,6 +606,12 @@ public final class HttpShellService {
                 // 新协议只接受 X-Token，避免密钥出现在请求行中。回执是顶层 JSON。
                 result = "";
                 responseJson = FreezeAlarmReceiver.request(ctx, "GET".equals(parts[0]) ? path : "");
+            } else if (endpoint.equals("/app/guard/ready")) {
+                result = "";
+                responseJson = guardReadiness();
+            } else if (endpoint.equals("/app/diagnostic/execute")) {
+                result = "";
+                responseJson = appDiagnosticExecute(path);
             } else if (endpoint.equals("/app/storage/status")) {
                 result = appStorageStatus();
             } else if (endpoint.equals("/app/storage/execute")) {
@@ -779,84 +798,24 @@ public final class HttpShellService {
     private static volatile long hostExecGrantUntil = 0L;
     private static final long UI_GRANT_MS = 10 * 60 * 1000L;
     public static final String STORAGE_GUARD_SCRIPT = "/data/adb/dsha/scripts/storage-guard.sh";
-    private static volatile boolean authLeaseRevoked;
-    private static final java.util.concurrent.atomic.AtomicLong authLeaseGeneration = new java.util.concurrent.atomic.AtomicLong();
-    private static final Object authLeaseIo = new Object();
 
-    public static final java.io.File ROOTFS_AUTH_LEASE = new java.io.File("/data/adb/dsha/rootfs/root/.dsh/.auth_lease");
-    public static final java.io.File SDCARD_AUTH_LEASE = new java.io.File("/sdcard/Download/DSHA/.auth_lease");
-    public static final java.io.File GUEST_AUTH_LEASE = new java.io.File("/root/.dsh/.auth_lease");
-
-    /** 授予并持久化 10 分钟免打扰操作租约（写入容器与共享目录，双通道对齐） */
+    // Both leases are monotonic and process-local. A writable guest/shared file is not approval.
     public static void grantAuthLease(long durationMs) {
-        long now = System.currentTimeMillis();
-        long generation = authLeaseGeneration.incrementAndGet();
-        authLeaseRevoked = false;
-        uiGrantUntil = now + durationMs;
-        long expireSec = (now + durationMs) / 1000L;
-        new Thread(() -> {
-            synchronized (authLeaseIo) {
-              if (authLeaseGeneration.get() != generation) return;
-              try {
-                String cmd = "mkdir -p /data/adb/dsha/rootfs/root/.dsh /sdcard/Download/DSHA 2>/dev/null; "
-                        + "echo " + expireSec + " > /data/adb/dsha/rootfs/root/.dsh/.auth_lease 2>/dev/null; "
-                        + "echo " + expireSec + " > /sdcard/Download/DSHA/.auth_lease 2>/dev/null; "
-                        + "echo " + expireSec + " > /root/.dsh/.auth_lease 2>/dev/null; "
-                        + "chmod 666 /data/adb/dsha/rootfs/root/.dsh/.auth_lease /sdcard/Download/DSHA/.auth_lease /root/.dsh/.auth_lease 2>/dev/null || true";
-                Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
-                if (!p.waitFor(5, TimeUnit.SECONDS)) p.destroyForcibly();
-              } catch (Throwable ignored) {}
-            }
-        }, "auth-lease-writer").start();
+        uiGrantUntil = android.os.SystemClock.elapsedRealtime() + Math.max(0L, Math.min(UI_GRANT_MS, durationMs));
     }
 
-    /** Emergency stop revokes the in-memory cache as well as its persisted files. */
     public static void revokeAuthLease() {
-        long generation = authLeaseGeneration.incrementAndGet();
-        authLeaseRevoked = true;
         uiGrantUntil = 0L;
-        hostExecGrantUntil = 0L;
-        new Thread(() -> {
-            synchronized (authLeaseIo) {
-                if (authLeaseGeneration.get() != generation) return;
-                try {
-                    String command = "rm -f /data/adb/dsha/rootfs/root/.dsh/.auth_lease "
-                            + "/sdcard/Download/DSHA/.auth_lease /root/.dsh/.auth_lease";
-                    Process process = new ProcessBuilder("su", "-c", command).start();
-                    if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroyForcibly();
-                } catch (Throwable ignored) {}
-            }
-        }, "auth-lease-revoker").start();
+        revokeHostExecLease();
     }
 
-    /** 检查租约是否仍然有效（内存优先，容器文件兜底） */
     public static boolean isLeaseActive() {
-        if (authLeaseRevoked) return false;
-        long generation = authLeaseGeneration.get();
-        long now = System.currentTimeMillis();
-        if (now < uiGrantUntil) return true;
-        java.io.File[] candidates = new java.io.File[]{ ROOTFS_AUTH_LEASE, SDCARD_AUTH_LEASE, GUEST_AUTH_LEASE };
-        for (java.io.File f : candidates) {
-            if (f != null && f.isFile()) {
-                try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader(f))) {
-                    String line = reader.readLine();
-                    if (line != null && !line.trim().isEmpty()) {
-                        long ts = Long.parseLong(line.trim());
-                        long leaseUntil = ts < 10000000000L ? ts * 1000L : ts;
-                        if (now < leaseUntil && !authLeaseRevoked && generation == authLeaseGeneration.get()) {
-                            uiGrantUntil = leaseUntil;
-                            return true;
-                        }
-                    }
-                } catch (Throwable ignored) {}
-            }
-        }
-        return false;
+        return android.os.SystemClock.elapsedRealtime() < uiGrantUntil;
     }
 
     /** 授予容器宿主操作独立 10 分钟租约（绝不影响危险命令或共享存储挂载）。 */
     public static void grantHostExecLease(long durationMs) {
-        hostExecGrantUntil = android.os.SystemClock.elapsedRealtime() + Math.max(0L, durationMs);
+        hostExecGrantUntil = android.os.SystemClock.elapsedRealtime() + Math.max(0L, Math.min(UI_GRANT_MS, durationMs));
     }
 
     /** 清除容器宿主操作 10 分钟租约。 */
@@ -880,7 +839,7 @@ public final class HttpShellService {
     private static String sanitizeStorageToken(String value) {
         if (value == null) return "";
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < value.length() && sb.length() < 128; i++) {
+        for (int i = 0; i < value.length() && sb.length() < 200; i++) {
             char ch = value.charAt(i);
             if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
                     || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == ':' || ch == '-') {
@@ -933,16 +892,20 @@ public final class HttpShellService {
             if (!finished) {
                 p.destroyForcibly();
                 reader.join(500);
-                return "STATE=ERROR\nMOUNTED=0\nREASON=storage_guard_timeout";
+                return "STATE=ERROR\nMOUNTED=UNKNOWN\nREASON=storage_guard_timeout";
             }
             reader.join(2000);
             String out = bos.toString("UTF-8").trim();
+            if (reader.isAlive() || p.exitValue() != 0) {
+                // A failed command may still describe a live mount. Never report it as detached.
+                return "STATE=ERROR\nMOUNTED=UNKNOWN\nREASON=storage_guard_exit_" + p.exitValue();
+            }
             if (out.isEmpty()) {
-                return "STATE=ERROR\nMOUNTED=0\nREASON=empty_output_exit_" + p.exitValue();
+                return "STATE=ERROR\nMOUNTED=UNKNOWN\nREASON=empty_output_exit_" + p.exitValue();
             }
             return out;
         } catch (Throwable e) {
-            return "STATE=ERROR\nMOUNTED=0\nREASON=" + safeError(e);
+            return "STATE=ERROR\nMOUNTED=UNKNOWN\nREASON=" + safeError(e);
         }
     }
 
@@ -951,19 +914,145 @@ public final class HttpShellService {
         return runStorageGuard("status");
     }
 
-    /** GET /app/storage/execute?request_id=&root_session_id=&session_id= ：
-     *  校验已批准且未消费的 STORAGE_MOUNT 审批记录后，执行单次 10 分钟临时挂载。 */
-    private String appStorageExecute(String path) {
-        String query = queryOf(path);
-        String requestId = getParam(query, "request_id", "");
-        String rootId = getParam(query, "root_session_id", "");
-        String sessionId = getParam(query, "session_id", "");
-        if (!commandApprovals.consumeApprovedStorageRequest(requestId, rootId, sessionId)) {
-            return "[FORBIDDEN: 缺少有效且未消费的共享存储审批记录]";
+    /** Read-only handshake. Neither this route nor any submitted command can set the mode. */
+    private String guardReadiness() {
+        if (!running || instance != this || !android.os.Process.myUserHandle().equals(android.os.UserHandle.getUserHandleForUid(0))) {
+            return approvalErrorJson("NOT_READY");
         }
-        String safeBatch = sanitizeStorageToken(requestId);
-        String safeRoot = sanitizeStorageToken(rootId);
-        return runStorageGuard("mount-temp", "--batch", safeBatch, "--root-session", safeRoot);
+        try {
+            boolean restricted = new com.deepseekharness.app.core.ConfigStore(ctx).isRestrictedRoot();
+            return "{\"protocol\":2,\"execution_protocol\":1,\"guard_version\":2,\"mode\":\""
+                    + (restricted ? "restricted" : "legacy") + "\"}";
+        } catch (RuntimeException invalidSetting) {
+            return approvalErrorJson("INVALID_GUARD_MODE");
+        }
+    }
+
+    // The switch is for NEXT startup. Only the module's protected, atomically published
+    // snapshot describes this launch. Never infer legacy from a missing payload or a failed read.
+    private String readLaunch() {
+        Process process = null;
+        try {
+            process = new ProcessBuilder("su", "-mm", "-c",
+                    "f=/data/adb/dsha/guard-active-v1; k=/data/adb/dsha/guard-origin-v1; "
+                    + "[ -f \"$f\" ] && [ ! -L \"$f\" ] && [ -f \"$k\" ] && [ ! -L \"$k\" ] || exit 1; "
+                    + "if printf %s restricted | cmp -s - \"$f\"; then printf restricted:; "
+                    + "elif printf %s legacy | cmp -s - \"$f\"; then printf legacy:; else exit 1; fi; "
+                    + "head -c 65 \"$k\"").start();
+            process.getOutputStream().close();
+            if (!process.waitFor(4, TimeUnit.SECONDS) || process.exitValue() != 0) return null;
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
+                String launch = in.readLine();
+                if (launch != null && launch.matches("(restricted|legacy):[0-9a-f]{64}")) return launch;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException | SecurityException unavailable) {
+            // No fallback to a guest file, environment flag or request parameter.
+        } finally {
+            if (process != null && process.isAlive()) process.destroyForcibly();
+        }
+        return null;
+    }
+
+    // An origin proof binds the routing tuple to the DSH contributor, not to a particular
+    // human or command. It never replaces the bridge token or the immutable approval record.
+    private static boolean validOrigin(String query, String launch) {
+        String proof = getParam(query, "source_proof", "");
+        if (launch == null || !proof.matches("[A-Za-z0-9_-]{43}")) return false;
+        String[] fields = {"DSHA-ORIGIN-1", getParam(query, "root_session_id", ""),
+                getParam(query, "session_id", ""), getParam(query, "conversation_title", ""),
+                getParam(query, "agent_title", "")};
+        for (String field : fields) if (field.indexOf('\0') >= 0) return false;
+        try {
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(launch.substring(launch.indexOf(':') + 1)
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII), "HmacSHA256"));
+            byte[] tag = mac.doFinal(String.join("\0", fields).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.security.MessageDigest.isEqual(java.util.Base64.getUrlEncoder().withoutPadding().encode(tag),
+                    proof.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        } catch (java.security.GeneralSecurityException error) {
+            return false;
+        }
+    }
+
+    private String lastLaunch;
+
+    private String currentLaunch() {
+        String launch = readLaunch();
+        if (launch == null) return null;
+        synchronized (approvalState) {
+            if (!launch.equals(lastLaunch)) {
+                // Do not carry pending actions or grants across a restart or a mode change.
+                if (lastLaunch != null) commandApprovals.cancelAll();
+                revokeAuthLease();
+                for (CommandApprovalQueue.Category kind : CommandApprovalQueue.Category.values()) {
+                    commandApprovals.revokeConversationGrants(kind);
+                }
+                lastLaunch = launch;
+            }
+            return launch;
+        }
+    }
+
+    /** Execution receives only a reference. Never accept replacement arguments. */
+    private CommandApprovalQueue.Request claimAction(String path, CommandApprovalQueue.Category category) {
+        String q = queryOf(path);
+        if (!"1".equals(getParam(q, "execution_protocol", ""))
+                || !category.name().toLowerCase(java.util.Locale.ROOT).equals(getParam(q, "category", ""))
+                || Query.raw(q, "cmd") != null || Query.raw(q, "host_payload") != null) return null;
+        String launch = currentLaunch();
+        if (launch == null || (category == CommandApprovalQueue.Category.HOST_EXEC
+                && !launch.startsWith("restricted:"))) return null;
+        return commandApprovals.claimApproved(getParam(q, "request_id", ""),
+                getParam(q, "root_session_id", ""), getParam(q, "session_id", ""), category);
+    }
+
+    private String appDiagnosticExecute(String path) {
+        CommandApprovalQueue.Request request = claimAction(path, CommandApprovalQueue.Category.HOST_EXEC);
+        if (request == null) return approvalErrorJson("FORBIDDEN");
+        boolean success = false;
+        boolean unknown = true;
+        try {
+            HostAction action = HostDiagnostics.decode(request.payload);
+            if (!action.display().equals(request.command)) {
+                unknown = false;
+                return approvalErrorJson("CONFLICT");
+            }
+            HostDiagnostics.Result result = runDiagnostic(action);
+            unknown = result.unknown;
+            success = result.code == 0;
+            return "{\"protocol\":2,\"execution_protocol\":1,\"category\":\"host_exec\",\"request_id\":\""
+                    + request.id + "\",\"exit_code\":" + result.code + ",\"stdout\":\"" + result.stdout
+                    + "\",\"stderr\":\"" + result.stderr + "\"}";
+        } finally {
+            if (unknown) commandApprovals.finishUnknown(request);
+            else commandApprovals.finishExecution(request, success);
+        }
+    }
+
+    private HostDiagnostics.Result runDiagnostic(HostAction action) {
+        return HostDiagnostics.run(action);
+    }
+
+    private String appStorageExecute(String path) {
+        CommandApprovalQueue.Request request = claimAction(path, CommandApprovalQueue.Category.STORAGE_MOUNT);
+        if (request == null) return "[FORBIDDEN: 缺少有效且未消费的共享存储审批记录]";
+        boolean success = false;
+        boolean unknown = true;
+        try {
+            String result = runStorageGuard("mount-temp", "--batch", request.id,
+                    "--root-session", request.source.getRootSessionId());
+            java.util.List<String> lines = java.util.Arrays.asList(result.split("\n"));
+            unknown = lines.contains("MOUNTED=UNKNOWN");
+            success = lines.contains("MOUNTED=1") && ((lines.contains("STATE=GLOBAL") && lines.contains("GLOBAL_ENABLED=1"))
+                    || (lines.contains("STATE=TEMPORARY") && lines.contains("BATCH_ID=" + request.id)
+                    && lines.stream().anyMatch(v -> v.matches("REMAINING_SEC=([1-9][0-9]?|[1-5][0-9]{2}|600)"))));
+            return success || lines.contains("STATE=ERROR") ? result : "[FAILED: 挂载状态未确认，请查询原请求]";
+        } finally {
+            if (unknown) commandApprovals.finishUnknown(request);
+            else commandApprovals.finishExecution(request, success);
+        }
     }
 
     /** GET /app/storage/release?root_session_id=&session_id= ：
@@ -971,10 +1060,10 @@ public final class HttpShellService {
     private String appStorageRelease(String path) {
         String query = queryOf(path);
         CommandApprovalSource source = commandSource(query);
-        if (!source.hasConversation()) {
-            return "[FORBIDDEN: 缺少有效会话标识]";
+        if (!source.hasConversation() || !validOrigin(query, currentLaunch())) {
+            return "[FORBIDDEN: 缺少有效会话来源]";
         }
-        return runStorageGuard("release");
+        return runStorageGuard("release", "--root-session", source.getRootSessionId());
     }
 
     /**
@@ -1082,7 +1171,8 @@ public final class HttpShellService {
             + "默认仅挂载 /sdcard/Download/DSHA（软链 /root/内部存储），完整存储使用独立挂载点 /mnt/手机存储（别名 /mnt/sdcard）\n"
             + "容器内优先使用命令：dsha-storage status | mount [原因] | release\n"
             + "/app/storage/status                      查询真实挂载状态与剩余秒数\n"
-            + "/app/storage/execute?request_id=…        消费已批准的 storage_mount 审批并执行单次 10 分钟临时挂载\n"
+            + "/app/diagnostic/execute                 仅执行已批准的结构化宿主操作（getprop/dumpsys/logcat/settings/pm/am/cmd），不接受通用 Shell 或重启\n"
+            + "/app/storage/execute                    仅执行已批准的单次 10 分钟挂载；两者均须原 ID、会话、类别及执行协议\n"
             + "/app/storage/release                     提前解除当前临时挂载（不影响用户手动全局开关）\n"
             + "\n"
             + "== 与用户交互及任务运行时 ==\n"
@@ -1091,7 +1181,7 @@ public final class HttpShellService {
             + "/app/toast + text=…               App 内提示\n"
             + "/app/vibrate?ms=300               震动\n"
             + "/app/task/*、/app/overlay、/app/freeze/state 为既有插件/运行时调用保留\n"
-            + "/confirm/submit、/confirm/status、/confirm/cancel 为命令审批协议 2（category=danger_command|host_exec|storage_mount 三类完全隔离，特权分类须带有效会话标识）；命令由原调用方执行\n"
+            + "/confirm/submit、/confirm/status、/confirm/cancel 为命令审批协议 2（category=danger_command|host_exec|storage_mount 三类完全隔离，特权分类须带有效会话标识）；危险命令本地执行；受限宿主操作和临时挂载要求 execution_protocol=1，批准后按原 ID 领取一次。原有模式的宿主命令只审批、本地执行\n"
             + "/health 检查桥连通性；不再提供旧 /confirm 或 /exec 执行入口\n"
             + "\n"
             + "== 传感器与位置（默认关闭，需用户在配置页勾选）==\n"
@@ -1737,7 +1827,7 @@ public final class HttpShellService {
             return true;
         }
         if (request.category == CommandApprovalQueue.Category.HOST_EXEC) {
-            // 容器内 nsenter 与宿主包装器完全独立于危险命令开关与普通租约，仅受独立宿主10分钟租约影响
+            // 宿主操作独立于危险开关与普通租约；单次敏感请求由队列强制弹窗
             return request.force || !isHostExecLeaseActive();
         }
         return request.force || (confirmEnabled()
@@ -1757,26 +1847,58 @@ public final class HttpShellService {
         String query = queryOf(path);
         String id = getParam(query, "request_id", "");
         CommandApprovalSource source = commandSource(query);
+        CommandApprovalQueue.Category category = CommandApprovalQueue.Category.parse(
+                getParam(query, "category", ""));
+        if (category == null) return approvalErrorJson("INVALID_REQUEST");
+        String rootId = source.getRootSessionId();
+        String sessionId = source.getSessionId();
         CommandApprovalQueue.Snapshot snapshot;
         if (endpoint.equals("/confirm/submit")) {
             String mode = getParam(query, "force", "0");
             if (!mode.equals("0") && !mode.equals("1") && !mode.equals("2")) {
                 return approvalErrorJson("INVALID_REQUEST");
             }
-            CommandApprovalQueue.Category category = CommandApprovalQueue.Category.parse(
-                    getParam(query, "category", ""));
-            if (category == null) {
+            if (category.isPrivileged() && !"1".equals(getParam(query, "execution_protocol", ""))) {
+                return approvalErrorJson("UPGRADE_REQUIRED");
+            }
+            String launch = null;
+            if (category.isPrivileged() || !rootId.isEmpty() || !sessionId.isEmpty()) {
+                if (!source.hasConversation()) return approvalErrorJson("INVALID_REQUEST");
+                launch = currentLaunch();
+                if (!validOrigin(query, launch)) return approvalErrorJson("ORIGIN_MISMATCH");
+            }
+            String payload = getParam(query, "host_payload", "");
+            String command = getParam(query, "cmd", "");
+            if (category == CommandApprovalQueue.Category.HOST_EXEC) {
+                boolean structured = Query.raw(query, "host_payload") != null;
+                if (launch == null || launch.startsWith("restricted:") != structured) return approvalErrorJson("FORBIDDEN");
+                if (structured) {
+                    try {
+                        HostAction action = HostDiagnostics.decode(payload);
+                        command = action.display();
+                    } catch (IllegalArgumentException unsupported) {
+                        return approvalErrorJson("UNSUPPORTED_ACTION");
+                    }
+                } else if (!command.matches("(?s)(nsenter|am|pm|cmd|input|screencap|dumpsys|getprop|logcat)( .*)?")) {
+                    return approvalErrorJson("UNSUPPORTED_ACTION");
+                }
+            } else if (Query.raw(query, "host_payload") != null) {
                 return approvalErrorJson("INVALID_REQUEST");
+            } else if (category == CommandApprovalQueue.Category.STORAGE_MOUNT) {
+                command = "挂载完整手机共享存储 /mnt/手机存储（整个容器临时可见，10 分钟）"
+                        + (command.isEmpty() ? "" : "\n申请原因：" + safeDisplay(command));
             }
             snapshot = commandApprovals.submit(new CommandApprovalQueue.Request(id,
-                    getParam(query, "cmd", ""), source, mode.equals("1"), mode.equals("2"), category));
+                    command, source, mode.equals("1"), mode.equals("2"), category, payload));
         } else if (endpoint.equals("/confirm/cancel")) {
-            snapshot = commandApprovals.cancel(id, source.getRootSessionId(), source.getSessionId());
+            snapshot = commandApprovals.cancel(id, rootId, sessionId, category);
         } else {
-            snapshot = commandApprovals.status(id, source.getRootSessionId(), source.getSessionId());
+            snapshot = commandApprovals.status(id, rootId, sessionId, category);
         }
         requestApprovalPump();
-        return approvalSnapshotJson(snapshot);
+        String execution = category.isPrivileged() && snapshot.request != null
+                ? commandApprovals.executionState(id, rootId, sessionId, category) : "UNKNOWN";
+        return approvalSnapshotJson(snapshot, execution);
     }
 
     private static String approvalErrorJson(String result) {
@@ -1789,11 +1911,13 @@ public final class HttpShellService {
         return state.name();
     }
 
-    private static String approvalSnapshotJson(CommandApprovalQueue.Snapshot snapshot) {
+    private static String approvalSnapshotJson(CommandApprovalQueue.Snapshot snapshot, String execution) {
         String id = snapshot.request == null ? "" : snapshot.request.id;
+        String category = snapshot.request == null ? "" : snapshot.request.category.name().toLowerCase(java.util.Locale.ROOT);
         return "{\"protocol\":2,\"result\":\"" + approvalWireResult(snapshot.state)
                 + "\",\"state\":\"" + snapshot.state.name()
                 + "\",\"request_id\":\"" + jsonEscape(id)
+                + "\",\"category\":\"" + category + "\",\"execution_protocol\":1,\"execution_state\":\"" + execution
                 + "\",\"queue_position\":" + snapshot.queuePosition + "}";
     }
 
@@ -1842,7 +1966,8 @@ public final class HttpShellService {
                     showApprovalWaitingNotification(core.title, core.reason, epoch);
                 } else {
                     boolean shown = DangerConfirmOverlay.show(ctx, safeDisplay(next.command), next.source,
-                            epoch, CONFIRM_TIMEOUT_S, next.category, (decision, ep) -> resolveConfirm(decision, ep));
+                            epoch, CONFIRM_TIMEOUT_S, next.category,
+                            this::resolveConfirm);
                     if (!shown) {
                         showConfirmNotification(next, epoch);
                         if (!notificationsEnabled()) {
@@ -1904,7 +2029,8 @@ public final class HttpShellService {
         synchronized (approvalState) {
             ActiveApproval visible = activeApproval;
             if (decision == null || visible == null || visible.epoch != epoch || coreDecisionWriting) return false;
-            if (visible.core && decision != ShellDecision.ALLOW_ONCE && decision != ShellDecision.DENY) return false;
+            if (visible.core
+                    && decision != ShellDecision.ALLOW_ONCE && decision != ShellDecision.DENY) return false;
             if (decision == ShellDecision.ALLOW_CONVERSATION && !visible.request.source.hasConversation()) return false;
             if (decision == ShellDecision.ALLOW_10MIN && !visible.request.category.allowsGlobalLease()) return false;
             CommandApprovalQueue.Snapshot before = commandApprovals.status(visible.request.id,
@@ -2707,7 +2833,10 @@ public final class HttpShellService {
             overlayPrefix = "⚠ 请求执行：";
             overlayHint = "守门人：这条命令要执行吗？";
         }
-        sCurrentApprovalInfo = parseAuthPrompt(cmd, defaultTitle, new String[]{allowLabel, "拒绝"});
+        // Never reinterpret user-provided storage reasons or legacy arguments as UI instructions.
+        sCurrentApprovalInfo = category.isPrivileged()
+                ? new AuthPromptInfo(defaultTitle, safeDisplay(cmd), "操作确认", "等待确认", allowLabel, "拒绝")
+                : parseAuthPrompt(cmd, defaultTitle, new String[]{allowLabel, "拒绝"});
         AuthPromptInfo info = sCurrentApprovalInfo;
         createConfirmChannel();
 

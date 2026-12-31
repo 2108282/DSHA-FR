@@ -4,6 +4,8 @@ public class ConfigUiState {
     public final String port;
     public final String taskset;
     public final boolean isConfirmShell;
+    public final Boolean restrictedRoot;
+    public final boolean rootModeBusy;
     public final boolean isStorageGlobalMount;
     public final String storageStatusText;
     public final boolean showStorageReleaseButton;
@@ -24,6 +26,7 @@ public class ConfigUiState {
     public final String exactAlarmStatusText;
 
     public ConfigUiState(String port, String taskset, boolean isConfirmShell,
+                         Boolean restrictedRoot, boolean rootModeBusy,
                          boolean isStorageGlobalMount, String storageStatusText,
                          boolean showStorageReleaseButton, boolean storageBusy,
                          boolean isIdleFreeze,
@@ -37,6 +40,8 @@ public class ConfigUiState {
         this.port = port;
         this.taskset = taskset;
         this.isConfirmShell = isConfirmShell;
+        this.restrictedRoot = restrictedRoot;
+        this.rootModeBusy = rootModeBusy;
         this.isStorageGlobalMount = isStorageGlobalMount;
         this.storageStatusText = storageStatusText;
         this.showStorageReleaseButton = showStorageReleaseButton;

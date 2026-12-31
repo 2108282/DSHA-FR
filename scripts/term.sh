@@ -13,29 +13,6 @@ clean_umount() {
     done
 }
 
-is_storage_alive() {
-    local target="${1%/}"
-    if ! grep -q " $target " /proc/mounts 2>/dev/null; then
-        return 1
-    fi
-    timeout 1 stat -t "$target" >/dev/null 2>&1
-}
-
-mount_storage_safe() {
-    local target="$1"
-    local source="$2"
-
-    if grep -q " $target " /proc/mounts 2>/dev/null; then
-        if is_storage_alive "$target"; then
-            return 0
-        fi
-        clean_umount "$target"
-    fi
-
-    mkdir -p "$target" 2>/dev/null
-    mount -o bind "$source" "$target"
-}
-
 mount_if_needed() {
     local target="$1"
     shift
@@ -60,18 +37,12 @@ mkdir -p "$ROOTFS/dev/block"
 mount_if_needed "$ROOTFS/dev/block" -t tmpfs tmpfs -o ro,mode=000
 mount_if_needed "$ROOTFS/proc" -t proc proc
 mount_if_needed "$ROOTFS/sys" -t sysfs sysfs
-if [ -d "/storage/emulated/0" ]; then
-    mount_storage_safe "$ROOTFS/sdcard" /storage/emulated/0
-    mount_storage_safe "$ROOTFS/storage/emulated/0" /storage/emulated/0
-elif [ -d "/sdcard" ]; then
-    mount_storage_safe "$ROOTFS/sdcard" /sdcard
+# 基础共享存储按需托管：仅确保 Download/DSHA 与软链，绝不在 term.sh 主动全盘挂载 /sdcard
+STORAGE_GUARD="/data/adb/dsha/scripts/storage-guard.sh"
+[ -f "$STORAGE_GUARD" ] || STORAGE_GUARD="$(cd "$(dirname "$0")" && pwd)/storage-guard.sh"
+if [ ! -f "$STORAGE_GUARD" ] || ! sh "$STORAGE_GUARD" init-base >/dev/null 2>&1; then
+    echo "警告：共享存储初始化失败，Download/DSHA 可能不可用；继续进入维护终端。" >&2
 fi
-
-# 确保手机 Download/DSHA/工作区 存在，并在容器 root 下建立「内部存储」软链接直通
-mkdir -p "$ROOTFS/sdcard/Download/DSHA/工作区" 2>/dev/null || true
-mkdir -p "$ROOTFS/root" 2>/dev/null || true
-rm -f "$ROOTFS/root/内部存储" 2>/dev/null || true
-ln -sf /sdcard/Download/DSHA "$ROOTFS/root/内部存储" 2>/dev/null || true
 
 # 恢复标准终端设置
 stty sane 2>/dev/null || true
@@ -83,13 +54,13 @@ if [ -t 0 ] && [ -x "$ROOTFS/usr/bin/setsid" ]; then
     if [ $# -eq 0 ]; then
         exec chroot "$ROOTFS" /usr/bin/env -i \
             HOME=/root USER=root LOGNAME=root \
-            PATH=/root/dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            PATH=/root/.dsh-real/terminal:/root/dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             TERM="${TERM:-xterm-256color}" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
             /usr/bin/setsid -c -w /bin/bash -c "cd /root && exec /bin/bash +m -l"
     else
         exec chroot "$ROOTFS" /usr/bin/env -i \
             HOME=/root USER=root LOGNAME=root \
-            PATH=/root/dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            PATH=/root/.dsh-real/terminal:/root/dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             TERM="${TERM:-xterm-256color}" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
             /usr/bin/setsid -c -w /bin/bash "$@"
     fi
@@ -98,13 +69,13 @@ else
     if [ $# -eq 0 ]; then
         exec chroot "$ROOTFS" /usr/bin/env -i \
             HOME=/root USER=root LOGNAME=root \
-            PATH=/root/dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            PATH=/root/.dsh-real/terminal:/root/dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             TERM="${TERM:-xterm-256color}" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
             /bin/bash -c "cd /root && exec /bin/bash +m -l"
     else
         exec chroot "$ROOTFS" /usr/bin/env -i \
             HOME=/root USER=root LOGNAME=root \
-            PATH=/root/dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            PATH=/root/.dsh-real/terminal:/root/dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             TERM="${TERM:-xterm-256color}" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
             /bin/bash "$@"
     fi

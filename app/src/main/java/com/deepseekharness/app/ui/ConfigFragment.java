@@ -34,6 +34,10 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
     private EditText tasksetInput;
     private Button tasksetSaveBtn;
 
+    private DshaToggle restrictedRootToggle;
+    private TextView restrictedRootStatus;
+    private View restrictedRootRow;
+    private androidx.appcompat.app.AlertDialog rootModeDialog;
     private DshaToggle confirmShellToggle;
     private DshaToggle storageGlobalToggle;
     private TextView storageStatusText;
@@ -100,7 +104,24 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
             });
         }
 
-        // 2. 四大单独开关与整行联动 (DshaToggle 纯 Skia 自绘)
+        // 2. 独立开关与整行联动 (DshaToggle 纯 Skia 自绘)
+        restrictedRootToggle = view.findViewById(R.id.config_toggle_restricted_root);
+        restrictedRootStatus = view.findViewById(R.id.config_restricted_root_status);
+        restrictedRootRow = view.findViewById(R.id.config_row_restricted_root);
+        restrictedRootRow.setEnabled(false);
+        restrictedRootToggle.setChecked(true, false, false);
+        restrictedRootToggle.setOnCheckedChangeListener((toggle, checked) -> {
+            if (isBinding || actions == null) return;
+            // 在确认和落盘前，保留已经保存的值。
+            restrictedRootToggle.setChecked(!checked, false, false);
+            if (checked) actions.onToggleRestrictedRoot(true);
+            else confirmDisableRestrictedRoot();
+        });
+        restrictedRootRow.setOnClickListener(v -> {
+            if (restrictedRootToggle.isEnabled()) restrictedRootToggle.toggle();
+            else if (actions != null) actions.onToggleRestrictedRoot(true);
+        });
+
         confirmShellToggle = view.findViewById(R.id.config_toggle_confirm_shell);
         if (confirmShellToggle != null) {
             confirmShellToggle.setOnCheckedChangeListener((toggle, isChecked) -> {
@@ -251,6 +272,12 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
     @Override
     public void onDestroyView() {
         syncActivityTitle(false);
+        if (rootModeDialog != null) rootModeDialog.dismiss();
+        rootModeDialog = null;
+        if (restrictedRootToggle != null) restrictedRootToggle.setOnCheckedChangeListener(null);
+        restrictedRootToggle = null;
+        restrictedRootStatus = null;
+        restrictedRootRow = null;
         if (confirmShellToggle != null) confirmShellToggle.setOnCheckedChangeListener(null);
         if (storageGlobalToggle != null) storageGlobalToggle.setOnCheckedChangeListener(null);
         if (idleFreezeToggle != null) idleFreezeToggle.setOnCheckedChangeListener(null);
@@ -315,6 +342,16 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         isBinding = true;
         if (tasksetInput != null && !tasksetInput.hasFocus()) tasksetInput.setText(state.taskset);
 
+        if (restrictedRootToggle != null) {
+            restrictedRootRow.setEnabled(!state.rootModeBusy);
+            restrictedRootToggle.setEnabled(!state.rootModeBusy && state.restrictedRoot != null);
+            restrictedRootToggle.setVisibility(!state.rootModeBusy && state.restrictedRoot == null
+                    ? View.INVISIBLE : View.VISIBLE);
+            restrictedRootToggle.setChecked(!Boolean.FALSE.equals(state.restrictedRoot), false, false);
+            restrictedRootStatus.setText(state.rootModeBusy ? "正在同步下次启动设置…"
+                    : state.restrictedRoot == null ? "设置不可读，点击此行恢复受限模式"
+                    : state.restrictedRoot ? "下次启动 DSH：受限模式" : "下次启动 DSH：原有模式");
+        }
         if (confirmShellToggle != null && confirmShellToggle.isChecked() != state.isConfirmShell) {
             confirmShellToggle.setChecked(state.isConfirmShell, false, false);
         }
@@ -494,6 +531,32 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         });
         root.findViewById(R.id.btnActionCancel).setOnClickListener(v -> dialog.dismiss());
         dialog.setOnDismissListener(ignored -> { if (freezeActionDialog == dialog) freezeActionDialog = null; });
+        MonetEngine.applyToViewTree(root, MonetEngine.resolveCurrentPalette(requireContext()));
+        dialog.show();
+    }
+
+    private void confirmDisableRestrictedRoot() {
+        if (!isAdded() || actions == null || rootModeDialog != null) return;
+        View root = getLayoutInflater().inflate(R.layout.dialog_confirm_action, null);
+        ((TextView) root.findViewById(R.id.dialogActionTitle)).setText("关闭受限 Root 模式？");
+        ((TextView) root.findViewById(R.id.dialogActionMessage)).setText(
+                "下次启动 DSH 时将恢复原有宿主命令用法，不再裁剪 5 项权限。"
+                        + "危险命令、宿主操作和共享存储仍分别审批，但不能替代权限隔离。请只在信任运行环境时关闭。"
+                        + "不会自动重启 DSH 或手机。");
+        Button confirm = root.findViewById(R.id.btnActionConfirm);
+        confirm.setText("确认关闭");
+        confirm.setFilterTouchesWhenObscured(true);
+        ((Button) root.findViewById(R.id.btnActionCancel)).setText("取消");
+        androidx.appcompat.app.AlertDialog dialog = new DshaDialogBuilder(requireContext()).setView(root).create();
+        rootModeDialog = dialog;
+        confirm.setOnClickListener(v -> {
+            dialog.dismiss();
+            if (actions != null) actions.onToggleRestrictedRoot(false);
+        });
+        root.findViewById(R.id.btnActionCancel).setOnClickListener(v -> dialog.dismiss());
+        dialog.setOnDismissListener(ignored -> {
+            if (rootModeDialog == dialog) rootModeDialog = null;
+        });
         MonetEngine.applyToViewTree(root, MonetEngine.resolveCurrentPalette(requireContext()));
         dialog.show();
     }

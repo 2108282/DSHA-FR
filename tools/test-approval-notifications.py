@@ -80,10 +80,11 @@ class SourceProbe {
             'public HttpShellService(Context ctx)',
             'private static final class CoreApproval',
             'private static final class ActiveApproval',
-            'private boolean needsCommandConfirmation(',
+            'private boolean needsCommandConfirmation(', 'private String currentLaunch(', 'private static boolean validOrigin(',
             'private static String getParam(', 'private static String queryOf(',
             'private static CommandApprovalSource commandSource(',
-            'private String commandApprovalProtocol(',
+            'private String commandApprovalProtocol(', 'private CommandApprovalQueue.Request claimAction(',
+            'private String appDiagnosticExecute(', 'private String appStorageExecute(',
             'private static String approvalErrorJson(',
             'private static String approvalWireResult(',
             'private static String approvalSnapshotJson(',
@@ -112,7 +113,7 @@ class SourceProbe {
             for name, source in JVM_STUBS.items():
                 (tmp / name).write_text(source)
             real_sources = [JAVA / name for name in ('ApprovalRequestGate.java',
-                'CommandApprovalQueue.java', 'CommandApprovalSource.java', 'DangerShellGuard.java', 'util/Query.java')]
+                'CommandApprovalQueue.java', 'CommandApprovalSource.java', 'HostAction.java', 'HostDiagnostics.java', 'DangerShellGuard.java', 'util/Query.java')]
             subprocess.run(['javac', '--release', '17', '-d', str(tmp), *map(str, real_sources),
                             *map(str, tmp.glob('*.java'))], check=True, timeout=30)
             subprocess.run(['java', '-cp', str(tmp), 'com.deepseekharness.app.HttpShellService'],
@@ -251,7 +252,7 @@ class SyntaxProbe {
 
     def test_notification_identity_contains_epoch(self):
         text = (JAVA / 'HttpShellService.java').read_text()
-        for signature, expected in (('private void showConfirmNotification(', 3),
+        for signature, expected in (('private void showConfirmNotification(', 4),
                                    ('private void showApprovalWaitingNotification(String title, String reason, long myEpoch)', 2)):
             notification = method(text, signature)
             count = 0
@@ -263,8 +264,9 @@ class SyntaxProbe {
             self.assertEqual(count, expected)
         notification = method(text, 'private void showConfirmNotification(')
         self.assertEqual(re.findall(r'\.addAction\(0, "([^"]+)"', notification),
-                         ['允许一次', '10分钟授权', '拒绝'])
-        self.assertNotIn('ALLOW_CONVERSATION', notification)
+                         ['对话授权', '10分钟宿主授权', '10分钟授权', '拒绝'])
+        self.assertIn('ALLOW_CONVERSATION', notification)
+        self.assertIn('allowLabel = "临时授权(10分钟)"', notification)
 
 
 JVM_STUBS = {
@@ -319,6 +321,33 @@ public final class HttpShellService {
  static long lastOverlayTimeout;
  static int checks, sequence;
 
+ long hostLease;
+ Boolean restricted = true;
+ String lastLaunch = "restricted:" + "b".repeat(64);
+ String readLaunch() { return restricted == null ? null : (restricted ? "restricted:" : "legacy:") + "b".repeat(64); }
+ void revokeAuthLease() { hostLease = leaseUntil = 0; }
+ static String proof(String root, String session, String query) {
+   try {
+     javax.crypto.Mac h = javax.crypto.Mac.getInstance("HmacSHA256");
+     h.init(new javax.crypto.spec.SecretKeySpec("b".repeat(64).getBytes(), "HmacSHA256"));
+     String raw = String.join("\0", "DSHA-ORIGIN-1", root, session, getParam(query, "conversation_title", ""), getParam(query, "agent_title", ""));
+     return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(h.doFinal(raw.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+   } catch (Exception ex) { throw new AssertionError(ex); }
+ }
+ int diagnostics, mounts;
+ boolean storageError, lostReceipt;
+ boolean isHostExecLeaseActive() { return SystemClock.now < hostLease; }
+ void grantHostExecLease(long ms) { hostLease = SystemClock.now + ms; }
+ HostDiagnostics.Result runDiagnostic(HostAction action) {
+   diagnostics++;
+   return new HostDiagnostics.Result(0, new byte[]{65}, new byte[0]);
+ }
+ String runStorageGuard(String... args) {
+   mounts++;
+   eq("mount-temp", args[0]); eq("--batch", args[1]); eq("--root-session", args[3]); eq("root", args[4]);
+   if (lostReceipt) return "STATE=ERROR\nMOUNTED=UNKNOWN";
+   return "STATE=TEMPORARY\nMOUNTED=1\nBATCH_ID=" + args[2] + (storageError ? "" : "\nREMAINING_SEC=600");
+ }
  boolean confirmEnabled() { return enabled; }
  boolean isLeaseActive() { return SystemClock.now < leaseUntil; }
  void grantAuthLease(long duration) { grants++; grantedDuration = duration; leaseUntil = SystemClock.now + duration; }
@@ -326,7 +355,7 @@ public final class HttpShellService {
  static String safeError(Throwable value) { return String.valueOf(value); }
  boolean notificationsEnabled() { return true; }
  void showApprovalWaitingNotification(String title, String reason, long epoch) { ui(); coreDisplays++; }
- void showConfirmNotification(String command, long epoch) { ui(); notificationDisplays++; }
+ void showConfirmNotification(CommandApprovalQueue.Request request, long epoch) { ui(); notificationDisplays++; }
  void dismissConfirmDialog() { ui(); dismissals++; }
   void cancelConfirmNotification() { ui(); isApprovalWaiting = false; sCurrentApprovalEpoch = -1; }
   void cancelRunningNotification() {}
@@ -338,7 +367,7 @@ public final class HttpShellService {
    static int shows, dismissals;
    static boolean available = true;
    static boolean show(Context c, String command, CommandApprovalSource source,
-                       long epoch, long timeout, Listener listener) { ui(); shows++; lastOverlayTimeout = timeout; return available; }
+                       long epoch, long timeout, CommandApprovalQueue.Category category, Listener listener) { ui(); shows++; lastOverlayTimeout = timeout; return available; }
    static void dismiss(long epoch) { ui(); dismissals++; }
  }
  static class ConfirmReceiver {
@@ -374,6 +403,7 @@ public final class HttpShellService {
  static String enc(String s) { return java.net.URLEncoder.encode(s, java.nio.charset.StandardCharsets.UTF_8); }
  String wire(String action, String id, String root, String session, String extra) {
    String endpoint = "/confirm/" + action;
+   if (action.equals("submit") && !extra.contains("source_proof=")) extra += "&source_proof=" + proof(root, session, extra);
    return commandApprovalProtocol(endpoint, endpoint + "?request_id=" + enc(id)
        + "&root_session_id=" + enc(root) + "&session_id=" + enc(session) + extra);
  }
@@ -597,7 +627,96 @@ public final class HttpShellService {
     p.state(id, "rootA", "child", "CONFIRM_TIMEOUT");
   }
 
+  static String encode(String json) {
+    return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+  }
+  static void modesAndStrongApproval() {
+    HttpShellService p = fresh();
+    String host = "&category=host_exec&execution_protocol=1";
+    String legacy = host + "&cmd=" + enc("dumpsys battery");
+    String read = host + "&host_payload=" + encode("[\"getprop\",\"ro.product.model\"]");
+    String item = id();
+    String ref = "?request_id=" + item + "&root_session_id=root&session_id=child" + host;
+    result(p.wire("submit", item, "root", "child", legacy), "FORBIDDEN");
+    result(p.wire("submit", item, "root", "child", read + "&source_proof="), "ORIGIN_MISMATCH");
+    result(p.wire("submit", item, "root", "child", read + "&source_proof=" + proof("other", "child", "")), "ORIGIN_MISMATCH");
+    result(p.wire("submit", item, "root", "child", read + "&source_proof=" + proof("root", "child", "") + "&agent_title=spoof"), "ORIGIN_MISMATCH");
+    p.restricted = null;
+    result(p.wire("submit", item, "root", "child", legacy), "ORIGIN_MISMATCH");
+    p.restricted = false;
+    result(p.wire("submit", item, "root", "child", read), "FORBIDDEN");
+    result(p.wire("submit", item, "root", "child", legacy), "QUEUED");
+    p.pump(); check(p.resolveConfirm(ShellDecision.ALLOW_10MIN, p.epoch()), "legacy approval");
+    result(p.appDiagnosticExecute(ref), "FORBIDDEN");
+    p.restricted = true;
+    result(p.appDiagnosticExecute(ref), "FORBIDDEN");
+    eq(0, p.diagnostics);
+    result(p.wire("submit", id(), "root", "child", read), "QUEUED");
+    p.pump(); check(p.resolveConfirm(ShellDecision.ALLOW_CONVERSATION, p.epoch()), "read approval");
+    // Conversation grant granted by earlier host_exec approval applies uniformly.
+    for (String json : new String[]{"[\"settings\",\"put\",\"system\",\"screen_brightness\",\"100\"]",
+            "[\"am\",\"force-stop\",\"org.example.app\"]", "[\"logcat\",\"-d\",\"-t\",\"10\"]",
+            "[\"dumpsys\",\"activity\",\"top\"]"}) {
+        item = id();
+        ref = "?request_id=" + item + "&root_session_id=root&session_id=child" + host;
+        result(p.wire("submit", item, "root", "child", host + "&host_payload=" + encode(json)), "YES");
+        check(p.appDiagnosticExecute(ref).contains("exit_code"), "no receipt");
+        result(p.appDiagnosticExecute(ref), "FORBIDDEN");
+        check(p.wire("status", item, "root", "child", host).contains("SUCCEEDED"), "result mismatch");
+    }
+    eq(4, p.diagnostics);
+    result(p.wire("submit", id(), "root", "child", host + "&host_payload=" + encode("[\"dsha-system\",\"reboot\"]")), "UNSUPPORTED_ACTION");
+  }
+  static void privilegedActions() {
+    HttpShellService p = fresh();
+    String host = "&category=host_exec&execution_protocol=1";
+    String storage = "&category=storage_mount&execution_protocol=1";
+    String payload = "&host_payload=" + encode("[\"getprop\",\"ro.product.model\"]");
+    String id = id();
+    String ref = "?request_id=" + id + "&root_session_id=root&session_id=child" + host;
+    result(p.wire("submit", id, "root", "child", "&category=host_exec" + payload), "UPGRADE_REQUIRED");
+    for (String bad : new String[]{"", "!!", encode("[]"), encode("[\"cmd\",\"window size\"]"),
+            encode("[\"getprop\",\"ro.product.model\",1]"), encode("[\"sh\",\"id\"]")}) {
+        result(p.wire("submit", id, "root", "child", host + "&host_payload=" + bad), "UNSUPPORTED_ACTION");
+    }
+    result(p.wire("submit", id, "root", "child", host + payload + "&cmd=spoof"), "QUEUED");
+    result(p.appDiagnosticExecute(ref), "FORBIDDEN");
+    p.pump(); eq("getprop ro.product.model", p.activeApproval.request.command);
+    check(p.resolveConfirm(true, p.epoch()), "allow once");
+    result(p.wire("status", id, "root", "child", storage), "FORBIDDEN");
+    result(p.appDiagnosticExecute(ref + payload), "FORBIDDEN");
+    result(p.appDiagnosticExecute(ref.replace("child", "other")), "FORBIDDEN");
+    eq(0, p.diagnostics);
+    check(p.appDiagnosticExecute(ref).contains("\"stdout\":\"QQ==\""), "missing diagnostic output");
+    result(p.appDiagnosticExecute(ref), "FORBIDDEN");
+    check(p.wire("status", id, "root", "child", host).contains("SUCCEEDED"), "status after lost reply");
+    eq(1, p.diagnostics);
+    for (boolean error : new boolean[]{false, true}) {
+      id = id();
+      ref = "?request_id=" + id + "&root_session_id=root&session_id=child" + storage;
+      result(p.wire("submit", id, "root", "child", storage + "&cmd=" + enc("读取 Download/feedlist.csv")), "QUEUED");
+      p.pump(); check(p.activeApproval.request.command.contains("整个容器临时可见"), "visibility");
+      check(p.resolveConfirm(true, p.epoch()), "mount approval");
+      p.storageError = error;
+      p.appStorageExecute(ref);
+      check(p.appStorageExecute(ref).startsWith("[FORBIDDEN"), "repeated mount");
+      check(p.wire("status", id, "root", "child", storage).contains(error ? "FAILED" : "SUCCEEDED"), "mount receipt");
+    }
+    eq(2, p.mounts);
+    id = id();
+    ref = "?request_id=" + id + "&root_session_id=root&session_id=child" + storage;
+    result(p.wire("submit", id, "root", "child", storage), "QUEUED");
+    p.pump(); check(p.resolveConfirm(true, p.epoch()), "mount approval");
+    p.lostReceipt = true;
+    p.appStorageExecute(ref);
+    check(p.wire("status", id, "root", "child", storage).contains("UNKNOWN"), "missing receipt");
+    check(p.appStorageExecute(ref).startsWith("[FORBIDDEN"), "replayed unknown result");
+    eq(3, p.mounts);
+  }
+
   public static void main(String[] args) throws Exception {
+   modesAndStrongApproval();
+   privilegedActions();
    nativeDecisionsAndEpochs();
    conversationGrantUsesVisibleSource();
    globalLeaseAndGuardPolicy();

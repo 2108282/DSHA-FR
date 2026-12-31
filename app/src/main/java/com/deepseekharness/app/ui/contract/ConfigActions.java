@@ -2,6 +2,7 @@ package com.deepseekharness.app.ui.contract;
 
 public interface ConfigActions {
     void onSaveTaskset(String taskset);
+    void onToggleRestrictedRoot(boolean enabled);
     void onToggleConfirmShell(boolean enabled);
     void onToggleStorageGlobalMount(boolean enabled);
     void onReleaseStorageTempMount();

@@ -56,6 +56,8 @@ public final class CommandApprovalQueue {
         public final boolean force;
         public final boolean guarded;
         public final Category category;
+        /** Immutable execution parameters, separate from the text shown for approval. */
+        public final String payload;
 
         public Request(String id, String command, CommandApprovalSource source,
                        boolean force, boolean guarded) {
@@ -64,12 +66,18 @@ public final class CommandApprovalQueue {
 
         public Request(String id, String command, CommandApprovalSource source,
                        boolean force, boolean guarded, Category category) {
+            this(id, command, source, force, guarded, category, "");
+        }
+
+        public Request(String id, String command, CommandApprovalSource source,
+                       boolean force, boolean guarded, Category category, String payload) {
             this.id = id;
             this.command = command;
             this.source = source == null ? CommandApprovalSource.UNKNOWN : source;
             this.force = force;
             this.guarded = guarded;
             this.category = category == null ? Category.DANGER_COMMAND : category;
+            this.payload = payload == null ? "" : payload;
         }
     }
 
@@ -96,19 +104,23 @@ public final class CommandApprovalQueue {
     private static final Pattern ID_PATTERN = Pattern.compile("[A-Za-z0-9_-]{24,128}");
     private static final Pattern OWNER_PATTERN = Pattern.compile("[A-Za-z0-9_-]{1,200}");
 
+    // Approval remains ALLOWED for protocol compatibility, independently of execution outcome.
+    private enum Execution { NOT_STARTED, RUNNING, SUCCEEDED, FAILED, UNKNOWN }
+
     private static final class Entry {
         final Request request;
         State state;
         final long queuedAt;
         long shownAt;
         long terminalAt;
-        boolean consumed;
+        Execution execution = Execution.NOT_STARTED;
+        boolean requiresHostLease;
+        boolean legacyConsumption;
 
         Entry(Request request, State state, long now) {
             this.request = request;
             this.state = state;
             this.queuedAt = now;
-            if (isTerminalState(state)) this.terminalAt = now;
         }
     }
 
@@ -177,22 +189,33 @@ public final class CommandApprovalQueue {
     }
 
     public synchronized Snapshot status(String id, String rootId, String sessionId) {
-        long now = now();
-        maintain(now);
-        Entry entry = id == null ? null : entries.get(id);
-        if (entry == null) return snapshot(null, State.NOT_FOUND, -1);
-        if (!ownerMatches(entry.request, rootId, sessionId)) return snapshot(null, State.FORBIDDEN, -1);
-        return snapshot(entry);
+        return access(id, rootId, sessionId, null, false);
+    }
+
+    public synchronized Snapshot status(String id, String rootId, String sessionId, Category category) {
+        if (category == null) return snapshot(null, State.FORBIDDEN, -1);
+        return access(id, rootId, sessionId, category, false);
     }
 
     public synchronized Snapshot cancel(String id, String rootId, String sessionId) {
+        return access(id, rootId, sessionId, null, true);
+    }
+
+    public synchronized Snapshot cancel(String id, String rootId, String sessionId, Category category) {
+        if (category == null) return snapshot(null, State.FORBIDDEN, -1);
+        return access(id, rootId, sessionId, category, true);
+    }
+
+    private Snapshot access(String id, String rootId, String sessionId, Category category, boolean cancel) {
         long now = now();
         maintain(now);
         Entry entry = id == null ? null : entries.get(id);
         if (entry == null) return snapshot(null, State.NOT_FOUND, -1);
-        if (!ownerMatches(entry.request, rootId, sessionId)) return snapshot(null, State.FORBIDDEN, -1);
-        if (!isPendingState(entry.state)) return snapshot(entry);
-        terminal(entry, State.CANCELLED, now);
+        if (!ownerMatches(entry.request, rootId, sessionId)
+                || (category != null && category != entry.request.category)) {
+            return snapshot(null, State.FORBIDDEN, -1);
+        }
+        if (cancel && canCancel(entry)) terminal(entry, State.CANCELLED, now);
         return snapshot(entry);
     }
 
@@ -208,7 +231,7 @@ public final class CommandApprovalQueue {
             if (entry.state != State.QUEUED) continue;
             State evaluated = assess(entry.request);
             if (evaluated == State.ALLOWED) {
-                terminal(entry, State.ALLOWED, now);
+                autoTerminal(entry, evaluated, now);
                 continue;
             }
             if (evaluated == State.POLICY_BLOCKED || evaluated == State.FAILED
@@ -257,14 +280,17 @@ public final class CommandApprovalQueue {
                 return snapshot(entry);
             }
         }
+        // A forced prompt approves this exact request even though needsConfirmation stays true.
+        entry.requiresHostLease = decision == Decision.ALLOW_GLOBAL && !entry.request.force
+                && entry.request.category == Category.HOST_EXEC;
         terminal(entry, State.ALLOWED, now);
         return snapshot(entry);
     }
 
-    /** Cancels all queued/showing entries while retaining conversation grants. */
+    /** Cancels pending approvals and unclaimed privileged actions, retaining conversation grants. */
     public synchronized void cancelAll() {
         long now = now();
-        for (Entry entry : entries.values()) if (isPendingState(entry.state)) terminal(entry, State.CANCELLED, now);
+        for (Entry entry : entries.values()) if (canCancel(entry)) terminal(entry, State.CANCELLED, now);
     }
 
     /** Cancels an exact session, or the root tree when sessionId is empty. */
@@ -277,7 +303,7 @@ public final class CommandApprovalQueue {
         if (!bySession && !byRoot) return;
         long now = now();
         for (Entry entry : entries.values()) {
-            if (!isPendingState(entry.state)) continue;
+            if (!canCancel(entry)) continue;
             String requestRoot = root(entry.request);
             String requestSession = session(entry.request);
             if ((bySession && sessionId.equals(requestSession)
@@ -290,7 +316,7 @@ public final class CommandApprovalQueue {
 
     public synchronized void shutdown() {
         long now = now();
-        for (Entry entry : entries.values()) if (isPendingState(entry.state)) terminal(entry, State.STOPPED, now);
+        for (Entry entry : entries.values()) if (canCancel(entry)) terminal(entry, State.STOPPED, now);
         for (Set<String> set : conversationGrants.values()) set.clear();
         activeId = null;
         closed = true;
@@ -313,19 +339,80 @@ public final class CommandApprovalQueue {
         if (category == null) return;
         Set<String> grants = conversationGrants.get(category);
         if (grants != null) grants.clear();
+        long now = now();
+        for (Entry entry : entries.values()) {
+            if (entry.request.category == category && entry.state == State.ALLOWED && canCancel(entry)) {
+                terminal(entry, State.CANCELLED, now);
+            }
+        }
     }
 
-    /** Verifies an approved STORAGE_MOUNT request belongs to owner and consumes it once. */
-    public synchronized boolean consumeApprovedStorageRequest(String id, String rootId, String sessionId) {
+    /** Only the caller receiving the original, approved request may start the action. */
+    public synchronized Request claimApproved(String id, String rootId, String sessionId, Category category) {
+        maintain(now());
+        Entry entry = ownedAction(id, rootId, sessionId, category);
+        if (closed || entry == null || entry.state != State.ALLOWED
+                || entry.execution != Execution.NOT_STARTED) return null;
+        Request request = entry.request;
+        if (category == Category.HOST_EXEC && request.payload.trim().isEmpty()) return null;
+        State blocked = checkExecutionPolicy(entry);
         long now = now();
-        maintain(now);
-        if (id == null || id.isEmpty()) return false;
-        if (!validConversationId(rootId) || !validConversationId(sessionId)) return false;
+        if (elapsed(now, entry.terminalAt, terminalRetentionMs)) return null;
+        if (blocked != null) {
+            terminal(entry, blocked, now);
+            return null;
+        }
+        entry.execution = Execution.RUNNING;
+        return request;
+    }
+
+    public synchronized String executionState(String id, String rootId, String sessionId, Category category) {
+        maintain(now());
+        Entry entry = ownedAction(id, rootId, sessionId, category);
+        return entry == null ? "UNKNOWN" : entry.execution.name();
+    }
+
+    public synchronized void finishExecution(Request request, boolean success) {
+        finish(request, success ? Execution.SUCCEEDED : Execution.FAILED);
+    }
+
+    /** A missing management receipt does not prove a mount failed. Never make it claimable again. */
+    public synchronized void finishUnknown(Request request) {
+        finish(request, Execution.UNKNOWN);
+    }
+
+    private void finish(Request request, Execution result) {
+        if (request == null) return;
+        Entry entry = entries.get(request.id);
+        // An old callback must not overwrite the outcome of a later request reusing the ID.
+        if (entry == null || entry.request != request || entry.execution != Execution.RUNNING) return;
+        entry.execution = result;
+        entry.terminalAt = now();
+    }
+
+    private Entry ownedAction(String id, String rootId, String sessionId, Category category) {
+        if (category == null || !category.isPrivileged()) return null;
         Entry entry = entries.get(id);
-        if (entry == null || entry.request.category != Category.STORAGE_MOUNT) return false;
-        if (entry.state != State.ALLOWED || entry.consumed) return false;
-        if (!ownerMatches(entry.request, rootId, sessionId)) return false;
-        entry.consumed = true;
+        return entry != null && entry.request.category == category
+                && ownerMatches(entry.request, rootId, sessionId) ? entry : null;
+    }
+
+    private State checkExecutionPolicy(Entry entry) {
+        // Same category policy as submission: a storage reason is not a command.
+        State blocked = checkBlocked(entry.request);
+        if (blocked != null) return blocked;
+        try {
+            if (entry.requiresHostLease && policy.needsConfirmation(entry.request)) return State.CANCELLED;
+            return null;
+        } catch (Throwable ignored) {
+            return State.FAILED;
+        }
+    }
+
+    /** Legacy callers cannot report completion. Keep their original bounded retention window. */
+    public synchronized boolean consumeApprovedStorageRequest(String id, String rootId, String sessionId) {
+        if (claimApproved(id, rootId, sessionId, Category.STORAGE_MOUNT) == null) return false;
+        entries.get(id).legacyConsumption = true;
         return true;
     }
 
@@ -354,7 +441,7 @@ public final class CommandApprovalQueue {
                 continue;
             }
             State evaluated = assess(entry.request);
-            if (evaluated == State.ALLOWED) terminal(entry, State.ALLOWED, now);
+            if (evaluated == State.ALLOWED) autoTerminal(entry, evaluated, now);
             else if (evaluated == State.POLICY_BLOCKED || evaluated == State.FAILED
                     || evaluated == State.FORBIDDEN) terminal(entry, evaluated, now);
         }
@@ -389,8 +476,16 @@ public final class CommandApprovalQueue {
     private Snapshot insertTerminal(Request request, State state, long now) {
         if (entries.size() >= maxStoredResults) return snapshot(request, State.QUEUE_FULL, -1);
         Entry entry = new Entry(request, state, now);
+        autoTerminal(entry, state, now);
         entries.put(request.id, entry);
         return snapshot(entry);
+    }
+
+    private void autoTerminal(Entry entry, State state, long now) {
+        // Remember the basis for auto-approval: a later grant must not replace an expired lease.
+        entry.requiresHostLease = state == State.ALLOWED && entry.request.category == Category.HOST_EXEC
+                && !conversationGrants.get(Category.HOST_EXEC).contains(root(entry.request));
+        terminal(entry, state, now);
     }
 
     private boolean isPendingFull() {
@@ -409,6 +504,7 @@ public final class CommandApprovalQueue {
         Iterator<Map.Entry<String, Entry>> iterator = entries.entrySet().iterator();
         while (iterator.hasNext()) {
             Entry entry = iterator.next().getValue();
+            if (entry.execution == Execution.RUNNING && !entry.legacyConsumption) continue;
             if (isTerminalState(entry.state) && elapsed(now, entry.terminalAt, terminalRetentionMs)) iterator.remove();
         }
     }
@@ -435,12 +531,14 @@ public final class CommandApprovalQueue {
         return request.id != null && ID_PATTERN.matcher(request.id).matches()
                 && request.command != null && !request.command.trim().isEmpty()
                 && request.command.getBytes(StandardCharsets.UTF_8).length <= 64 * 1024
+                && request.payload.getBytes(StandardCharsets.UTF_8).length <= 64 * 1024
                 && validOwnerOrEmpty(root(request)) && validOwnerOrEmpty(session(request));
     }
 
     private static boolean sameIdentity(Request first, Request second) {
         return first.command.equals(second.command)
                 && first.category == second.category
+                && first.payload.equals(second.payload)
                 && root(first).equals(root(second))
                 && session(first).equals(session(second))
                 && first.force == second.force && first.guarded == second.guarded;
@@ -486,6 +584,11 @@ public final class CommandApprovalQueue {
     }
 
     private static boolean isPendingState(State state) { return state == State.QUEUED || state == State.SHOWING; }
+
+    private static boolean canCancel(Entry entry) {
+        return isPendingState(entry.state) || (entry.state == State.ALLOWED
+                && entry.request.category.isPrivileged() && entry.execution == Execution.NOT_STARTED);
+    }
 
     private static boolean isTerminalState(State state) {
         return state != State.QUEUED && state != State.SHOWING;

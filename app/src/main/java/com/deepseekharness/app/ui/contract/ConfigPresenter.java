@@ -46,6 +46,11 @@ public class ConfigPresenter implements ConfigActions {
     private final ViewCallback callback;
     private final ConfigStore config;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    // 重建页面后的读取排在上一个页面提交的写入之后，磁盘同步不阻塞 UI。
+    private static final java.util.concurrent.Executor ROOT_MODE_IO =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "dsha-root-mode"));
+    private Boolean restrictedRoot;
+    private boolean rootModeBusy = true;
     private String currentRootStatus = "正在检测 Root 权限…";
     private volatile boolean realRootIsolated = true;
     private volatile boolean realHostPenetrated = false;
@@ -79,6 +84,7 @@ public class ConfigPresenter implements ConfigActions {
 
     public void init() {
         GuardSettings.sync(context, config);
+        updateRootMode(null);
         refreshRootStatus();
         scanRealBlockGuardStatus();
         scanRealStorageStatus();
@@ -158,7 +164,7 @@ public class ConfigPresenter implements ConfigActions {
         String exactAlarmStatusText = ExactAlarmPolicy.statusSummary(exactAlarmGranted);
 
         ConfigUiState state = new ConfigUiState(
-                port, taskset, confirmShell,
+                port, taskset, confirmShell, restrictedRoot, rootModeBusy,
                 storageGlobalMount, storageStatusText, showStorageReleaseButton, storageBusy,
                 isIdleFreeze, overlayStream, capSensors,
                 capLocation,
@@ -196,6 +202,41 @@ public class ConfigPresenter implements ConfigActions {
         applyTasksetImmediately(cleanTaskset);
         toast("CPU 核心调度已保存" + (cleanTaskset.isEmpty() ? "（全核调度）" : "：" + cleanTaskset));
         refreshState();
+    }
+
+    @Override
+    public void onToggleRestrictedRoot(boolean enabled) {
+        if (disposed || rootModeBusy || (!enabled && restrictedRoot == null)) return;
+        updateRootMode(enabled);
+        refreshState();
+    }
+
+    private void updateRootMode(Boolean requested) {
+        rootModeBusy = true;
+        ROOT_MODE_IO.execute(() -> {
+            boolean written = false;
+            if (requested != null) {
+                try {
+                    config.setRestrictedRoot(requested);
+                    written = true;
+                } catch (java.io.IOException | RuntimeException ignored) { /* 读回真实值 */ }
+            }
+            Boolean actual = null;
+            try {
+                actual = config.isRestrictedRoot();
+            } catch (RuntimeException ignored) { /* 显示修复入口，不将读取异常当成关闭 */ }
+            Boolean saved = actual;
+            boolean success = written && requested.equals(saved);
+            mainHandler.post(() -> {
+                if (disposed) return;
+                restrictedRoot = saved;
+                rootModeBusy = false;
+                if (requested != null) {
+                    toast(success ? "已保存，下次启动 DSH 生效" : "未能保存或核实受限 Root 设置，请检查应用私有存储");
+                }
+                refreshState();
+            });
+        });
     }
 
     @Override

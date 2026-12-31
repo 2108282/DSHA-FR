@@ -14,10 +14,10 @@ import time
 import urllib.parse
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-CLIENT = REPO.parent / "DSHA_magisk/rootfs-overlay/root/dsh-confirm.sh"
+CLIENT = REPO.parent / "dsh-magisk/rootfs-overlay/root/dsh-confirm.sh"
 STARTS = [
-    REPO.parent / "DSHA_magisk/scripts/start.sh",
-    REPO.parent / "DSHA_magisk/magisk-module/scripts/start.sh",
+    REPO.parent / "dsh-magisk/scripts/start.sh",
+    REPO.parent / "dsh-magisk/magisk-module/scripts/start.sh",
     REPO / "scripts/start.sh",
 ]
 ASSET = REPO / "app/src/main/assets/rootfs-confirm-install.sh"

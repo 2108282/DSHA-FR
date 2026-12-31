@@ -311,7 +311,7 @@ object DangerConfirmOverlay {
 
         // --- 副提示文案 ---
         val hintText = when (category) {
-            CommandApprovalQueue.Category.HOST_EXEC -> "智能体请求通过容器穿透执行 Android 宿主命令（独立于危险命令开关）："
+            CommandApprovalQueue.Category.HOST_EXEC -> "智能体请求执行 Android 宿主操作（独立于危险命令开关）："
             CommandApprovalQueue.Category.STORAGE_MOUNT -> "智能体申请挂载完整手机共享存储（/mnt/手机存储），单次有效 10 分钟，到期自动解挂："
             CommandApprovalQueue.Category.DANGER_COMMAND -> "智能体请求执行破坏性命令，请选择授权粒度："
         }

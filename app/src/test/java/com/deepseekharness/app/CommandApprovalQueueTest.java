@@ -71,6 +71,7 @@ public final class CommandApprovalQueueTest {
         threeCategoriesAreStrictlyIsolated();
         privilegedCategoriesRequireConversationSource();
         storageMountRejectsGlobalAndConsumesOnce();
+        claimLifecycle();
         System.out.println("CommandApprovalQueue tests passed: " + checks.get());
     }
 
@@ -443,6 +444,110 @@ public final class CommandApprovalQueueTest {
         f.q.revokeConversationGrants(Category.STORAGE_MOUNT);
         yes(!f.q.isConversationGranted(Category.STORAGE_MOUNT, "rootA"));
         eq(State.QUEUED, f.q.submit(reqCat(C, "撤销后再次挂载", "rootA", "sessA", false, Category.STORAGE_MOUNT)).state);
+    }
+
+    private static Request action(String id, Category category, String payload) {
+        return new Request(id, "display", new CommandApprovalSource("root", "child", "", ""),
+                false, false, category, payload);
+    }
+
+    private static void approve(Fixture f, Request request, Decision decision) {
+        eq(State.QUEUED, f.q.submit(request).state);
+        eq(request, f.q.next());
+        eq(State.ALLOWED, f.q.decide(request.id, decision).state);
+    }
+
+    private static void claimLifecycle() throws Exception {
+        Category host = Category.HOST_EXEC, mount = Category.STORAGE_MOUNT;
+        Fixture legacy = new Fixture();
+        approve(legacy, action(A, host, ""), Decision.ALLOW_ONCE);
+        isNull(legacy.q.claimApproved(A, "root", "child", host));
+        approve(legacy, action(B, Category.DANGER_COMMAND, "snapshot"), Decision.ALLOW_ONCE);
+        isNull(legacy.q.claimApproved(B, "root", "child", Category.DANGER_COMMAND));
+        Fixture lease = new Fixture();
+        approve(lease, action(A, host, "one"), Decision.ALLOW_GLOBAL);
+        eq(State.ALLOWED, lease.q.submit(action(B, host, "two")).state);
+        lease.policy.hostExecRequiresConfirmation = true;
+        isNull(lease.q.claimApproved(A, "root", "child", host));
+        isNull(lease.q.claimApproved(B, "root", "child", host));
+        for (Category category : new Category[]{host, mount}) {
+            Fixture f = new Fixture();
+            Category other = category == host ? mount : host;
+            Request original = action(A, category, "snapshot"), retry = action(A, category, "snapshot");
+            approve(f, original, Decision.ALLOW_ONCE);
+            eq(original, f.q.submit(retry).request);
+            eq(State.CONFLICT, f.q.submit(action(A, category, "changed")).state);
+            eq(State.FORBIDDEN, f.q.status(A, "root", "child", other).state);
+            isNull(f.q.cancel(A, "root", "child", other).request);
+            eq("UNKNOWN", f.q.executionState(A, "root", "other", category));
+            isNull(f.q.claimApproved(A, "root", "child", other));
+            isNull(f.q.claimApproved(A, "root", "other", category));
+            isNull(f.q.claimApproved(A, "other", "child", category));
+            f.q.finishExecution(original, true);
+            eq("NOT_STARTED", f.q.executionState(A, "root", "child", category));
+            CountDownLatch start = new CountDownLatch(1), done = new CountDownLatch(12);
+            AtomicInteger winners = new AtomicInteger();
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            for (int i = 0; i < 12; i++) {
+                new Thread(() -> {
+                    try {
+                        start.await();
+                        Request claimed = f.q.claimApproved(A, "root", "child", category);
+                        if (claimed != null) {
+                            eq(original, claimed);
+                            winners.incrementAndGet();
+                        }
+                    } catch (Throwable e) { failure.compareAndSet(null, e); }
+                    finally { done.countDown(); }
+                }).start();
+            }
+            start.countDown();
+            yes(done.await(10, java.util.concurrent.TimeUnit.SECONDS));
+            isNull(failure.get());
+            eq(1, winners.get());
+            eq(State.ALLOWED, f.q.cancel(A, "root", "child", category).state);
+            f.q.finishExecution(retry, false);
+            f.clock.advance(80);
+            eq("RUNNING", f.q.executionState(A, "root", "child", category));
+            eq(original, f.q.submit(retry).request);
+            isNull(f.q.claimApproved(A, "root", "child", category));
+            f.q.finishExecution(original, true);
+            f.q.finishExecution(original, false);
+            eq("SUCCEEDED", f.q.executionState(A, "root", "child", category));
+            isNull(f.q.claimApproved(A, "root", "child", category));
+            f.clock.advance(80);
+            eq("UNKNOWN", f.q.executionState(A, "root", "child", category));
+            approve(f, retry, Decision.ALLOW_ONCE);
+            eq(retry, f.q.claimApproved(A, "root", "child", category));
+            f.q.finishExecution(original, true);
+            f.q.finishExecution(retry, false);
+            eq("FAILED", f.q.executionState(A, "root", "child", category));
+
+            Fixture gate = new Fixture();
+            approve(gate, original, Decision.ALLOW_ONCE);
+            gate.clock.advance(80);
+            isNull(gate.q.claimApproved(A, "root", "child", category));
+            approve(gate, original, Decision.ALLOW_ONCE);
+            gate.policy.blocked = true;
+            if (category == host) {
+                isNull(gate.q.claimApproved(A, "root", "child", category));
+                eq(State.POLICY_BLOCKED, gate.q.status(A, "root", "child", category).state);
+                eq("NOT_STARTED", gate.q.executionState(A, "root", "child", category));
+            } else {
+                eq(original, gate.q.claimApproved(A, "root", "child", category));
+                gate.q.finishExecution(original, true);
+            }
+            gate.policy.blocked = false;
+            approve(gate, action(B, category, "two"), Decision.ALLOW_CONVERSATION);
+            eq(State.ALLOWED, gate.q.submit(action(C, category, "three")).state);
+            gate.q.revokeConversationGrants(category);
+            isNull(gate.q.claimApproved(B, "root", "child", category));
+            isNull(gate.q.claimApproved(C, "root", "child", category));
+            gate.clock.advance(80);
+            approve(gate, action(A, category, "cancel"), Decision.ALLOW_ONCE);
+            eq(State.CANCELLED, gate.q.cancel(A, "root", "child", category).state);
+            isNull(gate.q.claimApproved(A, "root", "child", category));
+        }
     }
 
     private static Request req(String id, String command, String root, String session, boolean force) {

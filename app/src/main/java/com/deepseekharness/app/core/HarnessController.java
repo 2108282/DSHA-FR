@@ -524,8 +524,8 @@ public class HarnessController {
             if (!GuardSettings.sync(ctx, config).get()) {
                 throw new java.io.IOException("危险命令确认设置同步失败，请检查 Root 权限");
             }
-            // 将 3095 设备桥 Token 同步到模块 rootfs
-            com.deepseekharness.app.HttpShellService.syncTokenToRootfsSync();
+            // 在任何启动尝试前解析私有模式。损坏不是关闭选项，绝不能继续。
+            boolean restrictedRoot = config.isRestrictedRoot();
             try {
                 com.deepseekharness.app.phone.PhoneControl.get(ctx).ensureChrootBridge();
             } catch (Throwable ignored) {}
@@ -534,11 +534,17 @@ public class HarnessController {
                     new com.deepseekharness.app.HttpShellService(ctx).start();
                 }
             } catch (Throwable e) {
-                Log.w("DSHA", "3090 桥启动失败: "
+                Log.w("DSHA", "3095 桥启动失败: "
                         + com.deepseekharness.app.util.SensitiveData.redact(String.valueOf(e)));
             }
 
-            startupDiagnostics.stage(generation, "调用 start.sh 启动守护进程");
+            if (!com.deepseekharness.app.HttpShellService.awaitApprovalBridge()) {
+                throw new java.io.IOException("审批服务未就绪，拒绝降级启动，请检查 3095 设备桥");
+            }
+            // 等待桥选定实际 token 后再同步。最终协议与鉴权由 start.sh 从容器内核对。
+            com.deepseekharness.app.HttpShellService.syncTokenToRootfsSync();
+            startupDiagnostics.stage(generation, restrictedRoot
+                    ? "启动 DSH（受限 Root 模式）" : "启动 DSH（原有权限，保留三类审批）");
             reportStatus(generation, onStatus, "正在拉起 KernelSU 原生守护进程 → 127.0.0.1:" + config.getPortInt() + "…");
 
             // 关键根治：启动前必须执行心跳补丁与补齐技能空目录，彻底消灭上游 100ms 暴力磁盘扫描与 2s WebSocket 心跳
@@ -548,6 +554,13 @@ public class HarnessController {
             boolean isGlobal = config.isBlockGuardGlobal();
             boolean isStorageGlobal = config.isStorageGlobalMount();
             boolean idleEnabled = config.isIdleFreezeEnabled();
+            // 旧模块不会校验双模式或执行协议；只检查版本，绝不把旧阶段文件当用户选择。
+            String guardReady = "grep -qx '# DSHA-GUARD-EXECUTION-2' /data/adb/dsha/scripts/start.sh"
+                    + " && test -f /data/adb/dsha/scripts/storage-guard.sh"
+                    + " && test -s /data/adb/dsha/rootfs/root/.dsh/.bridge_token";
+            if (runFreezer(guardReady, 8, false) != WakeResult.OK) {
+                throw new java.io.IOException("模块不支持受限 Root 模式或审批组件缺失，请同步更新模块和 APK");
+            }
             String tsCmd = "mkdir -p /data/adb/dsha/run 2>/dev/null; "
                     + "echo " + ShellQuote.arg(tasksetVal) + " > /data/adb/dsha/run/taskset 2>/dev/null; "
                     + "echo '" + (isGlobal ? "1" : "0") + "' > /data/adb/dsha/run/block_guard_global 2>/dev/null; "

@@ -103,6 +103,15 @@ public class ConfigStore {
         prefs.edit().putString(Constants.KEY_NOTIFICATION_STYLE, style).apply();
     }
 
+    // 模式是下次启动选项，不是运行中授权；缺省受限，异常不允许退回旧模式。
+    public boolean isRestrictedRoot() {
+        return RestrictedRootSetting.read(ctx.getNoBackupFilesDir());
+    }
+
+    public void setRestrictedRoot(boolean restricted) throws java.io.IOException {
+        RestrictedRootSetting.write(ctx.getNoBackupFilesDir(), restricted);
+    }
+
     public boolean isConfirmShell() {
         return prefs.getBoolean(Constants.KEY_CONFIRM_SHELL, true);
     }
