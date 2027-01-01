@@ -3,8 +3,14 @@
 ROOTFS="/data/adb/dsha/rootfs"
 RUN_DIR="/data/adb/dsha/run"
 PID_FILE="$RUN_DIR/dsh.pid"
+START_PID_FILE="$RUN_DIR/start.pid"
+CANCEL_FILE="$RUN_DIR/start.cancel"
+NODE_PID_FILE_HOST="$ROOTFS/root/.dsh/.dsh-node.pid"
 PORT_FILE="$RUN_DIR/port"
 LOG_FILE="$RUN_DIR/dsh-web.log"
+SUPERVISOR_PID=""
+NEW_PID=""
+ABORTING_START=0
 LOCAL_AUTH_FILE="$ROOTFS/root/.dsh/.auth_url"
 LAN_CONFIG_JS="$ROOTFS/root/.dsh/dsha-lan-config.js"
 
@@ -86,6 +92,76 @@ forward_startup_events() {
 mkdir -p "$RUN_DIR"
 chmod 777 "$RUN_DIR" 2>/dev/null || true
 
+cleanup_start_pid() {
+    if [ -f "$START_PID_FILE" ] && [ ! -L "$START_PID_FILE" ]; then
+        _spid=$(cat "$START_PID_FILE" 2>/dev/null | tr -d " \r\n")
+        [ "$_spid" = "$$" ] && rm -f "$START_PID_FILE" 2>/dev/null || true
+    fi
+}
+
+is_start_cancelled() {
+    [ -f "$CANCEL_FILE" ] && [ ! -L "$CANCEL_FILE" ]
+}
+
+kill_pid_tree() {
+    _target_pid="$1"
+    case "$_target_pid" in ""|*[!0-9]*) return 0 ;; esac
+    if kill -0 "$_target_pid" 2>/dev/null; then
+        pkill -9 -P "$_target_pid" 2>/dev/null || true
+        kill -15 "$_target_pid" 2>/dev/null || true
+        for _k in 1 2 3; do
+            kill -0 "$_target_pid" 2>/dev/null || break
+            sleep 0.1 2>/dev/null || sleep 1
+        done
+        kill -9 "$_target_pid" 2>/dev/null || true
+    fi
+}
+
+is_node_pid() {
+    _np="$1"
+    case "$_np" in ""|*[!0-9]*) return 1 ;; esac
+    [ -r "/proc/$_np/cmdline" ] || return 1
+    tr "\0" " " < "/proc/$_np/cmdline" 2>/dev/null | grep -Eq "(dsha-node-supervisor|@deepseek-ai/dsh|/usr/local/bin/node)"
+}
+
+abort_cancelled() {
+    [ "$ABORTING_START" = "1" ] && exit 130
+    ABORTING_START=1
+    trap - TERM INT
+    if [ -n "$NEW_PID" ]; then
+        kill_pid_tree "$NEW_PID"
+    fi
+    if [ -f "$NODE_PID_FILE_HOST" ] && [ ! -L "$NODE_PID_FILE_HOST" ]; then
+        _node_pid=$(cat "$NODE_PID_FILE_HOST" 2>/dev/null | tr -d " \r\n")
+        if [ -n "$_node_pid" ] && [ "$_node_pid" != "$NEW_PID" ] && is_node_pid "$_node_pid"; then
+            kill_pid_tree "$_node_pid"
+        fi
+    fi
+    if [ -n "$SUPERVISOR_PID" ]; then
+        kill_pid_tree "$SUPERVISOR_PID"
+    fi
+    if [ -n "$NEW_PID" ] && [ -f "$PID_FILE" ] && [ ! -L "$PID_FILE" ]; then
+        _recorded=$(cat "$PID_FILE" 2>/dev/null | tr -d " \r\n")
+        [ "$_recorded" = "$NEW_PID" ] && rm -f "$PID_FILE" "$ROOTFS/root/.dsh/dsh.pid" 2>/dev/null || true
+    fi
+    rm -f "$NODE_PID_FILE_HOST" "$PORT_FILE" 2>/dev/null || true
+    echo "STATUS:CANCELLED"
+    exit 130
+}
+
+check_cancelled() {
+    if is_start_cancelled; then
+        abort_cancelled
+    fi
+}
+
+trap "cleanup_start_pid" EXIT
+trap "abort_cancelled" TERM INT
+if [ ! -L "$START_PID_FILE" ]; then
+    echo "$$" > "$START_PID_FILE" 2>/dev/null || true
+fi
+check_cancelled
+
 # 1. 检查是否已经在运行
 if [ -f "$PID_FILE" ]; then
     OLD_PID=$(cat "$PID_FILE" 2>/dev/null)
@@ -136,6 +212,7 @@ fi
 
 # 3. 挂载原生虚拟文件系统（基于 /proc/mounts 精准判重，杜绝挂载泄漏与层叠）
 emit_step preflight "检查运行环境" ok
+check_cancelled
 emit_step mounts "挂载容器文件系统" running
 is_mounted() {
     local target="${1%/}"
@@ -264,6 +341,7 @@ nameserver 1.1.1.1
 DNS_EOF
 fi
 
+check_cancelled
 emit_step guards "配置安全环境与工具" running
 
 # 5. 部署守护包装器与安全策略（按需生成，免除每次重复 I/O）
@@ -1121,6 +1199,7 @@ PNPM_EOF
 chmod 755 "$DSH_BIN/pnpm"
 
 emit_step guards "配置安全环境与工具" ok
+check_cancelled
 emit_step patches "准备启动补丁与日志" running
 
 # 清空旧日志：实体放在容器内，宿主 run 路径通过软链访问同一文件。
@@ -1370,6 +1449,7 @@ mkdir -p "$ROOTFS/root/.dsh/logs" 2>/dev/null || true
 rm -f "$LOCAL_AUTH_FILE" "$ROOTFS/root/.dsh/.launch_token" "$ROOTFS/root/.dsh/.lan_public_host" "$ROOTFS/root/.dsh/.lan_public_pid" "$ROOTFS/root/.dsh/.lan_native_pid" 2>/dev/null || true
 
 emit_step patches "准备启动补丁与日志" ok
+check_cancelled
 emit_step node "启动 DSH 主进程" running
 
 # 6. 原生拉起 Node.js DSH Web 服务 (独立 Session 隔离 + SIGHUP 免疫，彻底根除孤儿进程组误杀)
@@ -1404,6 +1484,7 @@ if ! record_root_mode; then
     echo "STATUS:FAILED 无法保存本次启动模式" >&2
     exit 1
 fi
+check_cancelled
 case "$DSHA_ROOT_MODE" in
     restricted) set -- /usr/bin/setpriv --no-new-privs --bounding-set="$DSH_DROP_CAPS" --inh-caps=-all --ambient-caps=-all -- ;;
     legacy) set -- ;;
@@ -1428,6 +1509,7 @@ chroot "$ROOTFS" "$@" /usr/bin/setsid /usr/bin/env -i \
 SUPERVISOR_PID=$!
 NEW_PID=""
 for i in $(seq 1 50); do
+    check_cancelled
     if [ -s "$ROOTFS/root/.dsh/.dsh-node.pid" ]; then
         NEW_PID=$(cat "$ROOTFS/root/.dsh/.dsh-node.pid" 2>/dev/null | tr -d ' \n\r')
         [ -n "$NEW_PID" ] && break
@@ -1444,6 +1526,7 @@ if [ -z "$NEW_PID" ] || ! kill -0 "$NEW_PID" 2>/dev/null; then
     cat "$LOG_FILE"
     exit 1
 fi
+check_cancelled
 emit_step node "启动 DSH 主进程" ok "PID:$NEW_PID"
 echo "$NEW_PID" > "$PID_FILE"
 echo "$NEW_PID" > "$ROOTFS/root/.dsh/dsh.pid" 2>/dev/null || true
@@ -1476,6 +1559,7 @@ fi
 AUTH_URL=""
 emit_step ready "等待服务就绪" running
 for i in $(seq 1 300); do
+    check_cancelled
     forward_startup_events
     # DSH 可能打印 3081 的公告地址；给 APK 的地址始终重新构造为本机 3080/自定义端口。
     ENTRY_URL=$(grep '^dsh web: http' "$LOG_FILE" 2>/dev/null | grep -o 'https\{0,1\}://[^ ]*/?token=[A-Za-z0-9_-]*' | tail -n 1)
@@ -1525,6 +1609,7 @@ else
     emit_step ready "等待服务就绪" fail "未在日志中捕获到鉴权链接"
 fi
 
+check_cancelled
 # 核心冷启动完成后再纳入系统后台 cpuctl 组（仅限制频率上限与能耗调度，不改 nice、不干预核心亲和性）
 if [ -n "$NEW_PID" ] && kill -0 "$NEW_PID" 2>/dev/null && [ -d "/dev/cpuctl/background" ]; then
     echo "$NEW_PID" > /dev/cpuctl/background/cgroup.procs 2>/dev/null || true
@@ -1537,6 +1622,7 @@ am broadcast -a com.deepseekharness.app.ACTION_CORE_STATE --ei state 1 -p com.ds
 emit_step helpers "启动辅助服务" running
 HELPER_FAILED=0
 HELPER_DETAIL=""
+check_cancelled
 if [ -f "$RUN_DIR/lan_enabled" ]; then
     if [ -f "/data/adb/dsha/scripts/lan-proxy.sh" ]; then
         sh "/data/adb/dsha/scripts/lan-proxy.sh" start >/dev/null 2>&1 || true
@@ -1551,6 +1637,7 @@ if [ -f "$RUN_DIR/lan_enabled" ]; then
 fi
 
 # 联动闲置休眠模式守护
+check_cancelled
 if [ -f "$RUN_DIR/idle_freeze_enabled" ]; then
     if [ -f "/data/adb/dsha/scripts/idle-freezer.sh" ]; then
         sh "/data/adb/dsha/scripts/idle-freezer.sh" start >/dev/null 2>&1 || true

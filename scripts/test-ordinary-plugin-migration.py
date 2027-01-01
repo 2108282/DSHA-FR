@@ -604,6 +604,69 @@ timeout() { shift; "$@"; }
         self.assertFalse(freezer_host.is_symlink())
         self.assertEqual("should stay", freezer_host.read_text())
 
+    def test_start_and_stop_support_cancel_during_startup(self):
+        start_src = (REPO / "scripts/start.sh").read_text()
+        stop_src = (REPO / "scripts/stop.sh").read_text()
+        self.assertEqual(start_src, (REPO / "magisk-module/scripts/start.sh").read_text())
+        self.assertEqual(stop_src, (REPO / "magisk-module/scripts/stop.sh").read_text())
+        for marker in ('START_PID_FILE="$RUN_DIR/start.pid"', 'CANCEL_FILE="$RUN_DIR/start.cancel"',
+                       'trap "abort_cancelled" TERM INT', 'echo "STATUS:CANCELLED"',
+                       'NODE_PID_FILE_HOST="$ROOTFS/root/.dsh/.dsh-node.pid"'):
+            self.assertIn(marker, start_src)
+        for marker in ('START_PID_FILE="$RUN_DIR/start.pid"', 'CANCEL_FILE="$RUN_DIR/start.cancel"',
+                       'NODE_PID_FILE="$ROOTFS/root/.dsh/.dsh-node.pid"', 'is_pid_matching'):
+            self.assertIn(marker, stop_src)
+
+        # Real subprocess test: stop.sh cancels an in-flight start.sh stub and removes cancel marker safely
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = root / "run"
+            rootfs = root / "rootfs"
+            dsh = rootfs / "root/.dsh"
+            dsh.mkdir(parents=True)
+            run.mkdir(parents=True)
+            # Extract start.cancel / start.pid / NODE_PID_FILE logic and run stop.sh against live dummy start.sh
+            fake_start = root / "start.sh"
+            fake_start.write_text("#!/bin/sh\nsleep 30\n")
+            fake_start.chmod(0o755)
+            proc = subprocess.Popen(["/bin/sh", str(fake_start)])
+            try:
+                (run / "start.pid").write_text(str(proc.pid) + "\n")
+                patched_stop = stop_src.replace('ROOTFS="/data/adb/dsha/rootfs"', f'ROOTFS="{rootfs}"')
+                patched_stop = patched_stop.replace('RUN_DIR="/data/adb/dsha/run"', f'RUN_DIR="{run}"')
+                patched_stop = patched_stop.replace('#!/system/bin/sh', '#!/bin/sh')
+                patched_stop = patched_stop.replace('/data/adb/dsha/scripts/lan-proxy.sh', str(root / "no-lan.sh"))
+                patched_stop = patched_stop.replace('/data/adb/dsha/scripts/idle-freezer.sh', str(root / "no-freezer.sh"))
+                patched_stop = patched_stop.replace('/data/adb/dsha/scripts/storage-guard.sh', str(root / "no-storage.sh"))
+                patched_stop = patched_stop.replace('pkill -9 -f "dsha-lan-proxy.js"', 'true')
+                patched_stop = patched_stop.replace('am broadcast ', 'true ')
+                res = subprocess.run(["/bin/sh", "-c", patched_stop], capture_output=True, text=True, timeout=15)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("STATUS:STOPPED", res.stdout)
+                proc.wait(timeout=5)
+                self.assertNotEqual(proc.poll(), None)
+                self.assertFalse((run / "start.pid").exists())
+                self.assertFalse((run / "start.cancel").exists())
+                # Verify cancel checkpoint aborts cleanly when start.cancel exists
+                helper_fn = start_src.split("cleanup_start_pid() {", 1)[1].split("# 1. 检查是否已经在运行", 1)[0]
+                (run / "start.cancel").write_text("999\n")
+                probe = "\n".join([
+                    f'ROOTFS="{rootfs}"', f'RUN_DIR="{run}"',
+                    'PID_FILE="$RUN_DIR/dsh.pid"', 'START_PID_FILE="$RUN_DIR/start.pid"',
+                    'CANCEL_FILE="$RUN_DIR/start.cancel"', 'NODE_PID_FILE_HOST="$ROOTFS/root/.dsh/.dsh-node.pid"',
+                    'PORT_FILE="$RUN_DIR/port"', 'SUPERVISOR_PID=""', 'NEW_PID=""', 'ABORTING_START=0',
+                    "cleanup_start_pid() {" + helper_fn,
+                ])
+                res2 = subprocess.run(["/bin/sh", "-c", probe], capture_output=True, text=True, timeout=10)
+                self.assertEqual(res2.returncode, 130, res2.stdout + res2.stderr)
+                self.assertIn("STATUS:CANCELLED", res2.stdout)
+                self.assertFalse((run / "start.pid").exists())
+                self.assertFalse((run / "dsh.pid").exists())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
     def test_start_uses_friendly_guards_step_label(self):
         source = (REPO / "scripts/start.sh").read_text()
         self.assertEqual(source, (REPO / "magisk-module/scripts/start.sh").read_text())
