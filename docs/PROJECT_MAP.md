@@ -41,7 +41,7 @@ dsh-magisk/
 
 Full 容器文件放入共享 overlay 对应路径，Full 与 Lite 均打包 `magisk-module/scripts/` 的七个基础脚本。Lite 不复制共享 overlay；未来需要容器热更时，手工将选定文件放入 `lite-update/rootfs-overlay/`。基础脚本不是 `lite-update/scripts/` 中的可选载荷。历史 patches 不再作为构建输入，也不会由当前 Lite 执行。
 
-Lite 保留 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和七个基础脚本。当前容器更新包含 Mobile Lite `1.0.15` 和 3081 原生局域网登录适配。安装器分别确认容器更新和基础脚本覆盖；声明式协同清单中的 LAN 文件需两步都确认，避免单侧更新混装新旧协议。Lite 不带 rootfs。
+Lite 保留 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和七个基础脚本。当前容器更新包含 Mobile Lite `1.0.16` 和 3081 原生局域网登录适配。安装器分别确认容器更新和基础脚本覆盖；声明式协同清单中的 LAN 文件需两步都确认，避免单侧更新混装新旧协议。Lite 不带 rootfs。
 
 ## 三、设备部署路径
 
@@ -85,4 +85,4 @@ bash scripts/build-module.sh --lite
 bash scripts/build-module.sh full
 ```
 
-输出分别为 `dist/dsha_ksu_native_lite.zip` 和 `dist/dsha_ksu_native_full.zip`。当前模块为 `0.3.0-rc.1-u2`（`versionCode=168`），Lite 含七个基础脚本且无 rootfs，基准 rootfs 约 673.06 MiB。Full 共享 overlay 将移动插件更新为 Mobile Lite `1.0.15`，私有解析库位于 `rootfs-overlay/root/dsh-mobile-lite/vendor/typescript/`。Full 和 Lite 同步 Smooth Stream `0.12.5`（干净发行文件）、QuickChat Gesture `1.0.4` 和[设备指南 `0.1.23`](../README.md#设备指南与手机工具按需加载)。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐。Full 原料选择、实机导出要求和对外交付流程见 [BUILD](../BUILD.md)。插件身份迁移的历史行为与当前边界见 [classic-chat 普通插件迁移](classic-chat-ordinary-plugin.md)。
+输出分别为 `dist/dsha_ksu_native_lite.zip` 和 `dist/dsha_ksu_native_full.zip`。当前模块为 `0.4.1-u2`（`versionCode=172`），Lite 含七个基础脚本且无 rootfs，基准 rootfs 约 673.06 MiB。Full 共享 overlay 将移动插件更新为 Mobile Lite `1.0.16`，私有解析库位于 `rootfs-overlay/root/dsh-mobile-lite/vendor/typescript/`。Full 和 Lite 同步 Smooth Stream `0.12.5`（干净发行文件）、QuickChat Gesture `1.0.4` 和[设备指南 `0.1.23`](../README.md#设备指南与手机工具按需加载)。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐。Full 原料选择、实机导出要求和对外交付流程见 [BUILD](../BUILD.md)。插件身份迁移的历史行为与当前边界见 [classic-chat 普通插件迁移](classic-chat-ordinary-plugin.md)。

@@ -281,7 +281,7 @@ export const COMPOSER_AND_STATS_CSS = `/* ======================================
         本文件是模板字符串：注释里禁止出现反引号与美元花括号。
      ========================================================================== */
 
-  /* 7.1 底行容器：强制单排 + 紧凑间距（宿主原生 gap 是 12px） */
+  /* 7.1 输入框内部控件行（不是框外统计行）：强制单排 + 紧凑间距 */
   [data-phase] [data-composer-card]:has(textarea, [data-composer-input]) [class*="_row"]:has([class*="_trailing"]) {
     box-sizing: border-box;
     container-type: inline-size;
@@ -298,9 +298,10 @@ export const COMPOSER_AND_STATS_CSS = `/* ======================================
     flex-wrap: wrap;
   }
 
-  /* 7.2 左侧工具道 [+][权限][📎]：间距单独放宽到 8px（右簇仍 3px） */
+  /* 7.2 左侧工具道 [+][权限][📎]：保留完整占位，让宿主按真实需求折叠模型文字 */
   [data-phase] [data-composer-card]:has(textarea, [data-composer-input]) [class*="_row"]:has([class*="_trailing"]) > [class*="_tools"] {
-    flex: 0 1 auto;
+    /* observeControlRow 测量两簇的盒宽；先压缩左簇会掩盖溢出，模型不折叠。 */
+    flex: 0 0 auto;
     min-width: 0;
     /* 盒间距 0：三个控件都是 28×28 盒 + 16px 图标，ink 两侧各内缩 6px，
        所以 ink 间距 = 盒间距 + 12。盒间距 0 ⇒ ink 间距 12px，
@@ -312,9 +313,9 @@ export const COMPOSER_AND_STATS_CSS = `/* ======================================
     overflow: visible;
   }
 
-  /* 7.3 权限模式容器：gap 4 → 0，把宽度让给 trigger */
+  /* 7.3 权限模式容器：gap 归零，但不能压成零宽后与后面的上传按钮重叠 */
   [data-phase] [data-composer-card]:has(textarea, [data-composer-input]) [class*="_row"]:has([class*="_trailing"]) > [class*="_tools"] > [class*="_modes"] {
-    flex: 0 1 auto;
+    flex: 0 0 auto;
     min-width: 0;
     max-width: none;
     gap: 0;
@@ -375,10 +376,10 @@ export const COMPOSER_AND_STATS_CSS = `/* ======================================
     white-space: nowrap !important;
   }
 
-  /* 7.9 收缩豁免：+ 与发送键是固定命中区，永不参与挤压；其余成员先收缩 */
+  /* 7.9 左簇所有控件都保留占位（包括权限容器和注入的上传按钮），
+         不能由这条后置规则再次打开权限容器的收缩；右簇内部规则保持不变。 */
   [data-phase] [data-composer-card]:has(textarea, [data-composer-input]) [class*="_row"]:has([class*="_trailing"]) > [class*="_tools"] > :not([class*="_add"]) {
-    flex-shrink: 1;
-    min-width: 0;
+    flex-shrink: 0;
   }
   [data-phase] [data-composer-card]:has(textarea, [data-composer-input]) [class*="_row"]:has([class*="_trailing"]) > [class*="_trailing"] > :not([class*="_primary"]) {
     flex-shrink: 1;

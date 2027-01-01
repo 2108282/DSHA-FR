@@ -353,11 +353,11 @@ timeout() { shift; "$@"; }
             self.assertEqual(8, len([name for name in files if name.startswith("scripts/")]))
             self.assertFalse(any(name.startswith("patches/") or name == "rootfs.tar.gz" for name in files))
             metadata = archive.read("module.prop").decode().splitlines()
-            self.assertIn("version=0.4.1-u1", metadata)
-            self.assertIn("versionCode=171", metadata)
+            self.assertIn("version=0.4.1-u2", metadata)
+            self.assertIn("versionCode=172", metadata)
             full_metadata = (project / "magisk-module/module.prop").read_text().splitlines()
-            self.assertIn("version=0.4.1-u1", full_metadata)
-            self.assertIn("versionCode=171", full_metadata)
+            self.assertIn("version=0.4.1-u2", full_metadata)
+            self.assertIn("versionCode=172", full_metadata)
         data = self.root / "data"
         (data / "rootfs/usr").mkdir(parents=True)
         sentinel = data / "existing-user-file"
@@ -430,7 +430,7 @@ timeout() { shift; "$@"; }
         for name in ("lib/index.js", "lib/client.js", "lib/client.js.map", "package.json", "cordis.patch.yml", "LICENSE", "docs/changes-0.12.5.md"):
             self.assertEqual((REPO / "rootfs-overlay/root/dsh-smooth-stream" / name).read_bytes(),
                              (smooth / name).read_bytes(), name)
-        self.assertEqual("1.0.15", json.loads((mobile / "package.json").read_text())["version"])
+        self.assertEqual("1.0.16", json.loads((mobile / "package.json").read_text())["version"])
         for name in ("lib/index.js", "lib/client.js", "cordis.patch.yml", "patches/command-menu-focus.mjs",
                      "patches/typescript.mjs", "vendor/typescript/typescript.cjs",
                      "vendor/typescript/LICENSE.txt", "vendor/typescript/ThirdPartyNoticeText.txt"):

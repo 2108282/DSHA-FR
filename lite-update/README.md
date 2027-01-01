@@ -12,7 +12,7 @@
 
 - `/root/.dsh/dsha-lan-proxy.js` 保持 wildcard 3081 监听，只转发当前 LAN 接口的请求；不再代持登录、生成 LAN Token 或重放 401/403。配套 `dsha-lan-config.js`、`dsha-lan-runtime.js`、`dsha-lan.patch.yml` 提供动态 LAN 地址与原生来源校验，签名 Cookie 和配对继续由 DSH 管理。
 - `/root/.dsh/dsha-startup-log.js` 与 `dsha-startup.patch.yml` 提供启动阶段事件（插件加载状态与错误日志），由 `start.sh` 转发给 APK 启动页并汇入诊断日志。
-- `/root/dsh-mobile-lite/` 从 1.0.14 更新为 1.0.15。插件自带 TypeScript 6.0.3，开启输入法保护时才加载。解析库缺失或损坏时仍可侧滑。此更新保留旧备份和插件启用状态，不添加全局 TypeScript。
+- `/root/dsh-mobile-lite/` 从 1.0.15 更新为 1.0.16。修复输入框内部「+、权限、上传」按钮挤压重叠，保持上传按钮 28×28、模型自动折叠及输入框外统计行规则不变。插件仍自带按需加载的 TypeScript 6.0.3；保留旧备份和启用状态，不添加全局 TypeScript。随载荷提供静态布局检查及其样式源文件；更新后刷新页面加载新样式，不自动应用宿主补丁。
 - `/root/.dsh/plugin-manager.py` 更新插件导出：支持“逐个导出”为标准 npm pack 布局 `.tgz`（可用 dsh 官方安装器安装）和“合并导出”为单个扁平结构 `.tar.gz`（仅本终端导入并附带依赖）；含 `link:` / `file:` 等本机依赖的插件会标记为仅本终端，只能合并导出。
 
 以后需要发布新的容器热更新时，显式放入本目录：
