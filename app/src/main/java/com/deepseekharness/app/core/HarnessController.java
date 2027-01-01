@@ -11,6 +11,7 @@ import com.deepseekharness.app.util.Constants;
 import com.deepseekharness.app.util.DshAuthUrl;
 import com.deepseekharness.app.util.Fmt;
 import com.deepseekharness.app.util.ShellQuote;
+import com.deepseekharness.app.util.StartupTrace;
 import com.deepseekharness.app.util.WebLifecycle;
 import com.deepseekharness.app.util.WebProcSel;
 
@@ -39,6 +40,7 @@ public class HarnessController {
     private final ProotBootstrap proot;
     private final WebProcessManager webProc;
     private final StartupDiagnostics startupDiagnostics;
+    private static StartupDiagnostics sharedStartupDiagnostics;
     /** 旧调用方仍会 new Controller，故队列与门控都必须是进程级。 */
     private static final WebLifecycle lifecycle = new WebLifecycle();
     private static final ScheduledExecutorService io = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -82,6 +84,11 @@ public class HarnessController {
         this.ctx = ctx.getApplicationContext();
         this.config = new ConfigStore(this.ctx);
         synchronized (HarnessController.class) {
+            // 旧入口会 new Controller；诊断与进程级 lifecycle 必须共用同一数据源和通知。
+            if (sharedStartupDiagnostics == null) {
+                sharedStartupDiagnostics = new StartupDiagnostics(this.ctx);
+            }
+            this.startupDiagnostics = sharedStartupDiagnostics;
             if (!hintLoaded) {
                 isFrozen = this.ctx.getSharedPreferences(Constants.PREFS, Context.MODE_PRIVATE)
                         .getBoolean(FROZEN_HINT, false);
@@ -90,7 +97,6 @@ public class HarnessController {
         }
         this.proot = new ProotBootstrap(this.ctx);
         this.webProc = new WebProcessManager(proot);
-        this.startupDiagnostics = new StartupDiagnostics(this.ctx);
         if ("ksu_chroot".equals(proot.runtime().id())) {
             GuardSettings.initialize(this.ctx, config);
         }
@@ -98,6 +104,33 @@ public class HarnessController {
 
     public StartupDiagnostics startupDiagnostics() {
         return startupDiagnostics;
+    }
+
+    /** 生命周期和诊断在同一把锁内取样，禁止用新一轮 running 驱动上一轮步骤。 */
+    public static final class StartupState {
+        public final long generation;
+        public final boolean starting, restarting, stopping;
+        public final StartupTrace.Snapshot trace;
+
+        private StartupState(long generation, boolean starting, boolean restarting, boolean stopping,
+                             StartupTrace.Snapshot trace) {
+            this.generation = generation;
+            this.starting = starting;
+            this.restarting = restarting;
+            this.stopping = stopping;
+            this.trace = trace;
+        }
+
+        public boolean isRunning() {
+            return trace.generation == generation && !trace.finished && (starting || restarting);
+        }
+    }
+
+    public StartupState startupState() {
+        synchronized (lifecycle) {
+            return new StartupState(lifecycle.generation(), lifecycle.isStarting(),
+                    lifecycle.isRestarting(), lifecycle.isStopping(), startupDiagnostics.snapshot());
+        }
     }
 
     public ConfigStore config() {
@@ -461,9 +494,12 @@ public class HarnessController {
             long generation = lifecycle.forceBeginRestart();
             webAuthUrl = "";
             lastKnownWebRunning = false;
+            startupDiagnostics.begin(generation);
             notifyStatusChanged();
             try {
                 io.execute(() -> {
+                    if (!lifecycle.isCurrent(generation)) return;
+                    startupDiagnostics.stage(generation, "停止旧服务，准备重启");
                     try {
                         webProc.stop();
                         Thread.sleep(200);
@@ -472,9 +508,9 @@ public class HarnessController {
                 });
                 return true;
             } catch (RuntimeException e) {
+                startupDiagnostics.cancel(generation);
                 lifecycle.finishStart(generation);
                 reportStatus(generation, onStatus, "重启排队失败：" + e.getMessage());
-                notifyStatusChanged();
                 return false;
             }
         }
@@ -492,10 +528,14 @@ public class HarnessController {
             long generation = lifecycle.beginStart(automatic, hasStopSentinel());
             if (generation < 0) return false;
             webAuthUrl = "";
+            lastKnownWebRunning = false;
+            startupDiagnostics.begin(generation);
+            notifyStatusChanged();
             try {
                 io.execute(() -> startWeb(generation, onStatus));
                 return true;
             } catch (RuntimeException e) {
+                startupDiagnostics.cancel(generation);
                 lifecycle.finishStart(generation);
                 reportStatus(generation, onStatus, "启动排队失败：" + e.getMessage());
                 return false;
@@ -508,7 +548,6 @@ public class HarnessController {
         Process startedProc = null;
         try {
             if (!lifecycle.isCurrent(generation)) return;
-            startupDiagnostics.begin(generation);
             com.deepseekharness.app.LanProxyService.stop();
             allowAlarm(false);
             com.deepseekharness.app.HarnessService.onCoreStopping();
@@ -621,7 +660,9 @@ public class HarnessController {
                     }
                     destroyStartProcessAsync(startedProc);
                 }
-                lifecycle.finishStart(generation);
+                if (lifecycle.finishStart(generation)) {
+                    notifyStatusChanged();
+                }
             }
         }
     }
@@ -715,7 +756,6 @@ public class HarnessController {
             startupDiagnostics.preserveFailure(new File(proot.getRootfsDir(), "root/dsh-web.log"), exitReason);
             reportStatus(generation, onStatus, hadAuth ? "dsh 进程已退出"
                     : "dsh 进程已退出且未打印鉴权链接，日志见 /root/dsh-web.log");
-            notifyStatusChanged();
         }
     }
 
@@ -925,13 +965,17 @@ public class HarnessController {
     /** 发布前检查代次；UI 入队后还要再检查，防主线程消费到旧消息。 */
     private void reportStatus(long generation, Consumer<String> onStatus, String message) {
         synchronized (lifecycle) {
-            if (!lifecycle.isCurrent(generation) || onStatus == null) return;
-            DiagnosticLog.record(ctx, "WEB_START_STOP", message);
-            try {
-                onStatus.accept(message);
-            } catch (RuntimeException e) {
-                Log.w("DSHA", "启动状态回调失败", e);
+            if (!lifecycle.isCurrent(generation)) return;
+            if (onStatus != null) {
+                DiagnosticLog.record(ctx, "WEB_START_STOP", message);
+                try {
+                    onStatus.accept(message);
+                } catch (RuntimeException e) {
+                    Log.w("DSHA", "启动状态回调失败", e);
+                }
             }
+            // 无页面回调的启动入口也必须发布最终状态，不能依赖诊断通知早于 finishStart 的时序。
+            notifyStatusChanged();
         }
     }
 

@@ -288,9 +288,9 @@ final class StartupStepsView {
             holder.time.setTextColor(ContextCompat.getColor(context, R.color.text_muted));
             holder.time.setTypeface(null, Typeface.NORMAL);
         } else if (VISUAL_STOPPED.equals(visualState)) {
-            if (step.durationMs >= 0L) {
-                holder.time.setText(StartupTrace.formatDuration(step.durationMs));
-            }
+            long stoppedDuration = step.durationMs >= 0L ? step.durationMs
+                    : Math.max(0L, baseElapsedMs - step.startMs);
+            holder.time.setText(StartupTrace.formatDuration(stoppedDuration));
             holder.time.setTextColor(ContextCompat.getColor(context, R.color.text_muted));
             holder.time.setTypeface(null, Typeface.NORMAL);
         } else {

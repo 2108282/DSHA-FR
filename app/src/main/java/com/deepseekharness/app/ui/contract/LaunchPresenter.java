@@ -11,6 +11,7 @@ import android.widget.Toast;
 import com.deepseekharness.app.HarnessService;
 import com.deepseekharness.app.LanProxyService;
 import com.deepseekharness.app.core.HarnessController;
+import com.deepseekharness.app.core.StartupDiagnostics;
 import com.deepseekharness.app.ui.QuickChatSheetActivity;
 import com.deepseekharness.app.util.Constants;
 import com.deepseekharness.app.util.StartupTrace;
@@ -37,31 +38,35 @@ public class LaunchPresenter implements LaunchActions {
     private final ViewCallback callback;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
-    private final HarnessController.StatusListener statusListener = () -> uiHandler.post(this::recalculateState);
+    private final Runnable statusRefreshRunnable = this::recalculateState;
+    private final HarnessController.StatusListener statusListener = () -> uiHandler.post(statusRefreshRunnable);
+    private final StartupDiagnostics.ChangeListener diagnosticsListener = this::requestDiagnosticsRefresh;
+    private static final long DIAGNOSTIC_REFRESH_DELAY_MS = 100L;
+    private final Object refreshLock = new Object();
+    private boolean diagnosticsRefreshPending;
+    private final Runnable diagnosticsRefreshRunnable = () -> {
+        synchronized (refreshLock) {
+            diagnosticsRefreshPending = false;
+        }
+        recalculateState();
+    };
 
-    private boolean isDestroyed = false;
+    private volatile boolean isDestroyed = false;
+    private volatile boolean active = false;
     private boolean entering;
     private long startAtMs = 0;
     private String customStatusMsg = "";
     private long currentLogRevision = -1;
     private String currentLogText = "";
 
-    private static final int MAX_POLL_COUNT = 3;
-    private static final long POLL_INTERVAL_MS = 5000L;
-    private int pollCount = 0;
-
-    private final Runnable pollStateRunnable = new Runnable() {
-        @Override
-        public void run() {
-            if (isDestroyed) return;
-            pollCount++;
-            controller.asyncRefreshStatus();
-            recalculateState();
-            if (pollCount < MAX_POLL_COUNT) {
-                uiHandler.postDelayed(this, POLL_INTERVAL_MS);
-            }
+    private void requestDiagnosticsRefresh() {
+        synchronized (refreshLock) {
+            if (!active || isDestroyed || diagnosticsRefreshPending) return;
+            diagnosticsRefreshPending = true;
+            // 首个变化后固定时间刷新；后续变化只合并，不反复推迟，避免连续输出饿死 UI。
+            uiHandler.postDelayed(diagnosticsRefreshRunnable, DIAGNOSTIC_REFRESH_DELAY_MS);
         }
-    };
+    }
 
     public LaunchPresenter(Activity activity, ViewCallback callback) {
         this.activity = activity;
@@ -71,17 +76,24 @@ public class LaunchPresenter implements LaunchActions {
     }
 
     public void start() {
-        isDestroyed = false;
-        pollCount = 0;
-        uiHandler.removeCallbacks(pollStateRunnable);
+        if (isDestroyed || active) return;
+        active = true;
         controller.addStatusListener(statusListener);
-        // 立即执行第 1 次检测，随后由 Runnable 在 5s 间隔内执行余下 2 次
-        uiHandler.post(pollStateRunnable);
+        controller.startupDiagnostics().addChangeListener(diagnosticsListener);
+        // 先订阅再取快照，补齐离开页面期间的变化；状态探测只在恢复时主动执行一次。
+        recalculateState();
+        controller.asyncRefreshStatus();
     }
 
     public void stop() {
+        active = false;
         controller.removeStatusListener(statusListener);
-        uiHandler.removeCallbacks(pollStateRunnable);
+        controller.startupDiagnostics().removeChangeListener(diagnosticsListener);
+        uiHandler.removeCallbacks(statusRefreshRunnable);
+        synchronized (refreshLock) {
+            uiHandler.removeCallbacks(diagnosticsRefreshRunnable);
+            diagnosticsRefreshPending = false;
+        }
     }
 
     public void destroy() {
@@ -95,17 +107,22 @@ public class LaunchPresenter implements LaunchActions {
 
     /** 核心计算：根据核心底层状态生成不可变 UI 状态快照 */
     public void recalculateState() {
-        if (isDestroyed) return;
+        if (isDestroyed || !active) return;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            uiHandler.post(statusRefreshRunnable);
+            return;
+        }
 
-        boolean starting = controller.isStarting();
-        boolean restarting = controller.isRestarting();
-        boolean stopping = controller.isStopping();
+        HarnessController.StartupState startup = controller.startupState();
+        boolean starting = startup.starting;
+        boolean restarting = startup.restarting;
+        boolean stopping = startup.stopping;
         boolean running = controller.isWebRunning();
         boolean ready = !starting && !stopping && running && !controller.getWebAuthUrl().isEmpty();
 
         // 1. 同步最新日志追踪
-        StartupTrace.Snapshot trace = controller.startupDiagnostics().snapshot();
-        if (trace.revision != currentLogRevision && !trace.log.isEmpty()) {
+        StartupTrace.Snapshot trace = startup.trace;
+        if (trace.revision != currentLogRevision) {
             currentLogRevision = trace.revision;
             currentLogText = trace.log;
         }
@@ -225,7 +242,7 @@ public class LaunchPresenter implements LaunchActions {
                 issueStepCount++;
             }
         }
-        boolean startupRunning = starting || restarting;
+        boolean startupRunning = startup.isRunning();
 
         LaunchUiState state = new LaunchUiState(
                 title,
@@ -249,11 +266,12 @@ public class LaunchPresenter implements LaunchActions {
                 issueStepCount
         );
 
-        uiHandler.post(() -> {
-            if (!isDestroyed) {
-                callback.onRender(state);
-            }
-        });
+        if (startup.generation != controller.getWebGeneration()) {
+            uiHandler.post(statusRefreshRunnable);
+            return;
+        }
+        // 已在主线程，不再排队一份可能跨代过期的状态。
+        if (!isDestroyed && active) callback.onRender(state);
     }
 
     @Override

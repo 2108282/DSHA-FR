@@ -6,28 +6,52 @@ import com.deepseekharness.app.util.StartupTrace;
 import com.deepseekharness.app.util.SensitiveData;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.json.JSONObject;
 
 /** 将实际运行输出和网页错误合并为有界时间线；不根据日志自动修改插件。 */
 public final class StartupDiagnostics {
+    /** 只发失效通知；监听方异步获取完整快照，不在输出线程直接渲染。 */
+    public interface ChangeListener {
+        void onDiagnosticsChanged();
+    }
+
     private final StartupTrace trace = new StartupTrace();
+    private final CopyOnWriteArrayList<ChangeListener> changeListeners = new CopyOnWriteArrayList<>();
     private final Map<String, String> owners = new LinkedHashMap<>();
     private final Map<String, String> stepStates = new LinkedHashMap<>();
     private final Context context;
     private String recentError = "";
     private int errorLines;
     public StartupDiagnostics(Context context) { this.context = context.getApplicationContext(); }
+    public void addChangeListener(ChangeListener listener) {
+        if (listener != null) changeListeners.addIfAbsent(listener);
+    }
+    public void removeChangeListener(ChangeListener listener) {
+        if (listener != null) changeListeners.remove(listener);
+    }
+    private void notifyChanged(long previousRevision) {
+        if (trace.revision() == previousRevision) return;
+        for (ChangeListener listener : changeListeners) {
+            try { listener.onDiagnosticsChanged(); } catch (RuntimeException ignored) { }
+        }
+    }
     public synchronized void begin(long generation) {
         begin(generation, false);
     }
     public synchronized void begin(long generation, boolean safe) {
+        long previousRevision = trace.revision();
         owners.clear(); stepStates.clear(); recentError = ""; errorLines = 0;
         trace.begin(generation, SystemClock.elapsedRealtime(), safe);
+        notifyChanged(previousRevision);
     }
     public StartupTrace.Snapshot snapshot() { return trace.snapshot(SystemClock.elapsedRealtime()); }
-    public void stage(long generation, String stage) {
+    public synchronized void stage(long generation, String stage) {
+        if (!trace.isCurrent(generation)) return;
+        long previousRevision = trace.revision();
         trace.stage(generation, SystemClock.elapsedRealtime(), stage);
         DiagnosticLog.record(context, "STARTUP_STAGE", stage);
+        notifyChanged(previousRevision);
     }
     public synchronized void output(long generation, String chunk) {
         if (!trace.isCurrent(generation) || chunk == null) return;
@@ -89,9 +113,12 @@ public final class StartupDiagnostics {
         trace.add(generation, SystemClock.elapsedRealtime(), detail);
         return false;
     }
-    public void issue(long generation, String name, String detail) {
+    public synchronized void issue(long generation, String name, String detail) {
+        if (!trace.isCurrent(generation)) return;
+        long previousRevision = trace.revision();
         trace.issue(generation, SystemClock.elapsedRealtime(), name, detail);
         DiagnosticLog.record(context, "STARTUP_ERROR", name + ": " + SensitiveData.redact(detail));
+        notifyChanged(previousRevision);
     }
     /** 启动阶段步骤事件：进行中/成功/失败；同一 id 只在状态变化时落一条。 */
     public synchronized void step(long generation, String id, String label, String status, String message) {
@@ -100,10 +127,15 @@ public final class StartupDiagnostics {
         if (label == null || label.trim().isEmpty()) label = id;
         if (status == null) status = "";
         if (id.isEmpty() && label.isEmpty()) return;
+        long previousRevision = trace.revision();
         long now = SystemClock.elapsedRealtime();
         trace.step(generation, now, id, label, status, message);
         String previous = stepStates.get(id);
-        if (status.equals(previous)) return;
+        if (status.equals(previous)) {
+            // 状态相同但详情/异常可能变化，仍须让页面取得新快照。
+            notifyChanged(previousRevision);
+            return;
+        }
         stepStates.put(id, status);
         String detail = message == null ? "" : message.replace('\r', ' ').replace('\n', ' ').trim();
         if (detail.length() > 1200) detail = detail.substring(0, 1200) + "…";
@@ -119,9 +151,18 @@ public final class StartupDiagnostics {
         }
         trace.add(generation, now, line);
         DiagnosticLog.record(context, "STARTUP_STEP", SensitiveData.redact(line));
+        notifyChanged(previousRevision);
     }
-    public void browserReady(long generation) { trace.browserReady(generation, SystemClock.elapsedRealtime()); }
-    public void cancel(long generation) { trace.cancel(generation, SystemClock.elapsedRealtime()); }
+    public synchronized void browserReady(long generation) {
+        long previousRevision = trace.revision();
+        trace.browserReady(generation, SystemClock.elapsedRealtime());
+        notifyChanged(previousRevision);
+    }
+    public synchronized void cancel(long generation) {
+        long previousRevision = trace.revision();
+        trace.cancel(generation, SystemClock.elapsedRealtime());
+        notifyChanged(previousRevision);
+    }
 
     /** 成功重试不得覆盖上次失败证据，供旧设备无输出退出时排查。 */
     public void preserveFailure(java.io.File runtimeLog, String reason) {

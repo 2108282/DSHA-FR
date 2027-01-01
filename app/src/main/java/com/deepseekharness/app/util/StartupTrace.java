@@ -95,12 +95,12 @@ public final class StartupTrace {
     public static final class Snapshot {
         public final long generation, revision, elapsedMs, stageElapsedMs;
         public final String stage, log;
-        public final boolean safe, browserReady;
+        public final boolean safe, browserReady, finished;
         public final Map<String, String> issues;
         public final List<StepItem> steps;
 
         Snapshot(long generation, long revision, long elapsed, long stageElapsed, String stage, String log,
-                 boolean safe, boolean ready, Map<String, String> issues, List<StepItem> steps) {
+                 boolean safe, boolean ready, boolean finished, Map<String, String> issues, List<StepItem> steps) {
             this.generation = generation;
             this.revision = revision;
             elapsedMs = elapsed;
@@ -109,6 +109,7 @@ public final class StartupTrace {
             this.log = log;
             this.safe = safe;
             browserReady = ready;
+            this.finished = finished;
             this.issues = Collections.unmodifiableMap(issues);
             this.steps = Collections.unmodifiableList(steps);
         }
@@ -244,7 +245,7 @@ public final class StartupTrace {
     }
 
     public synchronized void browserReady(long expected, long now) {
-        if (expected != generation) return;
+        if (expected != generation || browserReady) return;
         browserReady = true;
         stage(expected, now, "网页已就绪");
         revision++;
@@ -254,19 +255,22 @@ public final class StartupTrace {
     public synchronized void cancel(long expected, long now) {
         if (expected != generation || expected <= 0L) return;
         long rel = Math.max(0L, now - began);
+        boolean changed = !activeStageStepId.isEmpty();
         if (finishedElapsedMs < 0L) {
             finishedElapsedMs = rel;
+            changed = true;
         }
         for (MutableStep item : steps.values()) {
             if ("running".equals(item.status)) {
                 item.status = "cancelled";
+                changed = true;
                 if (item.durationMs < 0L) {
                     item.durationMs = Math.max(0L, rel - item.startMs);
                 }
             }
         }
         activeStageStepId = "";
-        revision++;
+        if (changed) revision++;
     }
 
     public synchronized Snapshot snapshot(long now) {
@@ -277,8 +281,12 @@ public final class StartupTrace {
         long elapsed = generation <= 0L ? 0L : (finishedElapsedMs >= 0L ? finishedElapsedMs : Math.max(0L, now - began));
         long stageElapsed = generation <= 0L ? 0L : Math.max(0L, now - stageBegan);
         return new Snapshot(generation, revision, elapsed, stageElapsed,
-                stage, String.join("\n", lines), safe, browserReady, new LinkedHashMap<>(issues), frozen);
+                stage, String.join("\n", lines), safe, browserReady, finishedElapsedMs >= 0L,
+                new LinkedHashMap<>(issues), frozen);
     }
+
+    /** 仅查询变更号，避免通知去重时构造整份日志和步骤快照。 */
+    public synchronized long revision() { return revision; }
 
     public synchronized boolean isCurrent(long expected) {
         return expected > 0 && expected == generation;
