@@ -604,6 +604,19 @@ timeout() { shift; "$@"; }
         self.assertFalse(freezer_host.is_symlink())
         self.assertEqual("should stay", freezer_host.read_text())
 
+    def test_start_defers_background_cpuctl_until_ready_without_nice(self):
+        source = (REPO / "scripts/start.sh").read_text()
+        self.assertEqual(source, (REPO / "magisk-module/scripts/start.sh").read_text())
+        launch_block = source.split("# 6. ", 1)[-1].split("# 7. 等待服务启动", 1)[0]
+        self.assertNotIn("nice -n 10 /bin/sh /root/.dsh/dsha-node-supervisor.sh", launch_block)
+        self.assertNotIn("/dev/cpuctl/background/cgroup.procs", launch_block)
+        ready_idx = source.index("# 7. 等待服务启动")
+        cpuctl_idx = source.index("/dev/cpuctl/background/cgroup.procs")
+        started_idx = source.index('echo "STATUS:STARTED PID:$NEW_PID PORT:$PORT"')
+        self.assertGreater(cpuctl_idx, ready_idx)
+        self.assertLess(cpuctl_idx, started_idx)
+        self.assertNotIn("renice", source)
+
     def test_export_preflight_leaves_official_dependency_layout_untouched(self):
         core = self.root / "official-dependencies"
         ignored = core / ".ignored_demo"

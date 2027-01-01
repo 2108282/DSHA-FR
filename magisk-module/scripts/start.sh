@@ -1423,7 +1423,7 @@ chroot "$ROOTFS" "$@" /usr/bin/setsid /usr/bin/env -i \
     NODE_PATH=/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules \
     UV_THREADPOOL_SIZE=3 \
     $PRELOAD_OPT \
-    nice -n 10 /bin/sh /root/.dsh/dsha-node-supervisor.sh /usr/local/bin/node --v8-pool-size=2 /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js web $PATCH_ARG --no-open --port "$PORT" --host 127.0.0.1 $EXTRA_ARGS 9</data/adb/dsha/guard-origin-v1 > "$LOG_FILE" 2>&1 &
+    /bin/sh /root/.dsh/dsha-node-supervisor.sh /usr/local/bin/node --v8-pool-size=2 /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js web $PATCH_ARG --no-open --port "$PORT" --host 127.0.0.1 $EXTRA_ARGS 9</data/adb/dsha/guard-origin-v1 > "$LOG_FILE" 2>&1 &
 
 SUPERVISOR_PID=$!
 NEW_PID=""
@@ -1448,11 +1448,6 @@ emit_step node "启动 DSH 主进程" ok "PID:$NEW_PID"
 echo "$NEW_PID" > "$PID_FILE"
 echo "$NEW_PID" > "$ROOTFS/root/.dsh/dsh.pid" 2>/dev/null || true
 echo -800 > "/proc/$NEW_PID/oom_score_adj" 2>/dev/null || true
-
-# 纳入系统后台 cpuctl 组（仅限制频率上限与能耗调度，绝对不覆盖/干预核心亲和性）
-if [ -d "/dev/cpuctl/background" ]; then
-    echo "$NEW_PID" > /dev/cpuctl/background/cgroup.procs 2>/dev/null || true
-fi
 
 # 尝试配置较低换页倾向；不锁页、不设置内存硬上限，具体效果取决于宿主内核
 mkdir -p /dev/memcg/dsh 2>/dev/null || true
@@ -1528,6 +1523,11 @@ if [ -n "$AUTH_URL" ]; then
 else
     forward_startup_events
     emit_step ready "等待服务就绪" fail "未在日志中捕获到鉴权链接"
+fi
+
+# 核心冷启动完成后再纳入系统后台 cpuctl 组（仅限制频率上限与能耗调度，不改 nice、不干预核心亲和性）
+if [ -n "$NEW_PID" ] && kill -0 "$NEW_PID" 2>/dev/null && [ -d "/dev/cpuctl/background" ]; then
+    echo "$NEW_PID" > /dev/cpuctl/background/cgroup.procs 2>/dev/null || true
 fi
 
 echo "STATUS:STARTED PID:$NEW_PID PORT:$PORT"
