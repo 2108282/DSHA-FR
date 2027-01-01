@@ -48,6 +48,7 @@ final class StartupStepsView {
     private static final int EXPECTED_STEP_COUNT = 11;
 
     private static final String VISUAL_RUNNING = "running";
+    private static final String VISUAL_STOPPED = "stopped";
     private static final String VISUAL_OK = "ok";
     private static final String VISUAL_WARN = "warn";
     private static final String VISUAL_ERR = "err";
@@ -184,9 +185,14 @@ final class StartupStepsView {
         emptyView.setVisibility(View.GONE);
         boolean addedRow = false;
         int completedCount = 0;
+        int stoppedCount = 0;
 
         for (StartupTrace.StepItem step : steps) {
-            if (!"running".equals(step.status)) completedCount++;
+            if ("cancelled".equals(step.status) || ("running".equals(step.status) && !isRunning)) {
+                stoppedCount++;
+            } else if (!"running".equals(step.status)) {
+                completedCount++;
+            }
             RowHolder holder = rows.get(step.id);
             boolean isNew = holder == null;
             if (isNew) {
@@ -217,7 +223,7 @@ final class StartupStepsView {
             setDotState(2, R.drawable.dot_warn);
             titleView.setText("启动完成（" + issueStepCount + " 项异常）");
             setProgress(100, false);
-        } else if (completedCount < steps.size()) {
+        } else if (stoppedCount > 0 || completedCount < steps.size()) {
             setDotState(0, R.drawable.dot_inactive);
             titleView.setText("启动已中断");
             int pct = Math.min(96, Math.max(4, Math.round((completedCount * 100f) / EXPECTED_STEP_COUNT)));
@@ -246,12 +252,15 @@ final class StartupStepsView {
             else errCount++;
         }
 
-        boolean isRunningStep = "running".equals(step.status);
-        boolean isErr = "fail".equals(step.status) || errCount > 0;
-        boolean isWarnOnly = !isErr && warnCount > 0;
+        boolean isCancelledStep = "cancelled".equals(step.status) || ("running".equals(step.status) && !running);
+        boolean isRunningStep = "running".equals(step.status) && running;
+        boolean isErr = !isCancelledStep && ("fail".equals(step.status) || errCount > 0);
+        boolean isWarnOnly = !isCancelledStep && !isErr && warnCount > 0;
         String visualState;
         if (isRunningStep) {
             visualState = VISUAL_RUNNING;
+        } else if (isCancelledStep) {
+            visualState = VISUAL_STOPPED;
         } else if (isErr) {
             visualState = VISUAL_ERR;
         } else if (isWarnOnly) {
@@ -276,6 +285,12 @@ final class StartupStepsView {
         if (VISUAL_RUNNING.equals(visualState)) {
             long live = Math.max(0L, baseElapsedMs - step.startMs);
             holder.time.setText(StartupTrace.formatDuration(live));
+            holder.time.setTextColor(ContextCompat.getColor(context, R.color.text_muted));
+            holder.time.setTypeface(null, Typeface.NORMAL);
+        } else if (VISUAL_STOPPED.equals(visualState)) {
+            if (step.durationMs >= 0L) {
+                holder.time.setText(StartupTrace.formatDuration(step.durationMs));
+            }
             holder.time.setTextColor(ContextCompat.getColor(context, R.color.text_muted));
             holder.time.setTypeface(null, Typeface.NORMAL);
         } else {
@@ -344,6 +359,16 @@ final class StartupStepsView {
         }
 
         holder.spinner.setVisibility(View.GONE);
+        if (VISUAL_STOPPED.equals(visualState)) {
+            holder.icon.setVisibility(View.GONE);
+            holder.chevron.setVisibility(View.GONE);
+            holder.pillKey = "stopped";
+            holder.issuePill.setText("已中断");
+            holder.issuePill.setTextColor(ContextCompat.getColor(context, R.color.text_muted));
+            holder.issuePill.setBackgroundResource(R.drawable.bg_startup_pill_muted);
+            holder.issuePill.setVisibility(View.VISIBLE);
+            return;
+        }
         if (VISUAL_OK.equals(visualState)) {
             holder.issuePill.setVisibility(View.GONE);
             holder.chevron.setVisibility(View.GONE);

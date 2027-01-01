@@ -121,6 +121,7 @@ public final class StartupDiagnostics {
         DiagnosticLog.record(context, "STARTUP_STEP", SensitiveData.redact(line));
     }
     public void browserReady(long generation) { trace.browserReady(generation, SystemClock.elapsedRealtime()); }
+    public void cancel(long generation) { trace.cancel(generation, SystemClock.elapsedRealtime()); }
 
     /** 成功重试不得覆盖上次失败证据，供旧设备无输出退出时排查。 */
     public void preserveFailure(java.io.File runtimeLog, String reason) {

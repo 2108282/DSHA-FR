@@ -518,6 +518,7 @@ public class HarnessController {
             startupDiagnostics.stage(generation, "检查环境与依赖");
 
             if (!proot.isEnvironmentReady()) {
+                startupDiagnostics.cancel(generation);
                 lifecycle.finishStart(generation);
                 reportStatus(generation, onStatus, "未检测到 KernelSU/Magisk 模块或未授予 Root 权限，请在模块管理器中刷入并授权！");
                 return;
@@ -598,6 +599,7 @@ public class HarnessController {
             io.schedule(() -> {
                 synchronized (lifecycle) {
                     if (lifecycle.finishStart(generation)) {
+                        startupDiagnostics.cancel(generation);
                         reportStatus(generation, onStatus, "等待鉴权链接超时，可查看日志或手动重启");
                     }
                 }
@@ -606,6 +608,7 @@ public class HarnessController {
         } catch (Exception e) {
             if (lifecycle.isCurrent(generation) && !draining) allowAlarm(false);
             Log.e("DSHA", "startWeb failed", e);
+            startupDiagnostics.cancel(generation);
             lifecycle.finishStart(generation);
             reportStatus(generation, onStatus, "启动失败：" + e.getMessage());
         } finally {
@@ -704,6 +707,7 @@ public class HarnessController {
             io.execute(() -> {
                 if (lifecycle.isCurrent(generation)) allowAlarm(false);
             });
+            startupDiagnostics.cancel(generation);
             lifecycle.finishStart(generation);
             com.deepseekharness.app.LanProxyService.stop(generation);
             String exitReason = "dsh 进程已退出" + (hadAuth ? "（鉴权后）" : "（鉴权前）");
@@ -846,6 +850,7 @@ public class HarnessController {
         synchronized (lifecycle) {
             if (lifecycle.isStopping()) return stopTask;
             long previous = lifecycle.generation();
+            startupDiagnostics.cancel(previous);
             long generation = lifecycle.beginStop();
             Process pendingStart = activeStartProcess;
             activeStartProcess = null;

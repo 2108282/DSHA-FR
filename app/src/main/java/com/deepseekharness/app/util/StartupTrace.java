@@ -241,6 +241,25 @@ public final class StartupTrace {
         revision++;
     }
 
+    /** 停止、超时或提前退出时冻结总耗时，并把所有仍在进行中的步骤标记为已中断。 */
+    public synchronized void cancel(long expected, long now) {
+        if (expected != generation || expected <= 0L) return;
+        long rel = Math.max(0L, now - began);
+        if (finishedElapsedMs < 0L) {
+            finishedElapsedMs = rel;
+        }
+        for (MutableStep item : steps.values()) {
+            if ("running".equals(item.status)) {
+                item.status = "cancelled";
+                if (item.durationMs < 0L) {
+                    item.durationMs = Math.max(0L, rel - item.startMs);
+                }
+            }
+        }
+        activeStageStepId = "";
+        revision++;
+    }
+
     public synchronized Snapshot snapshot(long now) {
         List<StepItem> frozen = new ArrayList<>(steps.size());
         for (MutableStep s : steps.values()) {
