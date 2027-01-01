@@ -217,6 +217,14 @@ public class LaunchPresenter implements LaunchActions {
             statusDesc = "点击「启动」开启 DSH 核心服务";
         }
 
+        int issueStepCount = 0;
+        for (StartupTrace.StepItem step : trace.steps) {
+            if ("fail".equals(step.status) || step.hasErrorIssue()) {
+                issueStepCount++;
+            }
+        }
+        boolean startupRunning = starting || restarting;
+
         LaunchUiState state = new LaunchUiState(
                 title,
                 statusDesc,
@@ -231,7 +239,12 @@ public class LaunchPresenter implements LaunchActions {
                 lanAddress,
                 sheetBtnVisible,
                 currentLogText,
-                currentLogRevision
+                currentLogRevision,
+                trace.steps,
+                trace.elapsedMs,
+                trace.generation,
+                startupRunning,
+                issueStepCount
         );
 
         uiHandler.post(() -> {

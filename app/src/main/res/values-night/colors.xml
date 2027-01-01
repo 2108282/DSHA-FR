@@ -83,4 +83,9 @@
     <color name="m3_surface_dim">#0C1017</color>
     <color name="m3_surface_bright">#222A38</color>
     <color name="m3_divider">#0FE8ECF4</color>
+    <!-- 启动步骤卡片语义色（深色模式） -->
+    <color name="startup_row_running">#731C2330</color>
+    <color name="startup_issue_bg">#7A10141B</color>
+    <color name="startup_issue_border">#3DE08A8A</color>
+    <color name="startup_progress_track">#992A3344</color>
 </resources>

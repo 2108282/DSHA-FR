@@ -11,8 +11,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
-import android.widget.ProgressBar;
-import android.widget.ScrollView;
+
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -48,12 +47,10 @@ public class LaunchFragment extends Fragment implements LaunchPresenter.ViewCall
     private View lanRow;
     private TextView lanSubtitle;
     private View openSheetButton;
-    private TextView logTextView;
-    private ScrollView logScrollView;
+    private StartupStepsView startupStepsView;
     private EditText portEditText;
 
     private android.animation.ObjectAnimator dotPulseAnimator;
-    private long lastRenderedLogRevision = -1;
 
     @Nullable
     @Override
@@ -72,8 +69,7 @@ public class LaunchFragment extends Fragment implements LaunchPresenter.ViewCall
         lanRow = v.findViewById(R.id.launch_lan_row);
         lanSubtitle = v.findViewById(R.id.launch_lan_subtitle);
         openSheetButton = v.findViewById(R.id.launch_open_sheet);
-        logTextView = v.findViewById(R.id.launch_log);
-        logScrollView = v.findViewById(R.id.launch_log_scroll);
+        startupStepsView = new StartupStepsView(v);
         portEditText = v.findViewById(R.id.launch_port_input);
 
         // 2. 初始化 Presenter 与契约
@@ -159,6 +155,9 @@ public class LaunchFragment extends Fragment implements LaunchPresenter.ViewCall
     public void onResume() {
         super.onResume();
         updateLanSubtitle();
+        if (startupStepsView != null) {
+            startupStepsView.start();
+        }
         if (presenter != null) {
             presenter.start();
         }
@@ -174,6 +173,9 @@ public class LaunchFragment extends Fragment implements LaunchPresenter.ViewCall
     @Override
     public void onPause() {
         updateDotAnimation(false);
+        if (startupStepsView != null) {
+            startupStepsView.stop();
+        }
         if (presenter != null) {
             presenter.stop();
         }
@@ -201,8 +203,10 @@ public class LaunchFragment extends Fragment implements LaunchPresenter.ViewCall
         lanRow = null;
         lanSubtitle = null;
         openSheetButton = null;
-        logTextView = null;
-        logScrollView = null;
+        if (startupStepsView != null) {
+            startupStepsView.destroy();
+            startupStepsView = null;
+        }
         portEditText = null;
         super.onDestroyView();
     }
@@ -300,24 +304,16 @@ public class LaunchFragment extends Fragment implements LaunchPresenter.ViewCall
         }
         updateLanSubtitle();
 
-        // 日志刷新
-        if (logTextView != null && state.logRevision != lastRenderedLogRevision && !state.logContent.isEmpty()) {
-            lastRenderedLogRevision = state.logRevision;
-            logTextView.setText(state.logContent);
-            if (logScrollView != null) {
-                logScrollView.post(() -> logScrollView.fullScroll(View.FOCUS_DOWN));
-            }
+        // 启动步骤卡片渲染（原地更新、自动动画、无原始日志）
+        if (startupStepsView != null) {
+            startupStepsView.render(state.startupSteps, state.startupElapsedMs,
+                    state.startupGeneration, state.isStartupRunning, state.startupIssueStepCount);
         }
     }
 
     @Override
     public void onAppendLog(String line) {
-        if (logTextView == null || !isAdded()) return;
-        String cur = logTextView.getText().toString();
-        logTextView.setText("还没有日志。".equals(cur) ? line : cur + "\n" + line);
-        if (logScrollView != null) {
-            logScrollView.post(() -> logScrollView.fullScroll(View.FOCUS_DOWN));
-        }
+        // 启动页已切换为结构化步骤卡片，不再展示原始文本日志。
     }
 
     @Override

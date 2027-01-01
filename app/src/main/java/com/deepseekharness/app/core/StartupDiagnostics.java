@@ -100,6 +100,8 @@ public final class StartupDiagnostics {
         if (label == null || label.trim().isEmpty()) label = id;
         if (status == null) status = "";
         if (id.isEmpty() && label.isEmpty()) return;
+        long now = SystemClock.elapsedRealtime();
+        trace.step(generation, now, id, label, status, message);
         String previous = stepStates.get(id);
         if (status.equals(previous)) return;
         stepStates.put(id, status);
@@ -115,7 +117,7 @@ public final class StartupDiagnostics {
         } else {
             line = label + (detail.isEmpty() ? "" : "：" + detail);
         }
-        trace.add(generation, SystemClock.elapsedRealtime(), line);
+        trace.add(generation, now, line);
         DiagnosticLog.record(context, "STARTUP_STEP", SensitiveData.redact(line));
     }
     public void browserReady(long generation) { trace.browserReady(generation, SystemClock.elapsedRealtime()); }

@@ -429,7 +429,7 @@
             </LinearLayout>
         </com.deepseekharness.app.ui.ModernCardView>
 
-        <!-- 4. 运行追踪日志卡片 (border-radius: 18px; min-height: 120px; Skia 双层数学阴影) -->
+        <!-- 4. 启动步骤卡片 (复用 ModernCardView 透明底/描边/阴影，日夜自适应，无死黑终端底) -->
         <com.deepseekharness.app.ui.ModernCardView
             android:layout_width="match_parent"
             android:layout_height="0dp"
@@ -439,7 +439,7 @@
             android:orientation="vertical"
             app:cardRadius="18dp">
 
-            <!-- 头部 (padding: 12px 16px; border-bottom: 1px solid var(-line-soft)) -->
+            <!-- 头部：状态圆点 + 标题 + 总耗时 -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -448,52 +448,83 @@
                 android:paddingHorizontal="16dp"
                 android:paddingVertical="12dp">
 
-                <ImageView
-                    android:layout_width="16dp"
-                    android:layout_height="16dp"
-                    android:contentDescription="@null"
-                    android:src="@drawable/ic_terminal"
-                    app:srcCompat="@drawable/ic_terminal"
-                    app:tint="@color/primary" />
+                <View
+                    android:id="@+id/launch_steps_dot"
+                    android:layout_width="14dp"
+                    android:layout_height="14dp"
+                    android:background="@drawable/dot_inactive" />
 
                 <TextView
+                    android:id="@+id/launch_steps_title"
                     style="@style/DshaText.Caption"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:text="启动进度"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/launch_steps_elapsed"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="8dp"
-                    android:text="运行追踪 · 启动日志"
-                    android:textColor="@color/text_secondary"
+                    android:fontFeatureSettings="tnum"
+                    android:includeFontPadding="false"
+                    android:text="0.0s"
+                    android:textColor="@color/text_muted"
                     android:textSize="12sp"
                     android:textStyle="bold" />
             </LinearLayout>
 
-            <View
+            <ProgressBar
+                android:id="@+id/launch_steps_progress"
+                style="?android:attr/progressBarStyleHorizontal"
                 android:layout_width="match_parent"
-                android:layout_height="1dp"
-                android:background="@color/line_soft" />
+                android:layout_height="2dp"
+                android:max="100"
+                android:progress="0"
+                android:progressDrawable="@drawable/bg_startup_progress" />
 
-            <!-- 终端日志内容区 (padding: 12px 16px; background: var(-terminal); color: var(-terminal-text)) -->
+            <!-- 步骤内容区：完全透明，直接透出 ModernCardView 的 10% 玻璃底与极光背景 -->
             <ScrollView
-                android:id="@+id/launch_log_scroll"
+                android:id="@+id/launch_steps_scroll"
                 android:layout_width="match_parent"
                 android:layout_height="0dp"
                 android:layout_weight="1"
-                android:background="@drawable/bg_terminal_bottom_rounded"
+                android:background="@android:color/transparent"
+                android:clipToPadding="false"
                 android:fillViewport="true"
                 android:nestedScrollingEnabled="true"
-                android:paddingHorizontal="16dp"
-                android:paddingVertical="12dp">
+                android:paddingHorizontal="10dp"
+                android:paddingTop="8dp"
+                android:paddingBottom="10dp">
 
-                <TextView
-                    android:id="@+id/launch_log"
+                <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:fontFamily="monospace"
-                    android:lineSpacingMultiplier="1.6"
-                    android:text="还没有日志。"
-                    android:textColor="#C9D5E5"
-                    android:textIsSelectable="true"
-                    android:textSize="12sp" />
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/launch_steps_empty"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center"
+                        android:paddingVertical="24dp"
+                        android:text="点击「启动」后将在这里显示各步骤进度"
+                        android:textColor="@color/text_muted"
+                        android:textSize="12sp" />
+
+                    <LinearLayout
+                        android:id="@+id/launch_steps_container"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical" />
+                </LinearLayout>
             </ScrollView>
         </com.deepseekharness.app.ui.ModernCardView>
     </LinearLayout>
