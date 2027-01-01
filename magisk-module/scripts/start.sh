@@ -1161,6 +1161,7 @@ LOCAL_WRAPPER_EOF
     done
 }
 if ! install_action_clients; then
+    emit_step guards "配置安全环境与工具" fail "宿主审批客户端安装失败，请检查模块与底包"
     echo "STATUS:FAILED 宿主审批客户端安装失败，请检查模块与底包" >&2
     exit 1
 fi
@@ -1206,11 +1207,11 @@ emit_step patches "准备启动补丁与日志" running
 # 旧版容器内绝对宿主路径软链在 chroot 中无法解析，先只移除该软链。
 mkdir -p "$ROOTFS/root"
 if [ -L "$ROOTFS/root/dsh-web.log" ]; then
-    rm -f "$ROOTFS/root/dsh-web.log" || exit 1
+    rm -f "$ROOTFS/root/dsh-web.log" || { emit_step patches "准备启动补丁与日志" fail "移除旧 dsh-web.log 软链失败"; exit 1; }
 fi
-> "$ROOTFS/root/dsh-web.log" || exit 1
-rm -f "$LOG_FILE" || exit 1
-ln -s "$ROOTFS/root/dsh-web.log" "$LOG_FILE" || exit 1
+> "$ROOTFS/root/dsh-web.log" || { emit_step patches "准备启动补丁与日志" fail "初始化容器内 dsh-web.log 失败"; exit 1; }
+rm -f "$LOG_FILE" || { emit_step patches "准备启动补丁与日志" fail "清理旧宿主 dsh-web.log 失败"; exit 1; }
+ln -s "$ROOTFS/root/dsh-web.log" "$LOG_FILE" || { emit_step patches "准备启动补丁与日志" fail "创建 dsh-web.log 软链失败"; exit 1; }
 
 # 统一辅助日志布局：实体放在容器内 /root/.dsh/*.log，宿主 run 路径仅通过软链访问。
 # 仅在目标目录和实体均非软链且类型正常时操作，防止容器内软链劫持宿主写入。
@@ -1481,6 +1482,7 @@ rm -f "$ROOTFS/root/.dsh/.dsh-node.pid" "$ROOTFS/root/.dsh/logs/last-exit.json" 
 trap '' HUP 2>/dev/null || true
 # 只给本次 DSH 进程树设置限制；仅匹配可信的显式关闭值才保留原启动权限。
 if ! record_root_mode; then
+    emit_step node "启动 DSH 主进程" fail "无法保存本次启动模式"
     echo "STATUS:FAILED 无法保存本次启动模式" >&2
     exit 1
 fi
@@ -1488,7 +1490,7 @@ check_cancelled
 case "$DSHA_ROOT_MODE" in
     restricted) set -- /usr/bin/setpriv --no-new-privs --bounding-set="$DSH_DROP_CAPS" --inh-caps=-all --ambient-caps=-all -- ;;
     legacy) set -- ;;
-    *) exit 1 ;;
+    *) emit_step node "启动 DSH 主进程" fail "未知启动模式: $DSHA_ROOT_MODE"; exit 1 ;;
 esac
 chroot "$ROOTFS" "$@" /usr/bin/setsid /usr/bin/env -i \
     HOME=/root \

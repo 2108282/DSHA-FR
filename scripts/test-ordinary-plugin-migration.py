@@ -667,6 +667,14 @@ timeout() { shift; "$@"; }
                     proc.kill()
                     proc.wait(timeout=5)
 
+    def test_start_emits_fail_events_for_non_plugin_exit_paths(self):
+        source = (REPO / "scripts/start.sh").read_text()
+        self.assertEqual(source, (REPO / "magisk-module/scripts/start.sh").read_text())
+        self.assertIn('emit_step guards "配置安全环境与工具" fail', source)
+        self.assertIn('emit_step patches "准备启动补丁与日志" fail', source)
+        self.assertIn('emit_step node "启动 DSH 主进程" fail "无法保存本次启动模式"', source)
+        self.assertIn('emit_step helpers "启动辅助服务" fail', source)
+
     def test_start_uses_friendly_guards_step_label(self):
         source = (REPO / "scripts/start.sh").read_text()
         self.assertEqual(source, (REPO / "magisk-module/scripts/start.sh").read_text())
