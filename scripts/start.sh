@@ -264,7 +264,7 @@ nameserver 1.1.1.1
 DNS_EOF
 fi
 
-emit_step guards "生成安全守卫与工具包装" running
+emit_step guards "配置安全环境与工具" running
 
 # 5. 部署守护包装器与安全策略（按需生成，免除每次重复 I/O）
 DSH_BIN="$ROOTFS/root/dsh-bin"
@@ -1120,7 +1120,7 @@ exec $REAL_PNPM "$@"
 PNPM_EOF
 chmod 755 "$DSH_BIN/pnpm"
 
-emit_step guards "生成安全守卫与工具包装" ok
+emit_step guards "配置安全环境与工具" ok
 emit_step patches "准备启动补丁与日志" running
 
 # 清空旧日志：实体放在容器内，宿主 run 路径通过软链访问同一文件。

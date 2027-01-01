@@ -604,6 +604,13 @@ timeout() { shift; "$@"; }
         self.assertFalse(freezer_host.is_symlink())
         self.assertEqual("should stay", freezer_host.read_text())
 
+    def test_start_uses_friendly_guards_step_label(self):
+        source = (REPO / "scripts/start.sh").read_text()
+        self.assertEqual(source, (REPO / "magisk-module/scripts/start.sh").read_text())
+        self.assertNotIn("生成安全守卫与工具包装", source)
+        self.assertIn('emit_step guards "配置安全环境与工具" running', source)
+        self.assertIn('emit_step guards "配置安全环境与工具" ok', source)
+
     def test_start_defers_background_cpuctl_until_ready_without_nice(self):
         source = (REPO / "scripts/start.sh").read_text()
         self.assertEqual(source, (REPO / "magisk-module/scripts/start.sh").read_text())
