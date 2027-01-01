@@ -37,10 +37,11 @@ const PID_FILES = [
   '/data/adb/dsha/rootfs/root/.dsh/dsh.pid'
 ];
 
+// 统一以容器内实体 /root/.dsh/idle-freezer.log 为准（宿主 run 路径为指向它的软链）。
 const FREEZER_LOG_FILES = [
-  '/data/adb/dsha/run/idle-freezer.log',
   '/root/.dsh/idle-freezer.log',
-  '/data/adb/dsha/rootfs/root/.dsh/idle-freezer.log'
+  '/data/adb/dsha/rootfs/root/.dsh/idle-freezer.log',
+  '/data/adb/dsha/run/idle-freezer.log'
 ];
 
 function getLocalTimeString() {
@@ -53,17 +54,45 @@ function logFreezer(action, msg) {
   try {
     const time = getLocalTimeString();
     const line = `[${time}] [${action}] ${msg}\n`;
+    const noFollow = fs.constants.O_NOFOLLOW || 0;
+    const appendFlags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | noFollow;
+    const trimFlags = fs.constants.O_RDWR | noFollow;
     for (const logPath of FREEZER_LOG_FILES) {
+      let fd;
       try {
-        fs.appendFileSync(logPath, line, { mode: 0o666 });
+        const dir = logPath.slice(0, logPath.lastIndexOf('/'));
+        if (!fs.lstatSync(dir).isDirectory()) continue;
+        fd = fs.openSync(logPath, appendFlags, 0o600);
+        const st = fs.fstatSync(fd);
+        if (!st.isFile()) {
+          fs.closeSync(fd);
+          fd = undefined;
+          continue;
+        }
+        fs.writeSync(fd, line);
+        fs.closeSync(fd);
+        fd = undefined;
         try {
-          if (fs.statSync(logPath).size > 512000) {
-            const data = fs.readFileSync(logPath);
-            fs.writeFileSync(logPath, data.subarray(Math.max(0, data.length - 204800)));
+          const tfd = fs.openSync(logPath, trimFlags);
+          try {
+            const tst = fs.fstatSync(tfd);
+            if (tst.isFile() && tst.size > 512000) {
+              const buf = Buffer.allocUnsafe(tst.size);
+              const read = fs.readSync(tfd, buf, 0, tst.size, 0);
+              if (read > 512000) {
+                const start = Math.max(0, read - 204800);
+                fs.ftruncateSync(tfd, 0);
+                fs.writeSync(tfd, buf, start, read - start, 0);
+              }
+            }
+          } finally {
+            fs.closeSync(tfd);
           }
         } catch (e) {}
         break;
-      } catch (e) {}
+      } catch (e) {
+        if (fd !== undefined) { try { fs.closeSync(fd); } catch (_) {} }
+      }
     }
   } catch (e) {}
 }

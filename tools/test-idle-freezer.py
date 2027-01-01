@@ -309,6 +309,55 @@ printf '%s:%s\\n' "$ACTIVE_WORKER_COUNT" "$IGNORED_WORKER_COUNT"
         self.assertIn('-STOP 55555', self.events.read_text())
         self.assertEqual((self.root / 'freezer.state').read_text().strip(), 'FROZEN')
 
+    def test_host_log_unifies_into_container_with_trim_and_symlink_guard(self):
+        rootfs = self.root / 'rootfs'
+        dsh = rootfs / 'root/.dsh'
+        run = self.root / 'run'
+        dsh.mkdir(parents=True)
+        run.mkdir()
+        host_log = run / 'idle-freezer.log'
+        container_log = dsh / 'idle-freezer.log'
+        host_log.write_text('[HOST] old\n')
+        container_log.write_text('[WAKE] prev\n')
+        src = Path(__file__).resolve().parents[1] / 'scripts/idle-freezer.sh'
+        funcs = src.read_text().split('freezer_log_target() {', 1)[1].split('notify_core_state() {', 1)[0]
+        script = (
+            f'ROOTFS="{rootfs}"\nRUN_DIR="{run}"\nDSH_DIR="{dsh}"\n'
+            'FREEZER_LOG="$RUN_DIR/idle-freezer.log"\numask 077\n'
+            + 'freezer_log_target() {' + funcs
+            + '\nlog_msg CHECK "merged"\n'
+        )
+        res = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(host_log.is_symlink())
+        self.assertEqual(host_log.resolve(), container_log.resolve())
+        text = container_log.read_text()
+        self.assertIn('[HOST] old', text)
+        self.assertIn('[WAKE] prev', text)
+        self.assertIn('merged', text)
+        # 超过 512KB 时裁剪实体，保留软链不破裂
+        container_log.write_bytes(b'A' * 520000 + b'\n')
+        res = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(host_log.is_symlink())
+        self.assertFalse(container_log.is_symlink())
+        self.assertLessEqual(container_log.stat().st_size, 210000)
+        self.assertIn('merged', container_log.read_text())
+        # 实体被删除后（悬空软链），重新写入自动重建实体并保留软链
+        container_log.unlink()
+        res = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(host_log.is_symlink())
+        self.assertTrue(container_log.is_file())
+        # 容器内软链劫持必须被拒绝
+        victim = self.root / 'victim'
+        victim.write_text('untouched')
+        container_log.unlink()
+        container_log.symlink_to(victim)
+        res = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(victim.read_text(), 'untouched')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

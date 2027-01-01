@@ -1133,6 +1133,63 @@ fi
 rm -f "$LOG_FILE" || exit 1
 ln -s "$ROOTFS/root/dsh-web.log" "$LOG_FILE" || exit 1
 
+# 统一辅助日志布局：实体放在容器内 /root/.dsh/*.log，宿主 run 路径仅通过软链访问。
+# 仅在目标目录和实体均非软链且类型正常时操作，防止容器内软链劫持宿主写入。
+mkdir -p "$ROOTFS/root/.dsh" 2>/dev/null || true
+if [ -d "$ROOTFS/root/.dsh" ] && [ ! -L "$ROOTFS/root/.dsh" ]; then
+    for _log_name in idle-freezer.log lan-proxy.log; do
+        _log_target="$ROOTFS/root/.dsh/$_log_name"
+        _log_link="$RUN_DIR/$_log_name"
+        if [ -L "$_log_target" ] || { [ -e "$_log_target" ] && [ ! -f "$_log_target" ]; }; then
+            continue
+        fi
+        if [ -d "$_log_link" ] && [ ! -L "$_log_link" ]; then
+            continue
+        fi
+        if [ ! -L "$_log_link" ] && [ -f "$_log_link" ]; then
+            if [ -f "$_log_target" ]; then
+                if [ "$_log_name" = "idle-freezer.log" ]; then
+                    _log_tmp="$_log_target.$$.tmp"
+                    if [ ! -L "$_log_tmp" ] && ( umask 077; cat "$_log_link" "$_log_target" > "$_log_tmp" ) 2>/dev/null && mv -f "$_log_tmp" "$_log_target" 2>/dev/null; then
+                        _log_size=$(wc -c < "$_log_target" 2>/dev/null | tr -d ' \r\n')
+                        case "$_log_size" in ''|*[!0-9]*) ;; *)
+                            if [ "$_log_size" -gt 512000 ]; then
+                                _log_tmp="$_log_target.$$.tmp"
+                                if [ ! -L "$_log_tmp" ] && ( umask 077; tail -c 204800 "$_log_target" > "$_log_tmp" ) 2>/dev/null; then
+                                    mv -f "$_log_tmp" "$_log_target" 2>/dev/null || rm -f "$_log_tmp" 2>/dev/null
+                                else
+                                    rm -f "$_log_tmp" 2>/dev/null
+                                fi
+                            fi ;;
+                        esac
+                        rm -f "$_log_link" 2>/dev/null || continue
+                    else
+                        rm -f "$_log_tmp" 2>/dev/null
+                        continue
+                    fi
+                else
+                    rm -f "$_log_link" 2>/dev/null || continue
+                fi
+            else
+                if ( umask 077; cp "$_log_link" "$_log_target" ) 2>/dev/null; then
+                    rm -f "$_log_link" 2>/dev/null || continue
+                else
+                    continue
+                fi
+            fi
+        fi
+        if [ ! -e "$_log_target" ]; then
+            ( umask 077; : > "$_log_target" ) 2>/dev/null || continue
+        fi
+        if [ -L "$_log_link" ]; then
+            [ "$(readlink "$_log_link" 2>/dev/null)" = "$_log_target" ] || ln -sfn "$_log_target" "$_log_link" 2>/dev/null || true
+        elif [ ! -e "$_log_link" ]; then
+            ln -s "$_log_target" "$_log_link" 2>/dev/null || true
+        fi
+    done
+    unset _log_name _log_target _log_link _log_size _log_tmp
+fi
+
 # 确保本机极速低功耗心跳与轮询补丁就绪（彻底抑制 client-hmr 500ms 磁盘轮询与 skill-filesystem 轮询）
 mkdir -p "$ROOTFS/root/.dsh" 2>/dev/null || true
 mkdir -p "$ROOTFS/root/.agents/skills" 2>/dev/null || true

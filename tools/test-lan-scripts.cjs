@@ -132,13 +132,14 @@ test('restart invokes both steps and stop no longer exits its caller', t => {
 });
 
 test('Full/Lite helpers and module scripts agree; local auth stays separate from advertisement', () => {
-  for (const script of ['start.sh', 'lan-proxy.sh', 'status.sh', 'stop.sh']) {
+  for (const script of ['start.sh', 'lan-proxy.sh', 'status.sh', 'stop.sh', 'idle-freezer.sh']) {
     assert.equal(fs.readFileSync(path.join(repo, 'scripts', script), 'utf8'),
       fs.readFileSync(path.join(repo, 'magisk-module/scripts', script), 'utf8'));
   }
-  const helper = 'root/.dsh/dsha-lan-config.js';
-  assert.equal(fs.readFileSync(path.join(repo, 'rootfs-overlay', helper), 'utf8'),
-    fs.readFileSync(path.join(repo, 'lite-update/rootfs-overlay', helper), 'utf8'));
+  for (const helper of ['root/.dsh/dsha-lan-config.js', 'root/.dsh/dsha-lan-proxy.js']) {
+    assert.equal(fs.readFileSync(path.join(repo, 'rootfs-overlay', helper), 'utf8'),
+      fs.readFileSync(path.join(repo, 'lite-update/rootfs-overlay', helper), 'utf8'));
+  }
   const startup = fs.readFileSync(path.join(repo, 'scripts/start.sh'), 'utf8');
   assert.match(startup, /--patch \/root\/\.dsh\/dsha-lan\.patch\.yml/);
   assert.match(startup, /--host 127\.0\.0\.1 \$EXTRA_ARGS/);
@@ -149,4 +150,45 @@ test('Full/Lite helpers and module scripts agree; local auth stays separate from
   assert.doesNotMatch(manager, /get_current_token|\.lan_token|\.bridge_token|echo "TOKEN:/);
   const exporter = fs.readFileSync(path.join(repo, 'tools/export-rootfs.sh'), 'utf8');
   assert.ok(exporter.includes('--exclude=./root/.dsh/.auth_url'));
+});
+
+test('host mode unifies lan-proxy.log into rootfs and rejects symlink targets', t => {
+  const f = fixture(t);
+  const dir = f.env.RUN_DIR;
+  const rootfs = path.join(dir, 'rootfs');
+  const dsh = path.join(rootfs, 'root/.dsh');
+  fs.mkdirSync(dsh, { recursive: true });
+  const runLog = path.join(f.env.RUN_DIR, 'lan-proxy.log');
+  const targetLog = path.join(dsh, 'lan-proxy.log');
+  f.write('dsh.pid', '123'); f.write('native.pid', '123');
+  const runHost = (extra = '') => spawnSync('bash', ['-c', `
+    kill() { return 0; }
+    pgrep() { return 1; }
+    pkill() { return 0; }
+    sleep() { :; }
+    pm() { :; }
+    is_running() { return 1; }
+    get_lan_host() { printf 192.168.1.2; }
+    chroot() { printf "已启动\n"; }
+    IN_CONTAINER=0
+    ROOTFS="${rootfs}"
+    LAN_LOG="${runLog}"
+    PROXY_JS="${f.env.CONFIG_JS}"
+    ${body('do_start')}
+    ${extra}
+    do_start
+  `], { env: f.env, encoding: 'utf8', timeout: 2000 });
+  const ok = runHost();
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  assert.ok(fs.lstatSync(runLog).isSymbolicLink());
+  assert.equal(fs.realpathSync(runLog), fs.realpathSync(targetLog));
+  assert.match(fs.readFileSync(targetLog, 'utf8'), /已启动/);
+
+  const victim = path.join(dir, 'victim');
+  fs.writeFileSync(victim, 'untouched');
+  fs.unlinkSync(targetLog);
+  fs.symlinkSync(victim, targetLog);
+  const blocked = runHost();
+  assert.equal(blocked.status, 1);
+  assert.equal(fs.readFileSync(victim, 'utf8'), 'untouched');
 });

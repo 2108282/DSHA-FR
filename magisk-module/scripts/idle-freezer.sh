@@ -66,25 +66,76 @@ is_screen_on() {
     return 2
 }
 
+freezer_log_target() {
+    # 宿主视角下统一把实体放在容器内 $DSH_DIR/idle-freezer.log，run 路径只作软链。
+    if [ -n "$ROOTFS" ] && [ "$FREEZER_LOG" = "$RUN_DIR/idle-freezer.log" ]; then
+        [ -d "$DSH_DIR" ] && [ ! -L "$DSH_DIR" ] || return 1
+        local target="$DSH_DIR/idle-freezer.log"
+        local link="$FREEZER_LOG"
+        if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+            return 1
+        fi
+        if [ -d "$link" ] && [ ! -L "$link" ]; then
+            return 1
+        fi
+        if [ ! -L "$link" ] && [ -f "$link" ]; then
+            local tmp="$target.$$.tmp"
+            if [ -f "$target" ]; then
+                if [ ! -L "$tmp" ] && cat "$link" "$target" > "$tmp" 2>/dev/null && mv -f "$tmp" "$target" 2>/dev/null; then
+                    rm -f "$link" 2>/dev/null || return 1
+                else
+                    rm -f "$tmp" 2>/dev/null
+                    return 1
+                fi
+            elif cp "$link" "$target" 2>/dev/null; then
+                rm -f "$link" 2>/dev/null || return 1
+            else
+                return 1
+            fi
+        fi
+        if [ ! -e "$target" ]; then
+            : > "$target" 2>/dev/null || return 1
+        fi
+        if [ -L "$link" ]; then
+            [ "$(readlink "$link" 2>/dev/null)" = "$target" ] || ln -sfn "$target" "$link" 2>/dev/null || true
+        elif [ ! -e "$link" ]; then
+            ln -s "$target" "$link" 2>/dev/null || true
+        fi
+        printf '%s\n' "$target"
+        return 0
+    fi
+    # 容器或测试覆盖路径：拒绝向软链写入，避免意外跟随。
+    [ ! -L "$FREEZER_LOG" ] || return 1
+    [ ! -e "$FREEZER_LOG" ] || [ -f "$FREEZER_LOG" ] || return 1
+    printf '%s\n' "$FREEZER_LOG"
+}
+
 trim_freezer_log() {
-    [ -f "$FREEZER_LOG" ] || return 0
+    local target="${1:-}"
+    [ -n "$target" ] || target=$(freezer_log_target) || return 0
+    [ ! -L "$target" ] && [ -f "$target" ] || return 0
     local size
-    size=$(wc -c < "$FREEZER_LOG" 2>/dev/null | tr -d ' \r\n')
+    size=$(wc -c < "$target" 2>/dev/null | tr -d ' \r\n')
     case "$size" in ''|*[!0-9]*) return 0 ;; esac
-    # 超过 500KB 时裁剪为保留末尾 200KB，避免长期挂机日志无限增长
+    # 超过 500KB 时裁剪为保留末尾 200KB，避免长期挂机日志无限增长；始终替换实体而非软链。
     if [ "$size" -gt 512000 ]; then
-        tail -c 204800 "$FREEZER_LOG" > "$FREEZER_LOG.tmp" 2>/dev/null \
-            && mv -f "$FREEZER_LOG.tmp" "$FREEZER_LOG" 2>/dev/null \
-            || rm -f "$FREEZER_LOG.tmp" 2>/dev/null
+        local tmp="$target.$$.tmp"
+        if [ ! -L "$tmp" ] && tail -c 204800 "$target" > "$tmp" 2>/dev/null; then
+            mv -f "$tmp" "$target" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+        else
+            rm -f "$tmp" 2>/dev/null
+        fi
     fi
 }
 
 log_msg() {
     local ACTION="$1"
     local MSG="$2"
+    local target
+    target=$(freezer_log_target) || return 0
     local NOW_STR=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date)
-    echo "[$NOW_STR] [$ACTION] $MSG" >> "$FREEZER_LOG" 2>/dev/null
-    trim_freezer_log
+    echo "[$NOW_STR] [$ACTION] $MSG" >> "$target" 2>/dev/null
+    trim_freezer_log "$target"
 }
 
 notify_core_state() {

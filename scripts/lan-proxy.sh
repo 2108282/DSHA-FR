@@ -169,8 +169,45 @@ do_start() {
         [ "$IN_CONTAINER" = "0" ] && chmod 666 "$ROOTFS/root/.dsh/app.uid" 2>/dev/null || true
     fi
 
-    # 清空或初始化日志
-    > "$LAN_LOG" 2>/dev/null || true
+    # 统一代理日志：宿主模式下实体放容器内 /root/.dsh/lan-proxy.log，宿主 run 路径保留软链。
+    LAN_LOG_TARGET="$LAN_LOG"
+    if [ "$IN_CONTAINER" = "0" ] && [ "$LAN_LOG" = "$RUN_DIR/lan-proxy.log" ]; then
+        _dsh_dir="$ROOTFS/root/.dsh"
+        _lan_target="$_dsh_dir/lan-proxy.log"
+        if [ ! -d "$_dsh_dir" ] || [ -L "$_dsh_dir" ] || [ -L "$_lan_target" ] || { [ -e "$_lan_target" ] && [ ! -f "$_lan_target" ]; }; then
+            echo "STATUS:FAILED" >&2
+            echo "ERROR: 代理日志目标异常，拒绝写入 $_lan_target" >&2
+            exit 1
+        fi
+        if [ -d "$LAN_LOG" ] && [ ! -L "$LAN_LOG" ]; then
+            echo "STATUS:FAILED" >&2
+            echo "ERROR: 代理日志路径是目录，拒绝覆盖 $LAN_LOG" >&2
+            exit 1
+        fi
+        if [ ! -L "$LAN_LOG" ] && [ -e "$LAN_LOG" ]; then
+            rm -f "$LAN_LOG" 2>/dev/null || true
+        fi
+        if [ ! -e "$_lan_target" ]; then
+            ( umask 077; : > "$_lan_target" ) 2>/dev/null || {
+                echo "STATUS:FAILED" >&2
+                echo "ERROR: 无法创建代理日志 $_lan_target" >&2
+                exit 1
+            }
+        fi
+        if [ -L "$LAN_LOG" ]; then
+            [ "$(readlink "$LAN_LOG" 2>/dev/null)" = "$_lan_target" ] || ln -sfn "$_lan_target" "$LAN_LOG" 2>/dev/null || true
+        elif [ ! -e "$LAN_LOG" ]; then
+            ln -s "$_lan_target" "$LAN_LOG" 2>/dev/null || true
+        fi
+        LAN_LOG_TARGET="$_lan_target"
+    elif [ -L "$LAN_LOG_TARGET" ] || { [ -e "$LAN_LOG_TARGET" ] && [ ! -f "$LAN_LOG_TARGET" ]; }; then
+        echo "STATUS:FAILED" >&2
+        echo "ERROR: 代理日志目标异常，拒绝写入 $LAN_LOG_TARGET" >&2
+        exit 1
+    fi
+
+    # 清空或初始化日志（直写已校验的实体文件，不盲目跟随软链）
+    : > "$LAN_LOG_TARGET" 2>/dev/null || true
 
     if [ "$IN_CONTAINER" = "0" ]; then
         # 宿主环境下，通过 chroot 隔离拉起 Node 代理
@@ -187,11 +224,11 @@ do_start() {
             LAN_PORT=3081 \
             DSH_PORT="$DSH_PORT" \
             DSHA_APP_UID="$APP_UID" \
-            nice -n 10 /usr/local/bin/node /root/.dsh/dsha-lan-proxy.js > "$LAN_LOG" 2>&1 &
+            nice -n 10 /usr/local/bin/node /root/.dsh/dsha-lan-proxy.js > "$LAN_LOG_TARGET" 2>&1 &
         NEW_PID=$!
     else
         # 容器内直接拉起
-        LAN_DYNAMIC=1 LAN_HOST=0.0.0.0 LAN_PORT=3081 DSH_PORT="$DSH_PORT" DSHA_APP_UID="$APP_UID" nice -n 10 /usr/local/bin/node /root/.dsh/dsha-lan-proxy.js > "$LAN_LOG" 2>&1 &
+        LAN_DYNAMIC=1 LAN_HOST=0.0.0.0 LAN_PORT=3081 DSH_PORT="$DSH_PORT" DSHA_APP_UID="$APP_UID" nice -n 10 /usr/local/bin/node /root/.dsh/dsha-lan-proxy.js > "$LAN_LOG_TARGET" 2>&1 &
         NEW_PID=$!
     fi
 
@@ -211,7 +248,7 @@ do_start() {
     STARTED=0
     for i in 1 2 3 4 5 6; do
         if kill -0 "$NEW_PID" 2>/dev/null; then
-            if grep -q "已启动" "$LAN_LOG" 2>/dev/null; then
+            if grep -q "已启动" "$LAN_LOG_TARGET" 2>/dev/null; then
                 STARTED=1
                 break
             fi
@@ -228,7 +265,7 @@ do_start() {
         exit 0
     else
         echo "STATUS:FAILED" >&2
-        cat "$LAN_LOG" >&2
+        cat "$LAN_LOG_TARGET" >&2
         rm -f "$PID_FILE" "$BOUND_HOST_FILE" 2>/dev/null || true
         exit 1
     fi

@@ -557,6 +557,52 @@ timeout() { shift; "$@"; }
             with host_log.open("a") as stream:
                 stream.write("same log\n")
             self.assertEqual("same log\n", container_log.read_text())
+        for name in ("idle-freezer.log", "lan-proxy.log"):
+            h = run / name
+            c = rootfs / "root/.dsh" / name
+            self.assertTrue(h.is_symlink(), name)
+            self.assertFalse(c.is_symlink(), name)
+            self.assertEqual(c.resolve(), h.resolve())
+
+    def test_helper_logs_migrate_and_reject_container_symlinks(self):
+        rootfs = self.root / "rootfs"
+        run = self.root / "run"
+        dsh = rootfs / "root/.dsh"
+        dsh.mkdir(parents=True)
+        run.mkdir()
+        host_log = run / "dsh-web.log"
+        freezer_host = run / "idle-freezer.log"
+        freezer_container = dsh / "idle-freezer.log"
+        proxy_host = run / "lan-proxy.log"
+        proxy_container = dsh / "lan-proxy.log"
+        freezer_host.write_text("[OLD] host\n")
+        freezer_container.write_text("[WAKE] container\n")
+        proxy_host.write_text("legacy proxy\n")
+        source = (REPO / "scripts/start.sh").read_text()
+        block = "# 清空旧日志：" + source.split("# 清空旧日志：", 1)[1].split("# 确保本机极速低功耗心跳", 1)[0]
+        env = dict(os.environ, ROOTFS=str(rootfs), RUN_DIR=str(run), LOG_FILE=str(host_log))
+        result = subprocess.run(["bash", "-s"], input=block, env=env, capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertTrue(freezer_host.is_symlink())
+        self.assertEqual("[OLD] host\n[WAKE] container\n", freezer_container.read_text())
+        self.assertTrue(proxy_host.is_symlink())
+        self.assertEqual("legacy proxy\n", proxy_container.read_text())
+        # 再次启动不截断 idle-freezer.log
+        result = subprocess.run(["bash", "-s"], input=block, env=env, capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual("[OLD] host\n[WAKE] container\n", freezer_container.read_text())
+        # 容器内若被替换成软链接，不得跟随或覆盖目标
+        victim = self.root / "victim"
+        victim.write_text("keep")
+        freezer_container.unlink()
+        freezer_host.unlink()
+        freezer_container.symlink_to(victim)
+        freezer_host.write_text("should stay")
+        result = subprocess.run(["bash", "-s"], input=block, env=env, capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual("keep", victim.read_text())
+        self.assertFalse(freezer_host.is_symlink())
+        self.assertEqual("should stay", freezer_host.read_text())
 
     def test_export_preflight_leaves_official_dependency_layout_untouched(self):
         core = self.root / "official-dependencies"
