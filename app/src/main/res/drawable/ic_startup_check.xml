@@ -1,18 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="20dp"
-    android:height="20dp"
-    android:viewportWidth="20"
-    android:viewportHeight="20">
-    <path
-        android:fillColor="@color/ok_bg"
-        android:pathData="M10,1 A9,9 0 1,1 9.99,1 Z" />
+    android:width="18dp"
+    android:height="18dp"
+    android:viewportWidth="18"
+    android:viewportHeight="18">
     <path
         android:name="check_path"
         android:fillColor="@android:color/transparent"
-        android:pathData="M6.2,10.3 L8.8,12.9 L13.9,7.5"
+        android:pathData="M3.8,9.4 L7.1,12.7 L14.2,5.3"
         android:strokeColor="@color/ok"
-        android:strokeWidth="2.2"
+        android:strokeWidth="2.3"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
         android:trimPathEnd="1" />

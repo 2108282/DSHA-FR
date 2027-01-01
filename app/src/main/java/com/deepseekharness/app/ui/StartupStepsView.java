@@ -3,6 +3,7 @@ package com.deepseekharness.app.ui;
 import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.Animatable;
 import android.graphics.drawable.Drawable;
@@ -13,6 +14,7 @@ import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.RelativeSizeSpan;
+import android.text.style.StyleSpan;
 import android.transition.AutoTransition;
 import android.transition.TransitionManager;
 import android.util.TypedValue;
@@ -37,12 +39,18 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 启动步骤清单渲染器：复用 ModernCardView 透明背景，日/夜自适应，
- * 原地更新步骤状态、实时计时、打勾绘制动画与异常平滑展开（无切换、无原始日志）。
+ * 启动步骤清单渲染器（方案 A）：复用 ModernCardView 透明背景、日夜自适应；
+ * 正常项右侧显示「耗时 + 绿勾」；异常项默认收起、无红底，右侧以柔色胶囊 + 小箭头取代 ✓，
+ * 点击该行平滑展开/收起详情（无切换栏、无原始日志）。
  */
 final class StartupStepsView {
     private static final long TICK_INTERVAL_MS = 100L;
     private static final int EXPECTED_STEP_COUNT = 11;
+
+    private static final String VISUAL_RUNNING = "running";
+    private static final String VISUAL_OK = "ok";
+    private static final String VISUAL_WARN = "warn";
+    private static final String VISUAL_ERR = "err";
 
     private final Context context;
     private final LayoutInflater inflater;
@@ -70,23 +78,30 @@ final class StartupStepsView {
 
     private static final class RowHolder {
         final View root;
-        final ProgressBar spinner;
-        final ImageView icon;
         final TextView label;
         final TextView time;
+        final ProgressBar spinner;
+        final ImageView icon;
+        final TextView issuePill;
+        final ImageView chevron;
         final LinearLayout issuesBox;
-        String status = "";
+        String visualState = "";
         String labelKey = "";
+        String pillKey = "";
         String issuesSignature = "";
         long startMs = 0L;
-        long durationMs = -1L;
+        boolean expanded = false;
+        boolean hasExpandableIssues = false;
+        boolean isWarnOnly = false;
 
         RowHolder(View root) {
             this.root = root;
-            this.spinner = root.findViewById(R.id.step_spinner);
-            this.icon = root.findViewById(R.id.step_icon);
             this.label = root.findViewById(R.id.step_label);
             this.time = root.findViewById(R.id.step_time);
+            this.spinner = root.findViewById(R.id.step_spinner);
+            this.icon = root.findViewById(R.id.step_icon);
+            this.issuePill = root.findViewById(R.id.step_issue_pill);
+            this.chevron = root.findViewById(R.id.step_chevron);
             this.issuesBox = root.findViewById(R.id.step_issues);
         }
     }
@@ -98,7 +113,7 @@ final class StartupStepsView {
             long nowElapsed = baseElapsedMs + Math.max(0L, SystemClock.elapsedRealtime() - baseClockMs);
             elapsedView.setText(StartupTrace.formatDuration(nowElapsed));
             for (RowHolder holder : rows.values()) {
-                if ("running".equals(holder.status)) {
+                if (VISUAL_RUNNING.equals(holder.visualState)) {
                     holder.time.setText(StartupTrace.formatDuration(Math.max(0L, nowElapsed - holder.startMs)));
                 }
             }
@@ -167,7 +182,7 @@ final class StartupStepsView {
         }
 
         emptyView.setVisibility(View.GONE);
-        boolean shouldScroll = false;
+        boolean addedRow = false;
         int completedCount = 0;
 
         for (StartupTrace.StepItem step : steps) {
@@ -187,11 +202,9 @@ final class StartupStepsView {
                         .setDuration(260L)
                         .setInterpolator(new DecelerateInterpolator())
                         .start();
-                shouldScroll = true;
+                addedRow = true;
             }
-            if (bindRow(holder, step, isNew)) {
-                shouldScroll = true;
-            }
+            bindRow(holder, step, isNew);
         }
 
         elapsedView.setText(StartupTrace.formatDuration(baseElapsedMs));
@@ -215,7 +228,7 @@ final class StartupStepsView {
             setProgress(100, true);
         }
 
-        if (shouldScroll) {
+        if (addedRow) {
             scrollView.post(() -> {
                 if (!destroyed) scrollView.fullScroll(View.FOCUS_DOWN);
             });
@@ -223,74 +236,118 @@ final class StartupStepsView {
         syncAnimations();
     }
 
-    private boolean bindRow(RowHolder holder, StartupTrace.StepItem step, boolean isNew) {
-        boolean expanded = false;
+    private void bindRow(RowHolder holder, StartupTrace.StepItem step, boolean isNew) {
         holder.startMs = step.startMs;
-        holder.durationMs = step.durationMs;
 
-        String newLabelKey = step.label + "\n" + step.detail + "\n" + step.status;
+        int errCount = 0;
+        int warnCount = 0;
+        for (StartupTrace.IssueItem issue : step.issues) {
+            if ("warn".equals(issue.level)) warnCount++;
+            else errCount++;
+        }
+
+        boolean isRunningStep = "running".equals(step.status);
+        boolean isErr = "fail".equals(step.status) || errCount > 0;
+        boolean isWarnOnly = !isErr && warnCount > 0;
+        String visualState;
+        if (isRunningStep) {
+            visualState = VISUAL_RUNNING;
+        } else if (isErr) {
+            visualState = VISUAL_ERR;
+        } else if (isWarnOnly) {
+            visualState = VISUAL_WARN;
+        } else {
+            visualState = VISUAL_OK;
+        }
+
+        holder.isWarnOnly = isWarnOnly;
+        holder.hasExpandableIssues = !step.issues.isEmpty();
+
+        String newLabelKey = step.label + "\n" + step.detail + "\n" + visualState;
         if (!newLabelKey.equals(holder.labelKey)) {
             holder.labelKey = newLabelKey;
             holder.label.setText(formatLabel(step));
-            holder.label.setTypeface(null, "running".equals(step.status) ? Typeface.BOLD : Typeface.NORMAL);
+            boolean bold = VISUAL_RUNNING.equals(visualState)
+                    || VISUAL_ERR.equals(visualState)
+                    || VISUAL_WARN.equals(visualState);
+            holder.label.setTypeface(null, bold ? Typeface.BOLD : Typeface.NORMAL);
         }
 
-        boolean statusChanged = !step.status.equals(holder.status);
-        if (statusChanged) {
-            holder.status = step.status;
-            applyStatusVisuals(holder, step, !isNew);
-        }
-
-        if ("running".equals(step.status)) {
+        if (VISUAL_RUNNING.equals(visualState)) {
             long live = Math.max(0L, baseElapsedMs - step.startMs);
             holder.time.setText(StartupTrace.formatDuration(live));
             holder.time.setTextColor(ContextCompat.getColor(context, R.color.text_muted));
             holder.time.setTypeface(null, Typeface.NORMAL);
         } else {
             holder.time.setText(StartupTrace.formatDuration(Math.max(0L, step.durationMs)));
-            if ("fail".equals(step.status)) {
+            if (VISUAL_ERR.equals(visualState)) {
                 holder.time.setTextColor(ContextCompat.getColor(context, R.color.err));
                 holder.time.setTypeface(null, Typeface.BOLD);
+            } else if (VISUAL_WARN.equals(visualState)) {
+                holder.time.setTextColor(ContextCompat.getColor(context, R.color.warn));
+                holder.time.setTypeface(null, Typeface.BOLD);
             } else {
-                holder.time.setTextColor(ContextCompat.getColor(context, R.color.ok));
+                holder.time.setTextColor(ContextCompat.getColor(context, R.color.text_muted));
                 holder.time.setTypeface(null, Typeface.NORMAL);
             }
         }
 
-        if (!step.issues.isEmpty()) {
+        // Prepare expandable issue box content silently (stays collapsed by default).
+        if (holder.hasExpandableIssues) {
             String sig = buildIssuesSignature(step.issues);
             if (!sig.equals(holder.issuesSignature)) {
                 holder.issuesSignature = sig;
-                AutoTransition transition = new AutoTransition();
-                transition.setDuration(220L);
-                TransitionManager.beginDelayedTransition(container, transition);
                 populateIssues(holder.issuesBox, step.issues);
-                holder.issuesBox.setVisibility(View.VISIBLE);
-                expanded = true;
+                holder.issuesBox.setBackgroundResource(
+                        isWarnOnly ? R.drawable.bg_startup_issue_box_warn : R.drawable.bg_startup_issue_box);
             }
-        } else if (holder.issuesBox.getVisibility() != View.GONE) {
+            holder.root.setClickable(true);
+            holder.root.setFocusable(true);
+            holder.root.setOnClickListener(v -> toggleExpanded(holder));
+        } else {
+            holder.expanded = false;
             holder.issuesSignature = "";
             holder.issuesBox.removeAllViews();
             holder.issuesBox.setVisibility(View.GONE);
+            holder.root.setOnClickListener(null);
+            holder.root.setClickable(false);
+            holder.root.setFocusable(false);
         }
 
-        return expanded;
+        boolean stateChanged = !visualState.equals(holder.visualState);
+        if (stateChanged) {
+            holder.visualState = visualState;
+            applyTrailingVisuals(holder, visualState, errCount, warnCount, !isNew);
+        } else if (VISUAL_ERR.equals(visualState) || VISUAL_WARN.equals(visualState)) {
+            String pillText = buildPillText(visualState, errCount, warnCount);
+            String newPillKey = pillText + "|" + holder.hasExpandableIssues;
+            if (!newPillKey.equals(holder.pillKey)) {
+                holder.pillKey = newPillKey;
+                holder.issuePill.setText(pillText);
+                holder.chevron.setVisibility(holder.hasExpandableIssues ? View.VISIBLE : View.GONE);
+            }
+        }
+
+        applyRowBackground(holder);
+        syncExpandedState(holder);
     }
 
-    private void applyStatusVisuals(RowHolder holder, StartupTrace.StepItem step, boolean animateSwap) {
-        if ("running".equals(step.status)) {
-            holder.root.setBackgroundResource(R.drawable.bg_startup_step_running);
+    private void applyTrailingVisuals(RowHolder holder, String visualState,
+                                      int errCount, int warnCount, boolean animateSwap) {
+        if (VISUAL_RUNNING.equals(visualState)) {
             holder.spinner.setVisibility(View.VISIBLE);
             holder.icon.setVisibility(View.GONE);
-        } else if ("fail".equals(step.status)) {
-            holder.root.setBackgroundResource(R.drawable.bg_startup_step_err);
-            holder.spinner.setVisibility(View.GONE);
-            holder.icon.setImageResource(R.drawable.ic_startup_error);
-            holder.icon.setVisibility(View.VISIBLE);
-            if (animateSwap) popIcon(holder.icon);
-        } else {
-            holder.root.setBackground(null);
-            holder.spinner.setVisibility(View.GONE);
+            holder.issuePill.setVisibility(View.GONE);
+            holder.chevron.setVisibility(View.GONE);
+            holder.pillKey = "";
+            return;
+        }
+
+        holder.spinner.setVisibility(View.GONE);
+        if (VISUAL_OK.equals(visualState)) {
+            holder.issuePill.setVisibility(View.GONE);
+            holder.chevron.setVisibility(View.GONE);
+            holder.pillKey = "";
             holder.icon.setVisibility(View.VISIBLE);
             if (animateSwap) {
                 holder.icon.setImageResource(R.drawable.avd_startup_check);
@@ -298,24 +355,98 @@ final class StartupStepsView {
                 if (d instanceof Animatable) {
                     ((Animatable) d).start();
                 }
-                popIcon(holder.icon);
             } else {
                 holder.icon.setImageResource(R.drawable.ic_startup_check);
             }
+            return;
+        }
+
+        // Anomaly state (err or warn-only): soft pill + rotating chevron instead of checkmark.
+        holder.icon.setVisibility(View.GONE);
+        boolean isWarn = VISUAL_WARN.equals(visualState);
+        String pillText = buildPillText(visualState, errCount, warnCount);
+        holder.pillKey = pillText + "|" + holder.hasExpandableIssues;
+        holder.issuePill.setText(pillText);
+        holder.issuePill.setTextColor(ContextCompat.getColor(context, isWarn ? R.color.warn : R.color.err));
+        holder.issuePill.setBackgroundResource(
+                isWarn ? R.drawable.bg_startup_pill_warn : R.drawable.bg_startup_pill_err);
+        holder.issuePill.setVisibility(View.VISIBLE);
+        holder.chevron.setVisibility(holder.hasExpandableIssues ? View.VISIBLE : View.GONE);
+        if (animateSwap) {
+            popView(holder.issuePill);
         }
     }
 
-    private void popIcon(View view) {
+    private void toggleExpanded(RowHolder holder) {
+        if (destroyed || !holder.hasExpandableIssues) return;
+        holder.expanded = !holder.expanded;
+        AutoTransition transition = new AutoTransition();
+        transition.setDuration(240L);
+        TransitionManager.beginDelayedTransition(container, transition);
+        applyRowBackground(holder);
+        syncExpandedState(holder);
+        if (holder.expanded) {
+            scrollView.post(() -> {
+                if (!destroyed) {
+                    int bottom = holder.root.getBottom() + container.getPaddingBottom();
+                    int visibleBottom = scrollView.getScrollY() + scrollView.getHeight();
+                    if (bottom > visibleBottom) {
+                        scrollView.smoothScrollTo(0, Math.max(0, bottom - scrollView.getHeight() + dp(12)));
+                    }
+                }
+            });
+        }
+    }
+
+    private void applyRowBackground(RowHolder holder) {
+        if (VISUAL_RUNNING.equals(holder.visualState)) {
+            holder.root.setBackgroundResource(R.drawable.bg_startup_step_running);
+        } else if (holder.expanded && holder.hasExpandableIssues) {
+            holder.root.setBackgroundResource(
+                    holder.isWarnOnly ? R.drawable.bg_startup_step_warn : R.drawable.bg_startup_step_err);
+        } else {
+            holder.root.setBackground(null);
+        }
+    }
+
+    private void syncExpandedState(RowHolder holder) {
+        boolean showBox = holder.expanded && holder.hasExpandableIssues;
+        holder.issuesBox.setVisibility(showBox ? View.VISIBLE : View.GONE);
+        if (holder.hasExpandableIssues) {
+            float targetRotation = showBox ? 90f : 0f;
+            if (Math.abs(holder.chevron.getRotation() - targetRotation) > 0.5f) {
+                holder.chevron.animate().cancel();
+                holder.chevron.animate()
+                        .rotation(targetRotation)
+                        .setDuration(220L)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .start();
+            }
+            int tintColor = ContextCompat.getColor(
+                    context,
+                    showBox ? (holder.isWarnOnly ? R.color.warn : R.color.err) : R.color.text_muted);
+            holder.chevron.setImageTintList(ColorStateList.valueOf(tintColor));
+        }
+    }
+
+    private static String buildPillText(String visualState, int errCount, int warnCount) {
+        if (VISUAL_WARN.equals(visualState)) {
+            return (warnCount > 0 ? warnCount : 1) + " 警告";
+        }
+        return errCount > 0 ? errCount + " 异常" : "异常";
+    }
+
+    private void popView(View view) {
         view.animate().cancel();
-        view.setScaleX(0.62f);
-        view.setScaleY(0.62f);
-        view.setAlpha(0.2f);
+        view.setScaleX(0.68f);
+        view.setScaleY(0.68f);
+        view.setAlpha(0.25f);
         view.animate()
                 .scaleX(1f)
                 .scaleY(1f)
                 .alpha(1f)
                 .setDuration(240L)
-                .setInterpolator(new OvershootInterpolator(1.3f))
+                .setInterpolator(new OvershootInterpolator(1.25f))
                 .start();
     }
 
@@ -364,7 +495,7 @@ final class StartupStepsView {
             boolean isWarn = "warn".equals(item.level);
             TextView tag = new TextView(context);
             tag.setText(isWarn ? "警告" : "失败");
-            tag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+            tag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
             tag.setTypeface(null, Typeface.BOLD);
             tag.setTextColor(isWarn ? warnColor : errColor);
             tag.setBackgroundResource(isWarn ? R.drawable.bg_startup_tag_warn : R.drawable.bg_startup_tag_err);
@@ -377,7 +508,7 @@ final class StartupStepsView {
             tag.setLayoutParams(tlp);
 
             TextView text = new TextView(context);
-            text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
             text.setLineSpacing(0f, 1.32f);
             text.setTextColor(secText);
             LinearLayout.LayoutParams xlp = new LinearLayout.LayoutParams(
@@ -387,7 +518,7 @@ final class StartupStepsView {
             if (item.plugin != null && !item.plugin.isEmpty()) {
                 sb.append(item.plugin);
                 sb.setSpan(new ForegroundColorSpan(primaryText), 0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                sb.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), 0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sb.setSpan(new StyleSpan(Typeface.BOLD), 0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 sb.append("：");
             }
             sb.append(item.detail);
@@ -429,6 +560,8 @@ final class StartupStepsView {
         for (RowHolder holder : rows.values()) {
             holder.root.animate().cancel();
             holder.icon.animate().cancel();
+            holder.issuePill.animate().cancel();
+            holder.chevron.animate().cancel();
         }
         rows.clear();
         container.removeAllViews();

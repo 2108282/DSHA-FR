@@ -90,4 +90,9 @@
     <color name="startup_issue_bg">#A6FFFFFF</color>
     <color name="startup_issue_border">#38C45A5A</color>
     <color name="startup_progress_track">#A6E5E7EB</color>
+    <color name="startup_pill_err_bg">#1CC45A5A</color>
+    <color name="startup_pill_err_border">#3DC45A5A</color>
+    <color name="startup_pill_warn_bg">#1FC48A1A</color>
+    <color name="startup_pill_warn_border">#42C48A1A</color>
+    <color name="startup_step_warn_bg">#14C48A1A</color>
 </resources>
