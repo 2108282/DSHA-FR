@@ -455,10 +455,11 @@ final class StartupStepsView {
     }
 
     private static String buildPillText(String visualState, int errCount, int warnCount) {
-        if (VISUAL_WARN.equals(visualState)) {
-            return (warnCount > 0 ? warnCount : 1) + " 警告";
+        int total = errCount + warnCount;
+        if (total > 0) {
+            return total + " 异常";
         }
-        return errCount > 0 ? errCount + " 异常" : "异常";
+        return "异常";
     }
 
     private void popView(View view) {

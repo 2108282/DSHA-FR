@@ -161,7 +161,8 @@ public final class StartupTrace {
 
         String rawStatus = clean(status);
         String normStatus = normalizeStatus(rawStatus);
-        String detail = formatDetail(cleanId, normStatus, clean(message));
+        String cleanedMessage = clean(message);
+        String detail = formatDetail(cleanId, normStatus, cleanedMessage);
         long rel = Math.max(0L, now - began);
 
         MutableStep item = steps.get(cleanId);
@@ -171,6 +172,9 @@ public final class StartupTrace {
             item.detail = detail;
             if (!"running".equals(normStatus)) {
                 item.durationMs = 0L;
+            }
+            if ("fail".equals(normStatus) && !cleanedMessage.isEmpty()) {
+                attachStepIssue(item, cleanedMessage);
             }
             steps.put(cleanId, item);
             revision++;
@@ -196,6 +200,11 @@ public final class StartupTrace {
                 if (item.durationMs < 0L) {
                     item.durationMs = Math.max(0L, rel - item.startMs);
                 }
+                changed = true;
+            }
+        }
+        if ("fail".equals(normStatus) && !cleanedMessage.isEmpty() && (!"plugins".equals(cleanId) || item.issues.isEmpty())) {
+            if (attachStepIssue(item, cleanedMessage)) {
                 changed = true;
             }
         }
@@ -314,6 +323,22 @@ public final class StartupTrace {
         revision++;
     }
 
+    private static boolean attachStepIssue(MutableStep step, String rawReason) {
+        String reason = rawReason.replace('\r', ' ').replace('\n', ' ').trim();
+        if (reason.isEmpty()) return false;
+        if (reason.length() > 1200) reason = reason.substring(0, 1200) + "…";
+        for (IssueItem existing : step.issues) {
+            if (existing.plugin.isEmpty() && existing.detail.equals(reason)) {
+                return false;
+            }
+        }
+        if (step.issues.size() >= MAX_STEP_ISSUES) {
+            step.issues.remove(0);
+        }
+        step.issues.add(new IssueItem("", "err", reason));
+        return true;
+    }
+
     private static boolean isTerminalReadyStage(String name) {
         return "服务已就绪，等待进入网页".equals(name)
                 || "网页已就绪".equals(name);
@@ -345,8 +370,8 @@ public final class StartupTrace {
 
     private static String formatDetail(String id, String status, String message) {
         if (message.isEmpty()) return "";
-        if ("plugins".equals(id) && "fail".equals(status)) {
-            // Detailed plugin issues expand directly below this row.
+        if ("fail".equals(status)) {
+            // Full failure details expand inside the collapsible issue box below this row.
             return "";
         }
         String detail = message.replace('\r', ' ').replace('\n', ' ').trim();

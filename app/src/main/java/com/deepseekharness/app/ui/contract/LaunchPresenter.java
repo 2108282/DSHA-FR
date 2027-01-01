@@ -219,7 +219,9 @@ public class LaunchPresenter implements LaunchActions {
 
         int issueStepCount = 0;
         for (StartupTrace.StepItem step : trace.steps) {
-            if ("fail".equals(step.status) || step.hasErrorIssue()) {
+            if (!step.issues.isEmpty()) {
+                issueStepCount += step.issues.size();
+            } else if ("fail".equals(step.status)) {
                 issueStepCount++;
             }
         }
