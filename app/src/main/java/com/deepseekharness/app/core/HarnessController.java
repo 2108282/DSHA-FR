@@ -47,6 +47,7 @@ public class HarnessController {
         return t;
     });
     private static Future<?> stopTask;
+    private static Process activeStartProcess;
 
     /**
      * 当前 dsh 进程打印的 BrowserAuth 鉴权链接（内存态，不落盘）。
@@ -504,6 +505,7 @@ public class HarnessController {
 
     private void startWeb(long generation, Consumer<String> onStatus) {
         boolean draining = false;
+        Process startedProc = null;
         try {
             if (!lifecycle.isCurrent(generation)) return;
             startupDiagnostics.begin(generation);
@@ -576,8 +578,15 @@ public class HarnessController {
             String startCmd = "/data/adb/dsha/scripts/start.sh " + config.getPortInt()
                     + (tasksetVal.isEmpty() ? "" : " " + com.deepseekharness.app.util.ShellQuote.arg(tasksetVal));
             Process p = Runtime.getRuntime().exec(new String[]{
-                    "su", "-mm", "-c", startCmd
+                    "su", "-mm", "-c", "exec " + startCmd
             });
+            startedProc = p;
+            synchronized (lifecycle) {
+                if (!lifecycle.isCurrent(generation)) {
+                    return;
+                }
+                activeStartProcess = p;
+            }
             startupDiagnostics.stage(generation, "等待鉴权链接");
             Thread drainer = new Thread(() -> drainWebOutput(p, generation, onStatus), "dsh-drain");
             drainer.setDaemon(true);
@@ -600,7 +609,17 @@ public class HarnessController {
             lifecycle.finishStart(generation);
             reportStatus(generation, onStatus, "启动失败：" + e.getMessage());
         } finally {
-            if (!draining) lifecycle.finishStart(generation);
+            if (!draining) {
+                if (startedProc != null) {
+                    synchronized (lifecycle) {
+                        if (activeStartProcess == startedProc) {
+                            activeStartProcess = null;
+                        }
+                    }
+                    destroyStartProcessAsync(startedProc);
+                }
+                lifecycle.finishStart(generation);
+            }
         }
     }
 
@@ -645,6 +664,9 @@ public class HarnessController {
         } catch (Exception ignored) {
         } finally {
             synchronized (lifecycle) {
+                if (activeStartProcess == p) {
+                    activeStartProcess = null;
+                }
                 if (lifecycle.isCurrent(generation)) {
                     String lines = safeLog.finish();
                     appendHostLog(lines);
@@ -825,9 +847,14 @@ public class HarnessController {
             if (lifecycle.isStopping()) return stopTask;
             long previous = lifecycle.generation();
             long generation = lifecycle.beginStop();
+            Process pendingStart = activeStartProcess;
+            activeStartProcess = null;
             webAuthUrl = "";
             lastKnownWebRunning = false;
             lastStatusCheckMs = 0L;
+            if (pendingStart != null) {
+                destroyStartProcessAsync(pendingStart);
+            }
             notifyStatusChanged();
             // 宿主直接写小标记，不等可能仍在解压/注册插件的串行任务。
             try {
@@ -856,6 +883,22 @@ public class HarnessController {
             });
             return stopTask;
         }
+    }
+
+    /** 异步终止仍在运行的 start.sh 宿主进程，避免在主线程或 lifecycle 锁内阻塞。 */
+    private static void destroyStartProcessAsync(Process proc) {
+        Thread killer = new Thread(() -> {
+            try {
+                proc.destroy();
+                if (!proc.waitFor(150, TimeUnit.MILLISECONDS)) {
+                    proc.destroyForcibly();
+                }
+            } catch (Throwable ignored) {
+                try { proc.destroyForcibly(); } catch (Throwable ignored2) {}
+            }
+        }, "dsh-cancel-start");
+        killer.setDaemon(true);
+        killer.start();
     }
 
     private File stopSentinel() {
