@@ -1055,8 +1055,8 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
                         "    style.id = 'pure-layout-style';\n" +
                         "    (document.head || document.documentElement).appendChild(style);\n" +
                         "  }\n" +
-                        "  style.textContent = \"div[class*='_scrollBody'] { margin-bottom: var(--dsh-composer-height, 148px) !important; overflow-y: auto !important; overflow-x: hidden !important; } \" +\n" +
-                        "                      \"div[class*='_composerSeat'] { position: absolute !important; bottom: 0 !important; left: 0 !important; right: 0 !important; z-index: 10 !important; } \" +\n" +
+                        "  style.textContent = \"div[class*='_scrollBody'] { overflow-y: auto !important; overflow-x: hidden !important; } \" +\n" +
+                        "                      \"div[class*='_composerSeat'] { z-index: 10 !important; } \" +\n" +
                         "                      \"[data-sidebar-right-panel]:not([data-sidebar-right-open]) { visibility: hidden !important; } \" +\n" +
                         "                      \"[data-sidebar-right-panel][data-sidebar-right-open] { visibility: visible !important; }\";\n" +
                         "})();";
