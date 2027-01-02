@@ -9,8 +9,8 @@ const TOOL_LABELS = [
   [/^(?:web_search|fetch|web|http|url)/i, '正在联网查资料'],
   [/^schedule/i, '正在管理日程'],
   [/^team_task/i, '正在团队任务'],
-  [/^(?:spawn_teammate|send_message|interrupt_agent|wait_agent|list_agents)/i, '正在团队协作'],
-  [/^(?:task|agent|subagent|dispatch|workflow|ralph)/i, '正在调度子任务'],
+  [/^spawn_teammate/i, '正在创建团队'],
+  [/^(?:send_message|interrupt_agent|wait_agent|list_agents|task|agent|subagent|dispatch|workflow|ralph)/i, '正在处理子任务'],
   [/^(?:create_worktree|enter_worktree|exit_worktree|working_directory)/i, '正在切换工作区'],
   [/^job/i, '正在管理作业'],
   [/^present/i, '正在交付文件'],
@@ -22,7 +22,7 @@ const TOOL_LABELS = [
   [/^(?:write|create.*file|edit|patch|apply)/i, '正在修改文件'],
   [/^(?:read|cat|view|open.*file)/i, '正在读取文件'],
   [/^(?:glob|grep|find|search)/i, '正在搜索文件'],
-  [/^(?:bash|shell|command|exec|terminal|shizuku)/i, '正在执行命令'],
+  [/^(?:bash|shell|command|exec|terminal|shizuku)/i, '正在运行命令'],
 ]
 
 // 悬浮条默认只用动作标签；通知插件可另行筛选详情。提问单独取可见题干。

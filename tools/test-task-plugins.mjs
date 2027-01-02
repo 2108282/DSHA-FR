@@ -257,7 +257,7 @@ test('PTC 包装器收尾不覆盖短子调用；命令只显示命令和安全�
   s.event('tool/ptc-dispatch-start', { parentCallId: 'r', subCallId: 'b', name: 'bash', arguments: {command: 'git status -- SECRET'} })
   s.event('tool/ptc-dispatch', { subCallId: 'b' }); s.event('tool/result', { callId: 'r' })
   await h.tick(1900)
-  assert.equal(h.by('task/running').at(-1).text, '正在执行命令: git status')
+  assert.equal(h.by('task/running').at(-1).text, '正在运行命令: git status')
   assert.doesNotMatch(JSON.stringify(h.sent), /SECRET/)
 })
 
@@ -276,10 +276,16 @@ test('通知详情按工具白名单选取；不展示口令、脚本、手机�
     ['skill', {name:'dsh-doc'}, '正在加载技能: dsh-doc'],
     ['read', {file_path:'/root/.env'}, '正在读取文件'],
     ['edit', {file_path:'api_token_SECRET', old_string:'SECRET'}, '正在修改文件'],
-    ['bash', {command:'curl -H "' + 'Auth' + 'orization' + ': ' + 'Bea' + 'rer' + ' SECRET"'}, '正在执行命令: curl'],
+    ['bash', {command:'curl -H "' + 'Auth' + 'orization' + ': ' + 'Bea' + 'rer' + ' SECRET"'}, '正在运行命令: curl'],
     ['web_search', {queries:['密码 SECRET']}, '正在联网查资料'],
     ['mcp__phone__type', {text:'SECRET'}, '正在执行屏幕操作'],
     ['write', '{bad SECRET', '正在修改文件'],
+    ['spawn_teammate', {name:'helper'}, '正在创建团队'],
+    ['send_message', {agent:'helper', message:'hi'}, '正在处理子任务'],
+    ['interrupt_agent', {agent:'helper'}, '正在处理子任务'],
+    ['wait_agent', {timeout_ms:10000}, '正在处理子任务'],
+    ['list_agents', {}, '正在处理子任务'],
+    ['subagent', {description:'check', prompt:'SECRET'}, '正在处理子任务'],
   ]) {
     const callId = `${name}-${++seq}`
     s.event('tool/call', { name, callId, arguments: args })
@@ -318,7 +324,7 @@ test('提问结束后恢复原运行卡，不让旧提问阻塞后续工具通�
   assert.equal(h.by('task/running').length, 2)
   assert.equal(h.by('task/running')[1].text, h.by('task/running')[0].text)
   s.event('tool/call', { name: 'bash', callId: 'b' }); await h.tick(2100)
-  assert.equal(h.by('task/running').at(-1).text, '正在执行命令')
+  assert.equal(h.by('task/running').at(-1).text, '正在运行命令')
 })
 
 test('PTC 多层并行只计叶子，工具参数、代码、图片和返回体不外发', async t => {

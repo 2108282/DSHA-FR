@@ -307,7 +307,7 @@ export function apply(ctx) {
           clearTimeout(parent.completionTimer)
           parent.completionTimer = null
         }
-        show(s, 'running', '智能体正在调度子任务执行...')
+        show(s, 'running', '智能体正在处理子任务...')
       } else show(s, 'running', '智能体正在分析并执行任务...', true)
       return
     }
