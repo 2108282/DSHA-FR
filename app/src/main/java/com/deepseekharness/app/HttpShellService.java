@@ -116,10 +116,13 @@ public final class HttpShellService {
         final CommandApprovalQueue.Request request;
         final long epoch;
         final boolean core;
+        final ApprovalTouchGuard touchGuard;
         ActiveApproval(CommandApprovalQueue.Request request, long epoch, boolean core) {
             this.request = request;
             this.epoch = epoch;
             this.core = core;
+            // The legacy Web/core permission surface is outside native command approval policy.
+            this.touchGuard = core ? null : new ApprovalTouchGuard(android.os.SystemClock::uptimeMillis);
         }
     }
     /** 当前挂起的弹窗：setCancelable(false) 后它自己关不掉，确认完必须主动 dismiss */
@@ -1968,9 +1971,11 @@ public final class HttpShellService {
                 } else {
                     boolean shown = DangerConfirmOverlay.show(ctx, safeDisplay(next.command), next.source,
                             epoch, CONFIRM_TIMEOUT_S, next.category,
+                            activeApproval.touchGuard,
                             this::resolveConfirm);
                     if (!shown) {
                         showConfirmNotification(next, epoch);
+                        activeApproval.touchGuard.presented();
                         if (!notificationsEnabled()) {
                             android.util.Log.w("DSHA", "确认浮层和通知均不可用，当前请求将在确认时限后过期");
                         }
@@ -2030,6 +2035,9 @@ public final class HttpShellService {
         synchronized (approvalState) {
             ActiveApproval visible = activeApproval;
             if (decision == null || visible == null || visible.epoch != epoch || coreDecisionWriting) return false;
+            // Enforce the same delay for every native allow entry point, not just the card buttons.
+            // Do not claim the request when a premature click is ignored; DENY remains immediate.
+            if (!visible.core && decision != ShellDecision.DENY && !visible.touchGuard.canApprove()) return false;
             if (visible.core
                     && decision != ShellDecision.ALLOW_ONCE && decision != ShellDecision.DENY) return false;
             if (decision == ShellDecision.ALLOW_CONVERSATION && !visible.request.source.hasConversation()) return false;
@@ -2924,12 +2932,10 @@ public final class HttpShellService {
         // 桌面悬浮条同步就地展开审批按钮（与通知栏、抽屉构成完整联动）
         OverlayController.askConfirm(ctx, overlayPrefix, overlayHint, safeDisplay(cmd),
                 () -> {
-                    ConfirmReceiver.triggerVibrate(ctx, 50);
-                    resolveConfirm(true, epoch);
+                    if (resolveConfirm(true, epoch)) ConfirmReceiver.triggerVibrate(ctx, 50);
                 },
                 () -> {
-                    ConfirmReceiver.triggerVibrate(ctx, 50);
-                    resolveConfirm(false, epoch);
+                    if (resolveConfirm(false, epoch)) ConfirmReceiver.triggerVibrate(ctx, 50);
                 });
     }
 

@@ -75,6 +75,14 @@ jobs:
       - name: 验证 WebView 麦克风来源策略
         run: ./gradlew :app:testWebMicrophone --stacktrace
 
+      - name: 验证原生安全审批与防误触
+        run: |
+          set -euo pipefail
+          python3 -B tools/test-approval-touch-guard.py
+          python3 -B tools/test-approval-notifications.py
+          python3 -B tools/test-guard-settings.py
+          bash scripts/test-command-approval-queue.sh
+
       - name: 验证 SSH 信任与备份恢复
         run: |
           python3 tools/test-ssh-trust.py

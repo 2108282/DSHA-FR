@@ -1670,8 +1670,8 @@ public class PureQuickChatSheetActivity extends AppCompatActivity {
             if (svc != null && svc.resolveConfirm(true, currentApprovalEpoch)) {
                 ConfirmReceiver.triggerVibrate(this, 50);
                 if (svc.isCoreApproval(currentApprovalEpoch)) syncApprovalDecision(true);
+                hideApprovalBanner();
             }
-            hideApprovalBanner();
         });
         btnRow.addView(approvalBtnAllow);
 

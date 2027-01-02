@@ -393,11 +393,11 @@ public final class OverlayController {
                 if (hideTask != null) mainHandler().removeCallbacks(hideTask);   // 等用户，不淡出
 
                 confirmRow.findViewById(R.id.overlay_confirm_allow).setOnClickListener(v -> {
-                    finishConfirm(ctx);
+                    // The service closes all surfaces only after accepting a decision.
+                    // A premature allow must leave the waiting controls available.
                     if (onAllow != null) onAllow.run();
                 });
                 confirmRow.findViewById(R.id.overlay_confirm_deny).setOnClickListener(v -> {
-                    finishConfirm(ctx);
                     if (onDeny != null) onDeny.run();
                 });
             } catch (Throwable e) {

@@ -112,7 +112,7 @@ class SourceProbe {
             (tmp / 'HttpShellService.java').write_text(harness)
             for name, source in JVM_STUBS.items():
                 (tmp / name).write_text(source)
-            real_sources = [JAVA / name for name in ('ApprovalRequestGate.java',
+            real_sources = [JAVA / name for name in ('ApprovalRequestGate.java', 'ApprovalTouchGuard.java',
                 'CommandApprovalQueue.java', 'CommandApprovalSource.java', 'HostAction.java', 'HostDiagnostics.java', 'DangerShellGuard.java', 'util/Query.java')]
             subprocess.run(['javac', '--release', '17', '-d', str(tmp), *map(str, real_sources),
                             *map(str, tmp.glob('*.java'))], check=True, timeout=30)
@@ -275,7 +275,11 @@ JVM_STUBS = {
     'Looper.java': '''package android.os;
 public class Looper { public static Looper getMainLooper() { return new Looper(); } }''',
     'SystemClock.java': '''package android.os;
-public class SystemClock { public static long now; public static long elapsedRealtime() { return now; } }''',
+public class SystemClock {
+ public static long now;
+ public static long elapsedRealtime() { return now; }
+ public static long uptimeMillis() { return now; }
+}''',
     'Log.java': '''package android.util;
 public class Log { public static int w(String tag, String message) {
  throw new AssertionError("Unexpected production warning: " + message); } }''',
@@ -364,13 +368,18 @@ public final class HttpShellService {
 
  static class OverlayController { static void dismissConfirm(Context ctx) { ui(); } }
  interface Listener { void decide(ShellDecision decision, long epoch); }
- static class DangerConfirmOverlay {
-   static int shows, dismissals;
-   static boolean available = true;
-   static boolean show(Context c, String command, CommandApprovalSource source,
-                       long epoch, long timeout, CommandApprovalQueue.Category category, Listener listener) { ui(); shows++; lastOverlayTimeout = timeout; return available; }
-   static void dismiss(long epoch) { ui(); dismissals++; }
- }
+  static class DangerConfirmOverlay {
+    static int shows, dismissals;
+    static boolean available = true, drawImmediately = true;
+    static boolean show(Context c, String command, CommandApprovalSource source,
+                        long epoch, long timeout, CommandApprovalQueue.Category category,
+                        ApprovalTouchGuard touchGuard, Listener listener) {
+      ui(); shows++; lastOverlayTimeout = timeout;
+      if (available && drawImmediately) touchGuard.presented(); // Simulated first drawn frame only.
+      return available;
+    }
+    static void dismiss(long epoch) { ui(); dismissals++; }
+  }
  static class ConfirmReceiver {
    static int submitted, writes;
    static String value;
@@ -391,8 +400,9 @@ public final class HttpShellService {
  static HttpShellService fresh() {
    check(ConfirmReceiver.pending == null, "Previous test left a core writer running");
    SystemClock.now = 100;
-   DangerConfirmOverlay.shows = DangerConfirmOverlay.dismissals = 0;
-   DangerConfirmOverlay.available = true;
+    DangerConfirmOverlay.shows = DangerConfirmOverlay.dismissals = 0;
+    DangerConfirmOverlay.available = true;
+    DangerConfirmOverlay.drawImmediately = true;
    lastOverlayTimeout = 0;
    ConfirmReceiver.submitted = ConfirmReceiver.writes = 0;
    ConfirmReceiver.value = null;
@@ -417,9 +427,14 @@ public final class HttpShellService {
            (mode.equals("1") || !commandApprovals.isConversationGranted(root)) ? "QUEUED" : "YES");
    return id;
  }
- void pump() { requestApprovalPump(); mainHandler.runOne(); }
- long epoch() { check(activeApproval != null, "No visible approval"); return activeApproval.epoch; }
- String active() { return activeApproval == null ? "" : activeApproval.request.id; }
+  void pump() { requestApprovalPump(); mainHandler.runOne(); }
+  long epoch() { check(activeApproval != null, "No visible approval"); return activeApproval.epoch; }
+  void unlock() {
+    check(activeApproval != null && !activeApproval.core, "Only a visible native request can unlock");
+    SystemClock.now += activeApproval.touchGuard.remainingMs();
+    check(activeApproval.touchGuard.canApprove(), "Request was not presented before unlock");
+  }
+  String active() { return activeApproval == null ? "" : activeApproval.request.id; }
  void state(String id, String root, String session, String value) { result(wire("status", id, root, session, ""), value); }
  static void result(String json, String expected) {
    check(json.contains("\"protocol\":2"), "Wrong protocol: " + json);
@@ -436,9 +451,10 @@ public final class HttpShellService {
      eq(0, DangerConfirmOverlay.shows); // The bridge worker must only schedule UI.
      p.pump(); eq(a, p.active()); long old = p.epoch();
      check(!p.resolveConfirm(choice, old - 1), "Accepted old epoch");
-     check(!p.resolveConfirm(null, old), "Accepted null decision");
-     eq(0, p.grants); eq(0, ConfirmReceiver.submitted);
-     if (choice == ShellDecision.ALLOW_CONVERSATION_FULL) {
+      check(!p.resolveConfirm(null, old), "Accepted null decision");
+      eq(0, p.grants); eq(0, ConfirmReceiver.submitted);
+      if (choice != ShellDecision.DENY) p.unlock();
+      if (choice == ShellDecision.ALLOW_CONVERSATION_FULL) {
        check(!p.resolveConfirm(choice, old), "DANGER_COMMAND must reject ALLOW_CONVERSATION_FULL");
        continue;
      }
@@ -464,7 +480,7 @@ public final class HttpShellService {
    String a = p.submit("rootA", "childA", "2", "first");
    String sibling = p.submit("rootA", "childB", "2", "second");
    String foreign = p.submit("rootB", "childB", "2", "third");
-   p.pump(); long epoch = p.epoch();
+    p.pump(); p.unlock(); long epoch = p.epoch();
    // Polling with another source must not alter the source attached to the head.
    result(p.wire("status", a, "rootB", "childB", ""), "FORBIDDEN");
    check(p.resolveConfirm(ShellDecision.ALLOW_CONVERSATION, epoch), "Conversation decision failed");
@@ -476,10 +492,10 @@ public final class HttpShellService {
    p.state(foreign, "rootB", "childB", "SHOWING");
    String forced = p.submit("rootA", "nested", "1", "force");
    p.resolveConfirm(false, p.epoch()); p.pump(); eq(forced, p.active());
-   p.resolveConfirm(true, p.epoch()); p.pump();
+    p.unlock(); p.resolveConfirm(true, p.epoch()); p.pump();
 
    p = fresh(); String unknown = p.submit("", "", "2", "unknown"); p.pump();
-   long unknownEpoch = p.epoch();
+    p.unlock(); long unknownEpoch = p.epoch();
    check(!p.resolveConfirm(ShellDecision.ALLOW_CONVERSATION, unknownEpoch), "Unknown source granted");
    p.state(unknown, "", "", "SHOWING");
    check(p.resolveConfirm(true, unknownEpoch), "Invalid conversation consumed claim");
@@ -490,7 +506,7 @@ public final class HttpShellService {
    HttpShellService p = fresh();
    String first = p.submit("rootA", "a", "2", "first");
    String other = p.submit("rootB", "b", "2", "other");
-   p.pump(); check(p.resolveConfirm(ShellDecision.ALLOW_10MIN, p.epoch()), "Global decision failed");
+    p.pump(); p.unlock(); check(p.resolveConfirm(ShellDecision.ALLOW_10MIN, p.epoch()), "Global decision failed");
    eq(1, p.grants); eq(600000L, p.grantedDuration);
    p.pump(); p.state(other, "rootB", "b", "YES"); eq("", p.active());
    String safe = p.submit("rootC", "c", "2", "guarded while leased");
@@ -531,7 +547,7 @@ public final class HttpShellService {
    result(p.wire("cancel", item, "root", "other", ""), "FORBIDDEN");
    p.state(item, "root", "child", "QUEUED");
    eq(0, DangerConfirmOverlay.shows);
-   p.pump(); eq(item, p.active());
+    p.pump(); p.unlock(); eq(item, p.active());
    result(p.wire("cancel", item, "root", "child", ""), "CANCELLED");
    check(!p.resolveConfirm(ShellDecision.ALLOW_ONCE, p.epoch()), "Cancelled request accepted");
    p.pump(); eq("", p.active());
@@ -606,7 +622,7 @@ public final class HttpShellService {
     HttpShellService p = fresh();
     String a = p.submit("rootA", "child", "2", "first");
     String b = p.submit("rootB", "child", "2", "second");
-    p.pump(); long current = p.epoch();
+     p.pump(); p.unlock(); long current = p.epoch();
     eq("OK", p.appTaskCancel("/app/task/cancel?root_session_id=rootB&session_id=child"));
     p.state(a, "rootA", "child", "SHOWING");
     p.state(b, "rootB", "child", "CANCELLED");
@@ -632,6 +648,162 @@ public final class HttpShellService {
     p.state(id, "rootA", "child", "CONFIRM_TIMEOUT");
   }
 
+  static String nativeExtra(CommandApprovalQueue.Category category) {
+    String extra = "&category=" + category.name().toLowerCase(java.util.Locale.ROOT) + "&force=2";
+    if (category == CommandApprovalQueue.Category.HOST_EXEC) {
+      return extra + "&execution_protocol=1&host_payload=" + encode("[\"getprop\",\"ro.product.model\"]");
+    }
+    if (category == CommandApprovalQueue.Category.STORAGE_MOUNT) return extra + "&execution_protocol=1&cmd=read";
+    return extra + "&cmd=review";
+  }
+  String submitNative(CommandApprovalQueue.Category category) {
+    String request = id();
+    result(wire("submit", request, "root", "child", nativeExtra(category)), "QUEUED");
+    return request;
+  }
+  void nativeState(String request, CommandApprovalQueue.Category category, String expected) {
+    result(wire("status", request, "root", "child",
+        "&category=" + category.name().toLowerCase(java.util.Locale.ROOT)), expected);
+  }
+  static ShellDecision[] nativeAllows(CommandApprovalQueue.Category category) {
+    return category == CommandApprovalQueue.Category.DANGER_COMMAND
+        ? new ShellDecision[]{ShellDecision.ALLOW_ONCE, ShellDecision.ALLOW_CONVERSATION, ShellDecision.ALLOW_10MIN}
+        : new ShellDecision[]{ShellDecision.ALLOW_ONCE, ShellDecision.ALLOW_CONVERSATION, ShellDecision.ALLOW_CONVERSATION_FULL};
+  }
+  void rejectAllNativeAllows(long epoch, CommandApprovalQueue.Category category) {
+    for (ShellDecision decision : nativeAllows(category)) {
+      check(!resolveConfirm(decision, epoch), "Premature allow accepted: " + category + "/" + decision);
+    }
+    eq(epoch, epoch());
+    eq(0, grants); eq(0, ConfirmReceiver.submitted);
+  }
+
+  static void allNativeAllowChoicesRespectDelay() {
+    for (CommandApprovalQueue.Category category : CommandApprovalQueue.Category.values()) {
+      for (boolean fallback : new boolean[]{false, true}) {
+        for (ShellDecision decision : nativeAllows(category)) {
+          HttpShellService p = fresh();
+          DangerConfirmOverlay.available = !fallback;
+          String request = p.submitNative(category);
+          p.pump(); long epoch = p.epoch();
+          eq(fallback ? 1 : 0, p.notificationDisplays);
+          eq(1000L, p.activeApproval.touchGuard.remainingMs());
+          check(!p.resolveConfirm(decision, epoch), "Allow accepted at 0ms: " + decision);
+          p.nativeState(request, category, "SHOWING");
+          eq(epoch, p.epoch()); eq(0, p.grants); eq(0, ConfirmReceiver.submitted);
+          SystemClock.now += 999L;
+          check(!p.resolveConfirm(decision, epoch), "Allow accepted at 999ms: " + decision);
+          p.nativeState(request, category, "SHOWING");
+          eq(epoch, p.epoch()); eq(0, p.grants); eq(0, ConfirmReceiver.submitted);
+          SystemClock.now += 1L;
+          check(p.resolveConfirm(decision, epoch), "Early click consumed claim or 1000ms rejected: " + decision);
+          check(!p.resolveConfirm(decision, epoch), "Duplicate native decision accepted");
+          p.nativeState(request, category, "YES");
+          eq(decision == ShellDecision.ALLOW_10MIN ? 1 : 0, p.grants);
+          eq(0, ConfirmReceiver.submitted); eq(0, ConfirmReceiver.writes);
+          p.pump(); eq("", p.active());
+        }
+      }
+    }
+  }
+
+  static void nativeDenyNeedsNoPresentationOrDelay() {
+    for (CommandApprovalQueue.Category category : CommandApprovalQueue.Category.values()) {
+      for (boolean fallback : new boolean[]{false, true}) {
+        HttpShellService p = fresh();
+        DangerConfirmOverlay.available = !fallback;
+        DangerConfirmOverlay.drawImmediately = false;
+        String request = p.submitNative(category);
+        p.pump(); long epoch = p.epoch(), now = SystemClock.now;
+        check(!p.activeApproval.touchGuard.canApprove(), "Fresh native request unexpectedly unlocked");
+        check(p.resolveConfirm(ShellDecision.DENY, epoch), "DENY waited for first draw or delay");
+        eq(now, SystemClock.now);
+        p.nativeState(request, category, "NO");
+        eq(0, p.grants); eq(0, ConfirmReceiver.submitted);
+        p.pump(); eq("", p.active());
+      }
+    }
+  }
+
+  static void delayedFirstDrawAndReopenRestartProtection() {
+    for (CommandApprovalQueue.Category category : CommandApprovalQueue.Category.values()) {
+      HttpShellService p = fresh();
+      DangerConfirmOverlay.drawImmediately = false;
+      String request = p.submitNative(category);
+      p.pump(); long epoch = p.epoch();
+      ApprovalTouchGuard guard = p.activeApproval.touchGuard;
+      SystemClock.now += 5000L; // Showing/queuing is not the same as a drawn card.
+      p.rejectAllNativeAllows(epoch, category);
+      guard.presented();
+      SystemClock.now += 999L;
+      p.rejectAllNativeAllows(epoch, category);
+      SystemClock.now += 1L;
+      check(guard.canApprove(), "First drawn presentation failed to unlock");
+      long oldDown = SystemClock.now;
+      guard.hide();
+      SystemClock.now += 5000L;
+      p.rejectAllNativeAllows(epoch, category);
+      guard.presented();
+      SystemClock.now += 999L;
+      p.rejectAllNativeAllows(epoch, category);
+      SystemClock.now += 1L;
+      check(!guard.canApproveTouch(oldDown), "Old presentation touch became valid after reopening");
+      check(p.resolveConfirm(ShellDecision.ALLOW_ONCE, epoch), "Reopened request failed at new 1000ms boundary");
+      p.nativeState(request, category, "YES");
+      p.pump(); eq("", p.active());
+    }
+  }
+
+  static void nativeDelayIsRequestScopedAndCannotResurrectTerminalRequests() {
+    for (CommandApprovalQueue.Category category : CommandApprovalQueue.Category.values()) {
+      HttpShellService p = fresh();
+      String first = p.submitNative(category), second = p.submitNative(category);
+      p.pump(); long firstEpoch = p.epoch();
+      ApprovalTouchGuard firstGuard = p.activeApproval.touchGuard;
+      p.unlock();
+      check(p.resolveConfirm(ShellDecision.ALLOW_ONCE, firstEpoch), "First request failed");
+      p.pump(); eq(second, p.active()); long secondEpoch = p.epoch();
+      check(firstGuard != p.activeApproval.touchGuard, "Requests share the same delay state");
+      check(!p.resolveConfirm(ShellDecision.ALLOW_ONCE, firstEpoch), "Old epoch decided new request");
+      p.rejectAllNativeAllows(secondEpoch, category);
+      SystemClock.now += 999L;
+      p.rejectAllNativeAllows(secondEpoch, category);
+      SystemClock.now += 1L;
+      check(p.resolveConfirm(ShellDecision.ALLOW_ONCE, secondEpoch), "New request did not unlock independently");
+      p.nativeState(first, category, "YES"); p.nativeState(second, category, "YES");
+      p.pump();
+
+      p = fresh(); String cancelled = p.submitNative(category); p.pump();
+      long cancelledEpoch = p.epoch(); p.unlock();
+      result(p.wire("cancel", cancelled, "root", "child",
+          "&category=" + category.name().toLowerCase(java.util.Locale.ROOT)), "CANCELLED");
+      check(!p.resolveConfirm(ShellDecision.ALLOW_ONCE, cancelledEpoch), "Unlocked cancelled request was approved");
+      p.nativeState(cancelled, category, "CANCELLED"); p.pump(); eq("", p.active());
+
+      p = fresh(); String expired = p.submitNative(category); p.pump();
+      long expiredEpoch = p.epoch(), shownAt = SystemClock.now; p.unlock();
+      SystemClock.now = shownAt + CONFIRM_TIMEOUT_S * 1000L;
+      check(!p.resolveConfirm(ShellDecision.ALLOW_ONCE, expiredEpoch), "Unlocked expired request was approved");
+      p.nativeState(expired, category, "CONFIRM_TIMEOUT"); p.pump(); eq("", p.active());
+      eq(0, p.grants); eq(0, ConfirmReceiver.submitted);
+    }
+  }
+
+  static void coreDecisionsRemainImmediate() {
+    for (boolean allow : new boolean[]{false, true}) {
+      HttpShellService p = fresh();
+      DangerConfirmOverlay.drawImmediately = false;
+      eq("OK", p.enqueueCoreApproval("Core", "permission"));
+      String request = p.coreApprovalId;
+      p.pump(); long now = SystemClock.now;
+      check(p.activeApproval.core && p.activeApproval.touchGuard == null, "Core received a native delay guard");
+      check(p.resolveConfirm(allow, p.epoch()), "Core once/deny incorrectly delayed");
+      eq(now, SystemClock.now); eq(0, DangerConfirmOverlay.shows); eq(1, ConfirmReceiver.submitted);
+      p.state(request, "", "", allow ? "YES" : "NO");
+      ConfirmReceiver.finish(); p.pump(); eq("", p.active());
+    }
+  }
+
   static String encode(String json) {
     return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
   }
@@ -651,14 +823,14 @@ public final class HttpShellService {
     p.restricted = false;
     result(p.wire("submit", item, "root", "child", read), "FORBIDDEN");
     result(p.wire("submit", item, "root", "child", legacy), "QUEUED");
-    p.pump(); check(!p.resolveConfirm(ShellDecision.ALLOW_10MIN, p.epoch()), "host_exec must reject 10-min global lease");
+     p.pump(); p.unlock(); check(!p.resolveConfirm(ShellDecision.ALLOW_10MIN, p.epoch()), "host_exec must reject 10-min global lease");
     check(p.resolveConfirm(ShellDecision.ALLOW_ONCE, p.epoch()), "legacy approval");
     result(p.appDiagnosticExecute(ref), "FORBIDDEN");
     p.restricted = true;
     result(p.appDiagnosticExecute(ref), "FORBIDDEN");
     eq(0, p.diagnostics);
     result(p.wire("submit", id(), "root", "child", read), "QUEUED");
-    p.pump(); check(p.resolveConfirm(ShellDecision.ALLOW_CONVERSATION, p.epoch()), "read approval");
+     p.pump(); p.unlock(); check(p.resolveConfirm(ShellDecision.ALLOW_CONVERSATION, p.epoch()), "read approval");
     // Conversation grant granted by earlier host_exec approval applies uniformly.
     for (String json : new String[]{"[\"settings\",\"put\",\"system\",\"screen_brightness\",\"100\"]",
             "[\"am\",\"force-stop\",\"org.example.app\"]", "[\"logcat\",\"-d\",\"-t\",\"10\"]",
@@ -696,7 +868,7 @@ public final class HttpShellService {
     }
     result(p.wire("submit", id, "root", "child", host + payload + "&cmd=spoof"), "QUEUED");
     result(p.appDiagnosticExecute(ref), "FORBIDDEN");
-    p.pump(); eq("getprop ro.product.model", p.activeApproval.request.command);
+     p.pump(); p.unlock(); eq("getprop ro.product.model", p.activeApproval.request.command);
     check(p.resolveConfirm(true, p.epoch()), "allow once");
     result(p.wire("status", id, "root", "child", storage), "FORBIDDEN");
     result(p.appDiagnosticExecute(ref + payload), "FORBIDDEN");
@@ -710,8 +882,9 @@ public final class HttpShellService {
       id = id();
       ref = "?request_id=" + id + "&root_session_id=root&session_id=child" + storage;
       result(p.wire("submit", id, "root", "child", storage + "&cmd=" + enc("读取 Download/feedlist.csv")), "QUEUED");
-      p.pump(); check(p.activeApproval.request.command.contains("整个容器临时可见"), "visibility");
-      check(p.resolveConfirm(true, p.epoch()), "mount approval");
+       p.pump(); check(p.activeApproval.request.command.contains("整个容器临时可见"), "visibility");
+       p.unlock();
+       check(p.resolveConfirm(true, p.epoch()), "mount approval");
       p.storageError = error;
       p.appStorageExecute(ref);
       check(p.appStorageExecute(ref).startsWith("[FORBIDDEN"), "repeated mount");
@@ -721,7 +894,7 @@ public final class HttpShellService {
     id = id();
     ref = "?request_id=" + id + "&root_session_id=root&session_id=child" + storage;
     result(p.wire("submit", id, "root", "child", storage), "QUEUED");
-    p.pump(); check(p.resolveConfirm(true, p.epoch()), "mount approval");
+     p.pump(); p.unlock(); check(p.resolveConfirm(true, p.epoch()), "mount approval");
     p.lostReceipt = true;
     p.appStorageExecute(ref);
     check(p.wire("status", id, "root", "child", storage).contains("UNKNOWN"), "missing receipt");
@@ -739,8 +912,13 @@ public final class HttpShellService {
     coreWriterSerializesQueue();
     gateConcurrencyAndStaleWriters();
      taskCancellationOwnership();
-    confirmDisplayTimeoutIs300Seconds();
-   System.out.println("Production approval service integration passed: " + checks + " assertions");
+     confirmDisplayTimeoutIs300Seconds();
+    allNativeAllowChoicesRespectDelay();
+    nativeDenyNeedsNoPresentationOrDelay();
+    delayedFirstDrawAndReopenRestartProtection();
+    nativeDelayIsRequestScopedAndCannotResurrectTerminalRequests();
+    coreDecisionsRemainImmediate();
+    System.out.println("Production approval service integration passed: " + checks + " assertions");
  }
 }
 '''

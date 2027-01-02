@@ -3,8 +3,11 @@ package com.deepseekharness.app
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -17,6 +20,7 @@ import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -54,7 +58,7 @@ fun interface OnDecisionListener {
  * - 样式与色彩 100% 对齐快捷对话（QuickChat 抽屉）调色板与审批横幅；
  * - 严格按照快捷对话的三大色彩模式：
  *   1. 深色模式（反色开启）：坚决不使用莫奈杂色，维持科技蓝灰黑高对比纯正深色底（#10141B）；
- *   2. 正常浅色模式（莫奈关闭）：经典冷瓷白（#F5F8FC）配深黑墨字与琥珀焦糖告警标题；
+ *   2. 正常浅色模式（莫奈关闭）：经典冷瓷白（#F5F8FC）配深黑墨字与中性告警标题；
  *   3. 浅色莫奈模式（莫奈开启）：调用 MonetThemeHelper 提取壁纸主色与容器底色，主按钮与背景平滑动态演色；
  * - 优先使用无障碍顶层窗口（TYPE_ACCESSIBILITY_OVERLAY）；
  * - 若无障碍未开启，自动使用 Root 特权（TYPE_APPLICATION_OVERLAY）两段式兜底挂载；
@@ -73,6 +77,8 @@ object DangerConfirmOverlay {
     private var activeWindowManager: WindowManager? = null
     @Volatile
     private var countdownRunnable: Runnable? = null
+    @Volatile
+    private var protectionRunnable: Runnable? = null
     @Volatile
     private var currentEpoch: Long = -1L
     private val isDismissing = AtomicBoolean(false)
@@ -113,6 +119,21 @@ object DangerConfirmOverlay {
         category: CommandApprovalQueue.Category,
         onDecision: OnDecisionListener
     ): Boolean {
+        return show(context, cmd, source, epoch, timeoutSeconds, category,
+            ApprovalTouchGuard(SystemClock::uptimeMillis), onDecision)
+    }
+
+    @JvmStatic
+    fun show(
+        context: Context,
+        cmd: String,
+        source: CommandApprovalSource,
+        epoch: Long,
+        timeoutSeconds: Long,
+        category: CommandApprovalQueue.Category,
+        touchGuard: ApprovalTouchGuard,
+        onDecision: OnDecisionListener
+    ): Boolean {
         val request = Any()
         synchronized(stateLock) {
             dismissLocked()
@@ -126,7 +147,7 @@ object DangerConfirmOverlay {
         val task = Runnable {
             try {
                 if (isCurrentRequest(request)) {
-                    success.set(showInternal(appContext, cmd, source, epoch, timeoutSeconds, category, request, onDecision))
+                    success.set(showInternal(appContext, cmd, source, epoch, timeoutSeconds, category, request, touchGuard, onDecision))
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "showInternal uncaught error", t)
@@ -167,6 +188,7 @@ object DangerConfirmOverlay {
         timeoutSeconds: Long,
         category: CommandApprovalQueue.Category,
         request: Any,
+        touchGuard: ApprovalTouchGuard,
         onDecision: OnDecisionListener
     ): Boolean {
         // 1. 获取 WindowManager 与 WindowType（优先无障碍，Root 形式兜底）
@@ -216,8 +238,8 @@ object DangerConfirmOverlay {
         val textSecondaryColor = palette.textSecondaryColor
         val lineColor = palette.lineColor
 
-        // 快捷对话审批横幅 1:1 对应的颜色定义
-        val titleColor = if (isDarkMode) Color.parseColor("#FBBF24") else Color.parseColor("#B45309")
+        // 标题与防误触倒计时跟随主题中性色，不额外使用黄色告警色。
+        val titleColor = textColor
         val cmdBoxBg = if (isDarkMode) Color.parseColor("#181D26") else Color.parseColor("#F0F4F9")
 
         // 统一全套半透明毛玻璃胶囊质感（绿、中性、红三色对齐）
@@ -284,7 +306,7 @@ object DangerConfirmOverlay {
             filterTouchesWhenObscured = true
         }
 
-        // --- 标题栏（琥珀金告警色与倒计时） ---
+        // --- 标题栏（中性色、防误触圆环与确认超时倒计时） ---
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -300,8 +322,17 @@ object DangerConfirmOverlay {
             textSize = 15f
             setTextColor(titleColor)
             typeface = Typeface.DEFAULT_BOLD
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
         }
         header.addView(titleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        // 固定占位；解锁后 INVISIBLE，收起按钮与标题不会跳动。
+        val protectionView = AuthorizationCountdownView(context, textColor)
+        header.addView(protectionView, LinearLayout.LayoutParams(dp(context, 28), dp(context, 28)).apply {
+            marginStart = dp(context, 8)
+            marginEnd = dp(context, 8)
+        })
 
         val collapseBtn = TextView(context).apply {
             text = "收起"
@@ -411,6 +442,7 @@ object DangerConfirmOverlay {
         // 统一决策收束
         fun decide(decision: ShellDecision) {
             synchronized(stateLock) {
+                if (decision != ShellDecision.DENY && !touchGuard.canApprove()) return
                 // A removed card may still have a queued click/ticker; it must not dismiss its successor.
                 if (activeRequest !== request || activeRoot !== root || currentEpoch != epoch ||
                     isDismissing.getAndSet(true)) return
@@ -493,6 +525,49 @@ object DangerConfirmOverlay {
             strokeColor = btnStroke,
             onClick = { decide(ShellDecision.DENY) }
         )
+
+        val authorizationButtons = listOfNotNull(btnAllowOnce, btnConversation, btnFullConversation, btn10Min)
+        val enabledStyles = authorizationButtons.map { it.background to it.currentTextColor }
+        val disabledBackgrounds = authorizationButtons.map {
+            GradientDrawable().apply {
+                cornerRadius = dp(context, 14).toFloat()
+                setColor(tonalBtnBg)
+                setStroke(dp(context, 1), tonalBtnStroke)
+            }
+        }
+        fun updateAuthorizationButtons(enabled: Boolean) {
+            authorizationButtons.forEachIndexed { index, button ->
+                button.isEnabled = enabled
+                button.alpha = if (enabled) 1f else 0.5f
+                button.background = if (enabled) enabledStyles[index].first else disabledBackgrounds[index]
+                button.setTextColor(if (enabled) enabledStyles[index].second else textSecondaryColor)
+            }
+        }
+        authorizationButtons.forEach { button ->
+            var acceptedDown = false
+            button.filterTouchesWhenObscured = true
+            button.setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        acceptedDown = touchGuard.canApproveTouch(event.downTime)
+                        !acceptedDown
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        val accepted = acceptedDown && touchGuard.canApproveTouch(event.downTime)
+                        acceptedDown = false
+                        if (!accepted) button.isPressed = false
+                        !accepted
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        val accepted = acceptedDown
+                        acceptedDown = false
+                        !accepted
+                    }
+                    else -> !acceptedDown
+                }
+            }
+        }
+        updateAuthorizationButtons(false)
 
         val paramsBtn = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(context, 48)).apply {
             bottomMargin = dp(context, 8)
@@ -626,10 +701,53 @@ object DangerConfirmOverlay {
                 currentEpoch = epoch
                 isDismissing.set(false)
 
+                var presentation = 0L
+                fun resetProtection(expanded: Boolean) {
+                    presentation++
+                    val generation = presentation
+                    touchGuard.hide()
+                    protectionRunnable?.let { mainHandler.removeCallbacks(it) }
+                    protectionRunnable = null
+                    protectionView.onFirstDraw = null
+                    protectionView.fraction = 1f
+                    protectionView.visibility = View.VISIBLE
+                    updateAuthorizationButtons(false)
+                    if (!expanded) return
+                    // Begin only after this card's first drawn frame, never while queued/mounting.
+                    protectionView.onFirstDraw = start@{
+                        synchronized(stateLock) {
+                            if (activeRequest !== request || activeRoot !== root || currentEpoch != epoch ||
+                                presentation != generation || !card.isShown || isDismissing.get()) return@start
+                            touchGuard.presented()
+                            val updater = object : Runnable {
+                                override fun run() {
+                                    synchronized(stateLock) {
+                                        if (activeRequest !== request || activeRoot !== root || currentEpoch != epoch ||
+                                            presentation != generation || isDismissing.get()) return
+                                        val remaining = touchGuard.remainingMs()
+                                        protectionView.fraction = remaining.toFloat() / ApprovalTouchGuard.DELAY_MS
+                                        if (remaining == 0L) {
+                                            protectionView.visibility = View.INVISIBLE
+                                            updateAuthorizationButtons(true)
+                                            protectionRunnable = null
+                                        } else {
+                                            mainHandler.postDelayed(this, minOf(16L, remaining))
+                                        }
+                                    }
+                                }
+                            }
+                            protectionRunnable = updater
+                            updater.run()
+                        }
+                    }
+                    protectionView.invalidate()
+                }
+
                 fun setMinimized(minimized: Boolean) {
                     synchronized(stateLock) {
                         if (activeRequest !== request || activeRoot !== root || currentEpoch != epoch || isDismissing.get()) return
                     }
+                    resetProtection(!minimized)
                     card.visibility = if (minimized) View.GONE else View.VISIBLE
                     miniPill.visibility = if (minimized) View.VISIBLE else View.GONE
                     if (minimized) {
@@ -655,6 +773,7 @@ object DangerConfirmOverlay {
                 }
                 collapseBtn.setOnClickListener { setMinimized(true) }
                 miniPill.setOnClickListener { setMinimized(false) }
+                resetProtection(true)
 
                 // 入场微动画
                 root.alpha = 0f
@@ -719,16 +838,21 @@ object DangerConfirmOverlay {
         val root = activeRoot
         val wm = activeWindowManager
         val ticker = countdownRunnable
+        val protection = protectionRunnable
 
         activeRoot = null
         activeWindowManager = null
         countdownRunnable = null
+        protectionRunnable = null
         currentEpoch = -1L
         activeRequest = null
         isDismissing.set(true)
 
         if (ticker != null) {
             mainHandler.removeCallbacks(ticker)
+        }
+        if (protection != null) {
+            mainHandler.removeCallbacks(protection)
         }
 
         if (root != null && wm != null) {
@@ -758,6 +882,44 @@ object DangerConfirmOverlay {
                     "appops set $pkg SYSTEM_ALERT_WINDOW allow 2>/dev/null"
             Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor()
         } catch (_: Throwable) {}
+    }
+
+    /** Canvas uses Android's Skia renderer and the existing theme's neutral text color. */
+    private class AuthorizationCountdownView(context: Context, color: Int) : View(context) {
+        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.STROKE
+            strokeWidth = dp(context, 2).toFloat()
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            textAlign = Paint.Align.CENTER
+            textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 10f, resources.displayMetrics)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        private val arc = RectF()
+        var onFirstDraw: (() -> Unit)? = null
+        var fraction = 1f
+            set(value) { field = value; invalidate() }
+
+        init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            onFirstDraw?.let { start ->
+                onFirstDraw = null
+                post { start() }
+            }
+            val inset = ring.strokeWidth / 2f + dp(context, 1)
+            arc.set(inset, inset, width - inset, height - inset)
+            ring.alpha = 45
+            canvas.drawOval(arc, ring)
+            ring.alpha = 255
+            canvas.drawArc(arc, -90f, 360f * fraction, false, ring)
+            val baseline = height / 2f - (label.ascent() + label.descent()) / 2f
+            canvas.drawText("1s", width / 2f, baseline, label)
+        }
     }
 
     private fun createOptionButton(
