@@ -120,6 +120,23 @@ function formatTool(data, label) {
   return `${label}: ${chars.length > 40 ? '…' + chars.slice(-39).join('') : detail.trim()}`
 }
 
+const GOAL_GRACE_MS = 8000
+
+function armedGoal(ctx, agents, s) {
+  let agent = s.agent
+  try { agent = agents?.get?.(s.id) ?? agent } catch {}
+  try {
+    const goals = ctx.get?.('goals')
+    if (agent && goals?.get) {
+      const g = goals.get(agent)
+      if (!g || g.phase !== 'active' || g.activation !== 'armed') return false
+      if (Number.isFinite(g.roundsStarted) && Number.isFinite(g.maxGoalRounds) && g.roundsStarted >= g.maxGoalRounds) return false
+      return true
+    }
+  } catch {} // 旧版没有公开目标服务或无法读取实时 activation，不凭持久 phase === 'active' 永久吞通知。
+  return false
+}
+
 function hasPendingWork(ctx, agents, s, checkRunning) {
   let agent = s.agent
   try { agent = agents?.get?.(s.id) ?? agent } catch {}
@@ -129,15 +146,6 @@ function hasPendingWork(ctx, agents, s, checkRunning) {
       return projections?.stateOf(s.session, name)
     } catch { return undefined }
   }
-  function activeGoal() {
-    try {
-      const goals = ctx.get?.('goals')
-      if (agent && goals?.get) return goals.get(agent)?.phase === 'active'
-    } catch {} // 旧版没有公开目标服务。
-    const goal = projection('goal')
-    return (goal?.current ?? goal)?.goal?.phase === 'active'
-  }
-  if (activeGoal()) return true
   try {
     if (checkRunning && agent?.status === 'running') return true
     const inbox = agent?.inbox
@@ -240,8 +248,9 @@ export function apply(ctx) {
   function completeWhenIdle(s) {
     if (!s.ended || s.child || s.reason.kind !== 'completed' || s.stoppedFromPhone || s.notified || s.completionTimer ||
         !s.text.trim() || activity(s) || hasChild(s) || hasPendingWork(ctx, agents, s, false)) return
-    // 审批后的真实短回复不能被永久吞掉；等冷却期过去再重新核实轮次、队列与目标。
-    const wait = Math.max(1500, (s.decisionAt ?? 0) + 8000 - Date.now())
+    // 审批后的真实短回复不能被永久吞掉；已 armed 的活跃目标额外留出续跑观察窗口，未接力时照常补发完成并替换旧运行卡。
+    const baseWait = Math.max(1500, (s.decisionAt ?? 0) + 8000 - Date.now())
+    const wait = armedGoal(ctx, agents, s) ? Math.max(baseWait, GOAL_GRACE_MS) : baseWait
     s.completionTimer = setTimeout(() => {
       s.completionTimer = null
       if (disposed || states.get(s.id) !== s || activity(s) || hasChild(s) ||

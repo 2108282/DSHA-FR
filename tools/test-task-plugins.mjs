@@ -52,6 +52,8 @@ function mount(t, response = () => 'OK') {
   files.set('/root/.dsh/.bridge_token', 'fixture')
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100000 })
   const sent = [], hooks = new Map(), agents = new Map(), projections = new Map()
+  const goalViews = new Map()
+  const services = { goals: { get: agent => goalViews.get(agent.id) } }
   t.mock.method(globalThis, 'fetch', async url => {
     const { pathname: path, searchParams: params } = new URL(url)
     assert.equal(params.get('token') ?? 'fixture', 'fixture')
@@ -62,6 +64,7 @@ function mount(t, response = () => 'OK') {
   const ctx = {
     agents: { get: id => agents.get(id), list: () => [...agents.values()] },
     sessionProjections: { stateOf: (session, key) => projections.get(session.id)?.[key] },
+    get: name => services[name],
     registry: new Map([['a', { name: 'active', fibers: new Set([{ isReady: true }]) }],
       ['b', { name: 'failed', fibers: new Set([{ isReady: false, state: 3 }]) }],
       ['c', { name: 'legacy', fibers: [{ state: 2 }] }]]),
@@ -82,6 +85,7 @@ function mount(t, response = () => 'OK') {
     agents.set(id, agent)
     const projection = {}
     projections.set(id, projection)
+    const setGoal = g => (g ? goalViews.set(id, g) : goalViews.delete(id))
     let seq = 0, turn = 0
     const event = (type, data = {}) => emit('session/event', session, { type, data, seq: ++seq })
     const start = () => event('turn/start', { turn: ++turn })
@@ -90,7 +94,7 @@ function mount(t, response = () => 'OK') {
     const message = text => event('assistant/message', { turn, message: { content: [{ type: 'text', text }] } })
     const end = (kind = 'completed', error) => event('turn/end', { turn, reason: { kind, error } })
     start()
-    return { start, agent, event, frame, text, message, end, projection }
+    return { start, agent, event, frame, text, message, end, projection, setGoal }
   }
   const by = path => sent.filter(item => item.path === `/app/${path}`)
   const lines = () => by('overlay')
@@ -397,27 +401,59 @@ test('两个相同短后缀会话独立，子代理不发完成，等待活跃�
   assert.deepEqual(new Set(h.lines().map(x => x.session)), new Set(['A-12345678', 'B-12345678', 'child']))
 })
 
-test('队列、活跃目标、后续轮次、未结束的内层调用和审批均可阻止误报', async t => {
+test('队列、后续轮次、未结束的内层调用和审批均可阻止误报', async t => {
   const h = mount(t), s = h.session()
   for (const setup of [
     () => { s.agent.inbox = { nextTurn: [{}], nextStep: [] } },
     () => { s.agent.inbox = { nextTurn: [], nextStep: [{}] } },
     () => { s.projection.inbox = { 'next-turn': [{}] } },
     () => { s.projection.inbox = { queues: { 'next-step': [{}] } } },
-    () => { s.projection.goal = { goal: { phase: 'active' } } },
-    () => { s.projection.goal = { current: { goal: { phase: 'active' } } } },
     () => { s.agent.status = 'running' },
     () => s.start(),
   ]) {
     s.start(); s.text('排队中'); s.end(); setup(); await h.tick(1700)
     assert.equal(h.results().length, 0)
-    delete s.projection.inbox; delete s.projection.goal; delete s.agent.inbox; s.agent.status = 'idle'
+    delete s.projection.inbox; delete s.agent.inbox; s.agent.status = 'idle'
   }
   s.start(); s.event('approval/asked', { id: 'a' }); s.message('审批中'); s.end(); await h.tick(2000)
   s.start(); s.event('tool/ptc-dispatch-start', { subCallId: 'a', name: 'read' }); s.message('处理中'); s.end(); await h.tick(2000)
   assert.equal(h.results().length, 0)
   s.start(); s.text('最终答案'); s.end(); await h.tick(1500)
   assert.deepEqual(h.results().map(x => x.text), ['最终答案'])
+})
+
+test('goal 仅按 armed + 未耗尽预算留出 8s 续跑观察窗口，未续跑则补发完成且不误报失败', async t => {
+  const h = mount(t), s = h.session()
+  // 1) 只有持久投影 active（拿不到 activation）：不吞通知
+  s.projection.goal = { current: { goal: { phase: 'active' } } }
+  s.start(); s.text('投影放行'); s.end(); await h.tick(1600)
+  assert.deepEqual(h.results().map(x => x.text), ['投影放行'])
+  delete s.projection.goal
+
+  // 2) disarmed 或预算耗尽：1.5s 正常放行
+  s.setGoal({ phase: 'active', activation: 'disarmed', roundsStarted: 0, maxGoalRounds: 5 })
+  s.start(); s.text('解除武装'); s.end(); await h.tick(1600)
+  assert.deepEqual(h.results().map(x => x.text), ['投影放行', '解除武装'])
+
+  s.setGoal({ phase: 'active', activation: 'armed', roundsStarted: 5, maxGoalRounds: 5 })
+  s.start(); s.text('预算耗尽'); s.end(); await h.tick(1600)
+  assert.deepEqual(h.results().map(x => x.text), ['投影放行', '解除武装', '预算耗尽'])
+
+  // 3) armed 且 8s 内自动起了下一轮：取消完成通知不误报；新一轮失败照常报失败
+  s.setGoal({ phase: 'active', activation: 'armed', roundsStarted: 0, maxGoalRounds: 5 })
+  s.start(); s.text('准备续跑'); s.end(); await h.tick(3000)
+  assert.equal(h.results().length, 3)
+  s.start(); s.end('error', { code: 'OVERLOADED', status: 503 }); await h.tick(100)
+  assert.equal(h.results().length, 4)
+  assert.match(h.results().at(-1).title, /失败/)
+
+  // 4) armed 但 8s 内未自动续跑：到期补发完成，避免一直卡在调用工具
+  s.start(); s.text('实际已结束'); s.end(); await h.tick(3000)
+  assert.equal(h.results().length, 4)
+  await h.tick(5100)
+  assert.equal(h.results().length, 5)
+  assert.equal(h.results().at(-1).text, '实际已结束')
+  assert.equal(h.results().at(-1).title, '任务已完成')
 })
 
 test('重试不误报，agent/error 与 turn/end 去重；失败淡出不覆盖下一轮', async t => {
