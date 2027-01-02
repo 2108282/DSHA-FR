@@ -109,7 +109,7 @@ class TerminalGuardTest(unittest.TestCase):
         self.assertEqual((OVERLAY / 'dsh-bin/rm').read_text(), start_heredoc(source, 'RM_WRAPPER_EOF'))
         self.assertNotIn('if [ ! -f "$ROOTFS/root/dsh-guard.sh" ]', source)
         self.assertNotIn('if [ ! -f "$DSH_BIN/rmdir" ]', source)
-        subprocess.run(['python3', str(REPO / 'tools/sync-terminal-guard.py'), '--check'], check=True)
+        subprocess.run(['python3', '-B', str(REPO / 'tools/sync-terminal-guard.py'), '--check'], check=True)
 
     def test_dynamic_flag_and_environment_fallback(self):
         # V13：DSH_SHELL 是唯一激活来源，flag 只做减法。
@@ -350,6 +350,45 @@ printf '%s' "${BASH_REMATCH[1]}"
                 self.assertIn(field, status)
             for bad in (yes.replace('id123','other'),yes.replace(cat,'other'),yes.replace(':1,',':true,'),yes[:-1],yes.replace('YES','INVALID_REQUEST')):
                 self.run_shell(cmd+'; test $? -ne 0', guarded=False, **env, STATUS=bad)
+
+    def test_host_payload_boundaries_with_inert_transport(self):
+        # Replace the whole transport: no socket, bridge, or privileged action exists.
+        fake = """approval_http() {
+  printf '%s\n' "$@" >> "$CALLS"
+  printf '%s' "$SUBMIT"
+}
+"""
+        source = self.confirm[:self.confirm.index('approval_http() {')] + fake + self.confirm[self.confirm.index('approval_result() {'):]
+        path = self.base / 'confirm-payload'
+        self.executable(path, self.rewrite(source))
+        env = dict(self.env, DSH_SESSION_ID='child', DSH_APPROVAL_ROOT_SESSION_ID='parent',
+                   SUBMIT='{"protocol":2,"execution_protocol":1,"category":"host_exec","request_id":"payload-test","result":"YES"}')
+
+        def check(arguments, accepted, payload=None):
+            self.log.write_text('')
+            proc = subprocess.run(['/bin/bash', '--noprofile', '--norc', str(path),
+                                   '--host-exec', '--request-id', 'payload-test',
+                                   *arguments, '--', 'inert payload description'],
+                                  env=env, cwd=self.base, text=True, capture_output=True, timeout=10)
+            self.assertEqual(proc.returncode == 0, accepted, proc.stdout + proc.stderr)
+            if accepted:
+                self.assertIn('host_payload=' + payload, self.lines(self.log))
+                self.assertIn('execution_protocol=1', self.lines(self.log))
+            else:
+                self.assertIn('已拒绝', proc.stderr)
+                self.assertEqual(self.lines(self.log), [])
+
+        # 516 exceeds the stale 512 limit; 32768 is inclusive. 32772 is valid
+        # base64url length modulo four, so rejection specifically exercises the cap.
+        for size in (512, 516, 32768, 32769, 32772):
+            with self.subTest(size=size):
+                payload = 'A' * size
+                check(['--host-payload', payload], size <= 32768, payload)
+        for payload in ('', 'A', 'AA=', 'AA A'):
+            with self.subTest(invalid=payload):
+                check(['--host-payload', payload], False)
+        check(['--host-payload', 'e30', '--host-payload', 'e30'], False)
+        check(['--category', 'danger_command', '--host-payload', 'e30'], False)
 
     def test_module_rm_keeps_cross_device_guard_and_dynamic_flag(self):
         wrapper = self.wrappers / 'rm'

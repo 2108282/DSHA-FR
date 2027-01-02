@@ -19,9 +19,9 @@ dsh-magisk/
 │   ├── META-INF/                            # 模块安装入口
 │   ├── customize.sh                         # Full 安装器
 │   ├── customize.lite.sh                    # Lite 容器更新与基础脚本覆盖分别确认
-│   ├── scripts/                             # Full / Lite 的七个基础运行时控制脚本
+│   ├── scripts/                             # 八个基础脚本的生成镜像，供 Full / Lite 打包
 │   └── patches/                             # 历史现场迁移补丁，仅供审计，不打包
-├── scripts/                                 # 控制脚本镜像、本地打包与测试
+├── scripts/                                 # 八个基础脚本的唯一编辑源、本地打包与测试
 ├── patches/                                 # 历史补丁镜像，仅供审计，不打包
 ├── lite-update/                             # Lite 容器热更，载荷清单见 lite-update/README.md
 │   ├── scripts/                             # 占位目录，不作为基础脚本打包来源
@@ -34,14 +34,15 @@ dsh-magisk/
 │       ├── dsh-quickchat-gesture/            # QuickChat 手势插件
 │       └── dsha-device-shell-guide/         # 设备通道与安全提示插件
 ├── tools/
+│   ├── sync-terminal-guard.py               # 从基础脚本源生成模块镜像与守卫 overlay
 │   ├── dynamic-rootfs-merge.sh              # 离线合成底包
 │   └── export-rootfs.sh                     # 实机底包导出工具
 └── docs/                                    # 当前后端说明与有效迁移说明
 ```
 
-Full 容器文件放入共享 overlay 对应路径，Full 与 Lite 均打包 `magisk-module/scripts/` 的七个基础脚本。Lite 不复制共享 overlay；未来需要容器热更时，手工将选定文件放入 `lite-update/rootfs-overlay/`。基础脚本不是 `lite-update/scripts/` 中的可选载荷。历史 patches 不再作为构建输入，也不会由当前 Lite 执行。
+Full 容器文件放入共享 overlay 对应路径，Full 与 Lite 均打包 `magisk-module/scripts/` 的八个基础脚本。Lite 不复制共享 overlay；未来需要容器热更时，手工将选定文件放入 `lite-update/rootfs-overlay/`。基础脚本不是 `lite-update/scripts/` 中的可选载荷。历史 patches 不再作为构建输入，也不会由当前 Lite 执行。
 
-Lite 保留 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和七个基础脚本。当前容器更新包含 Mobile Lite `1.0.16` 和 3081 原生局域网登录适配。安装器分别确认容器更新和基础脚本覆盖；声明式协同清单中的 LAN 文件需两步都确认，避免单侧更新混装新旧协议。Lite 不带 rootfs。
+Lite 保留 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和八个基础脚本。当前容器更新包含 Mobile Lite `1.0.16` 和 3081 原生局域网登录适配。安装器分别确认容器更新和基础脚本覆盖；声明式协同清单中的 LAN 文件需两步都确认，避免单侧更新混装新旧协议。Lite 不带 rootfs。
 
 ## 三、设备部署路径
 
@@ -56,7 +57,7 @@ Lite 保留 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lit
 | 命令包装器 | `/data/adb/dsha/rootfs/root/dsh-bin/` | `/root/dsh-bin/` |
 | 共享存储挂载 | `/data/adb/dsha/rootfs/sdcard/` | `/sdcard/`，不存放核心运行时 |
 
-基础控制脚本为 `start.sh`、`stop.sh`、`status.sh`、`term.sh`、`lan-proxy.sh`、`idle-freezer.sh`、`block-guard.sh`，根目录脚本与模块内脚本同步维护。
+基础控制脚本为 `start.sh`、`stop.sh`、`status.sh`、`term.sh`、`lan-proxy.sh`、`idle-freezer.sh`、`block-guard.sh`、`storage-guard.sh`。只编辑顶层 `scripts/` 中这八个文件；执行 `python3 -B tools/sync-terminal-guard.py` 生成模块打包镜像和守卫 overlay，再用 `--check` 只读校验。不要手工双写，也不要从 APK 仓库复制旧生命周期脚本或确认安装资产。
 
 ## 四、维护入口
 
@@ -85,4 +86,4 @@ bash scripts/build-module.sh --lite
 bash scripts/build-module.sh full
 ```
 
-输出分别为 `dist/dsha_ksu_native_lite.zip` 和 `dist/dsha_ksu_native_full.zip`。当前模块为 `0.4.1-u2`（`versionCode=172`），Lite 含七个基础脚本且无 rootfs，基准 rootfs 约 673.06 MiB。Full 共享 overlay 将移动插件更新为 Mobile Lite `1.0.16`，私有解析库位于 `rootfs-overlay/root/dsh-mobile-lite/vendor/typescript/`。Full 和 Lite 同步 Smooth Stream `0.12.5`（干净发行文件）、QuickChat Gesture `1.0.4` 和[设备指南 `0.1.23`](../README.md#设备指南与手机工具按需加载)。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐。Full 原料选择、实机导出要求和对外交付流程见 [BUILD](../BUILD.md)。插件身份迁移的历史行为与当前边界见 [classic-chat 普通插件迁移](classic-chat-ordinary-plugin.md)。
+输出分别为 `dist/dsha_ksu_native_lite.zip` 和 `dist/dsha_ksu_native_full.zip`。当前模块为 `0.4.1-u2`（`versionCode=172`），Lite 含八个基础脚本且无 rootfs，基准 rootfs 约 673.06 MiB。Full 共享 overlay 将移动插件更新为 Mobile Lite `1.0.16`，私有解析库位于 `rootfs-overlay/root/dsh-mobile-lite/vendor/typescript/`。Full 和 Lite 同步 Smooth Stream `0.12.5`（干净发行文件）、QuickChat Gesture `1.0.4` 和[设备指南 `0.1.23`](../README.md#设备指南与手机工具按需加载)。`/root/.dsh/` 下三个插件管理工具（`plugin-lifecycle.py`、`plugin-manager.py`、`register-builtin-plugins.py`）与包含 smooth-stream 的六项 builtin 清单保持与 `0.3.0-alpha.1-rootfs` 发布底包对齐。Full 原料选择、实机导出要求和对外交付流程见 [BUILD](../BUILD.md)。插件身份迁移的历史行为与当前边界见 [classic-chat 普通插件迁移](classic-chat-ordinary-plugin.md)。

@@ -21,6 +21,10 @@ jobs:
       - name: 检出仓库最新源码
         uses: actions/checkout@v4
 
+      # Check tracked modes before the build preparation normalizes executability.
+      - name: 校验模块脚本与守卫单源同步
+        run: python3 -B tools/sync-terminal-guard.py --check
+
       - name: 准备脚本执行权限
         run: |
           set -euo pipefail
@@ -30,6 +34,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '24'
+
+      - name: 验证同步器、终端与存储守卫和 FIFO 客户端
+        run: |
+          set -euo pipefail
+          python3 -B tools/test-sync-terminal-guard.py
+          python3 -B tools/test-terminal-guard.py
+          python3 -B tools/test-storage-guard.py
+          python3 -B tools/test-confirm-fifo-clients.py
 
       - name: 验证原生局域网登录、设备引导与配套更新
         run: |

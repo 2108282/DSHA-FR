@@ -10,7 +10,7 @@ while [ $# -gt 0 ]; do
     --guard) FORCE=2; shift ;;
     --category) [ $# -ge 2 ] || { echo "已拒绝: --category 缺少参数" >&2; exit 1; }; CATEGORY="$2"; shift 2 ;;
     --host-payload)
-      if [ "$#" -lt 2 ] || [ -n "$HOST_PAYLOAD" ] || ! [[ "$2" =~ ^[a-zA-Z0-9_-]{1,512}$ ]] || (( ${#2} % 4 == 1 )); then
+      if [ "$#" -lt 2 ] || [ -n "$HOST_PAYLOAD" ] || ! [[ "$2" =~ ^[a-zA-Z0-9_-]+$ ]] || (( ${#2} > 32768 || ${#2} % 4 == 1 )); then
         echo "已拒绝: --host-payload 需要无填充 base64url 参数" >&2; exit 1
       fi
       HOST_PAYLOAD="$2"; shift 2 ;;

@@ -2,7 +2,7 @@
 
 本文档面向 DSHA (KernelSU / Magisk 原生 Linux chroot 极速运行时) 开发者与 CI 自动化流水线，明确规定代码提交规范、本地打包流程、以及 GitHub Actions（`.yml` 工作流）的发版机制。
 
-当前模块版本为 `0.4.1-u2`，`versionCode=172`。基准 `rootfs.tar.gz` 约 673.06 MiB。Lite 保留七个基础控制脚本，热更 Mobile Lite `1.0.16` 和 3081 原生局域网登录适配，不含 rootfs。配套 APK 为 `0.3.0-rc.1-u2`（`versionCode=164`）。
+当前模块版本为 `0.4.1-u2`，`versionCode=172`。基准 `rootfs.tar.gz` 约 673.06 MiB。Lite 保留八个基础控制脚本，热更 Mobile Lite `1.0.16` 和 3081 原生局域网登录适配，不含 rootfs。配套 APK 为 `0.3.0-rc.1-u2`（`versionCode=164`）。
 
 ---
 
@@ -13,7 +13,7 @@ DSHA 采用清晰的职责隔离架构，杜绝在单个分支内混合不同平
 | 分支名称 | 定位与职责 | 产出物 |
 | :--- | :--- | :--- |
 | **`magisk-apk`** | **Android 前端客户端源码** (Java 17, minSdk 31, 纯 64 位)<br>承载 WebView UI (`:3080`)、3095 硬件能力桥 (`HttpShellService`)、PTY 终端会话连接器，包体约 25MB。 | `DSHA-FR <版本>.apk` |
-| **`dsh-magisk`** | **Linux 底座与模块源码**<br>包含控制脚本（`scripts/`）、模块安装器（`customize.sh` / `customize.lite.sh`）、Full 共享层叠（`rootfs-overlay/`）与 Lite 显式容器载荷（`lite-update/`）。 | `dsha_ksu_native_lite.zip`（七个基础控制脚本，无 rootfs）<br>`dsha_ksu_native_full.zip` |
+| **`dsh-magisk`** | **Linux 底座与模块源码**<br>包含控制脚本（`scripts/`）、模块安装器（`customize.sh` / `customize.lite.sh`）、Full 共享层叠（`rootfs-overlay/`）与 Lite 显式容器载荷（`lite-update/`）。 | `dsha_ksu_native_lite.zip`（八个基础控制脚本，无 rootfs）<br>`dsha_ksu_native_full.zip` |
 | **`dsha-for-root.x`** | **统一发版调度分支（流水线收口）**<br>本分支不存放任何业务源码，专职管理 GitHub Actions 联合总装流水线（`.github/workflows/package-*.yml`）。 | 自动拉取上述两分支源码，联合打包并发布 GitHub Releases |
 
 ---
@@ -33,15 +33,18 @@ Full 的完整文件集与 Lite 的选定更新分别维护，**代码修改与�
   - **红线约束**：**严禁在安装脚本中针对具体业务文件名进行硬编码！** 不得将 Full 的共享文件集默认重复分发到 Lite。
 
 ### 2. 基础控制脚本维护（面向 `scripts/` 与 `magisk-module/scripts/`）
-* **范围**：`start.sh`、`stop.sh`、`status.sh`、`term.sh`、`lan-proxy.sh`、`idle-freezer.sh`、`block-guard.sh`。
+* **范围**：`start.sh`、`stop.sh`、`status.sh`、`term.sh`、`lan-proxy.sh`、`idle-freezer.sh`、`block-guard.sh`、`storage-guard.sh`，共八个。
 * **规则**：
+  - 顶层 `scripts/` 中上述八个文件是唯一编辑源；`magisk-module/scripts/` 是生成的打包镜像，不手工双写；
+  - 修改后执行 `python3 -B tools/sync-terminal-guard.py`，同步模块镜像及从 `start.sh` 模板提取的守卫 overlay；`rootfs-overlay/root/dsh-confirm.sh`、守卫策略和包装器不单独维护；
+  - 提交与打包前执行 `python3 -B tools/sync-terminal-guard.py --check`；该模式只读，任何镜像或生成守卫漂移都会失败。后端 CI 同时承担同步器、终端守卫、存储守卫和 FIFO 客户端回归，前端不保留生命周期脚本或确认安装资产副本；
   - 这些脚本由宿主机 Magisk/KernelSU 调度，负责运行时控制；
-  - 严禁在此目录混入任何现场增量补丁；Full 与 Lite 均打包 `magisk-module/scripts/` 的全部七个基础控制脚本；
+  - 严禁在此目录混入任何现场增量补丁；Full 与 Lite 均打包 `magisk-module/scripts/` 的全部八个基础控制脚本；
   - Lite 安装器通过物理音量键独立询问是否覆盖 `/data/adb/dsha/scripts/`，仅在用户确认后应用；基础脚本不是 `lite-update/scripts/` 中的可选载荷。
 
 ### 3. 历史补丁归档（`patches/` 与 `magisk-module/patches/`）
 * **定位**：历史补丁源码暂时保留，仅供历史审计，不属于当前 Full / Lite 打包输入。
-* **当前状态**为保留七个基础控制脚本和移动插件更新。安装器不扫描或执行历史现场补丁。
+* **当前状态**为保留八个基础控制脚本和移动插件更新。安装器不扫描或执行历史现场补丁。
 * **维护规则**：未来热更文件通过 `lite-update/` 显式选择；若需要新的现场迁移动作，须另行设计，不得恢复默认执行历史补丁的规则。
 
 ---
@@ -55,7 +58,7 @@ Full 的完整文件集与 Lite 的选定更新分别维护，**代码修改与�
 * **交付产物（三大件齐全）**：
   1. `DSHA-FR <版本>.apk`（Android 前端安装包）
   2. `dsha_ksu_native_full.zip`（全内置完整刷机模块，含底包）
-   3. `dsha_ksu_native_lite.zip`（七个基础控制脚本和选定的容器更新）
+   3. `dsha_ksu_native_lite.zip`（八个基础控制脚本和选定的容器更新）
   4. 对应的 SHA-256 校验和文件。
 * **触发标签（Tags）规则**：
   ```yaml
@@ -75,7 +78,7 @@ Full 的完整文件集与 Lite 的选定更新分别维护，**代码修改与�
 * **定位**：快速迭代修复、补丁升级的**极速发布通道**。
 * **交付产物（两件套）**：
   1. `DSHA-FR <版本>.apk`（Android 前端安装包）
-   2. `dsha_ksu_native_lite.zip`（七个基础控制脚本和选定的容器更新）
+   2. `dsha_ksu_native_lite.zip`（八个基础控制脚本和选定的容器更新）
   3. 对应的 SHA-256 校验和文件。
 * **触发标签（Tags）规则**：
   ```yaml
@@ -91,7 +94,7 @@ Full 的完整文件集与 Lite 的选定更新分别维护，**代码修改与�
 
 ## 四、Lite 更新器行为
 
-Lite 包含 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和来自 `magisk-module/scripts/` 的全部七个基础控制脚本。额外容器热更载荷仅来自 `lite-update/rootfs-overlay/`，占位 `.gitkeep` 不进入包内；不复制 Full 的共享 `rootfs-overlay/`。
+Lite 包含 `META-INF/`、`module.prop`、`customize.sh`（来自 `customize.lite.sh`）、`service.sh`、`action.sh`、`uninstall.sh` 和来自 `magisk-module/scripts/` 的全部八个基础控制脚本。额外容器热更载荷仅来自 `lite-update/rootfs-overlay/`，占位 `.gitkeep` 不进入包内；不复制 Full 的共享 `rootfs-overlay/`。
 
 第 1 步确认容器更新，第 2 步独立询问是否覆盖 `/data/adb/dsha/scripts/`。每步按音量 - 或超时均跳过该步。`lite-update/coordinated-update.list` 声明跨层协同文件：原生 LAN 迁移和设备指南分片需要两步都确认；否则这些协同文件保留原版，其他已确认的插件/独立脚本更新照常应用。构建拒绝缺失或不安全的声明路径，安装器不硬编码业务文件名。Lite 不携带底包，不执行历史现场补丁。
 
@@ -125,7 +128,7 @@ bash tools/export-rootfs.sh --clone
 bash scripts/build-module.sh --lite
 ```
 * 产物：`dist/dsha_ksu_native_lite.zip`；
-* 固定携带七个基础控制脚本，确认后才覆盖。容器更新由 `lite-update/rootfs-overlay/` 显式选择，不复制共享 overlay 或历史现场补丁，不携带 rootfs。
+* 固定携带八个基础控制脚本，确认后才覆盖。容器更新由 `lite-update/rootfs-overlay/` 显式选择，不复制共享 overlay 或历史现场补丁，不携带 rootfs。
 
 ### 2. 打包全内置完整包 (Full)
 ```bash
