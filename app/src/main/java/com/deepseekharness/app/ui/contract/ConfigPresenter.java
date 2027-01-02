@@ -685,7 +685,7 @@ public class ConfigPresenter implements ConfigActions {
                 freezeWhitelistBusy = false;
                 if (disposed || activity.isFinishing() || activity.isDestroyed()) return;
                 callback.onFreezeWhitelistBusy(false);
-                if (failure != null) toast("打开白名单位置失败：" + failure);
+                if (failure != null) toast("打开黑名单位置失败：" + failure);
                 else if (result != null) callback.onOpenFreezeLocation(result);
             });
         }, "open-freeze-whitelist").start();

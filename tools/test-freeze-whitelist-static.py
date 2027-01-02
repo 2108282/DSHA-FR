@@ -18,7 +18,7 @@ def quote(value):
 def expression(text, method, normalized=''):
     body = text.split('static String ' + method + '(', 1)[1]
     expression = body.split('return ', 1)[1].split(';\n    }', 1)[0]
-    constants = {'PATH': '/data/adb/dsha/run/idle-freeze-whitelist.conf', 'normalized': normalized}
+    constants = {'PATH': '/data/adb/dsha/run/idle-freeze-blacklist.conf', 'normalized': normalized}
     for key in ('GUIDE_PATH', 'INITIAL_RULES', 'GUIDE'):
         value = text.split('String ' + key + ' =', 1)[1].split(';\n', 1)[0]
         constants[key] = ''.join(json.loads(token) for token in re.findall(r'"(?:\\.|[^"\\])*"', value))
@@ -40,7 +40,7 @@ def main():
     text = JAVA.read_text()
     with tempfile.TemporaryDirectory(prefix='freeze-whitelist-static-') as name:
         root = Path(name)
-        target = root / 'run/idle-freeze-whitelist.conf'
+        target = root / 'run/idle-freeze-blacklist.conf'
         fixture = "# comment\nname:worker (one)\nscript:/tmp/a 'quote' $(touch INJECTION) `touch INJECTION` ;.py\n"
         def command(method, data=''):
             return expression(text, method, data).replace('/data/adb/dsha', str(root))
@@ -55,7 +55,7 @@ def main():
         assert not target.exists()
         prepared = run('prepareLocationCommand')
         assert prepared.stdout.decode() == str(target)
-        guide = target.parent / '冻结白名单教程.md'
+        guide = target.parent / '冻结黑名单教程.md'
         assert guide.exists() and '128' in guide.read_text() and '16 KiB' in guide.read_text()
         initial = target.read_text()
         assert initial and all(line.startswith('#') for line in initial.splitlines())
@@ -68,7 +68,7 @@ def main():
         assert target.stat().st_mode & 0o777 == 0o600
         assert not (root / 'INJECTION').exists()
         assert run('readCommand').stdout.decode() == fixture
-        assert not list(target.parent.glob('.idle-freeze-whitelist.*'))
+        assert not list(target.parent.glob('.idle-freeze-blacklist.*'))
         run('saveCommand', '')
         assert target.read_bytes() == b''
         target.write_bytes(b'x' * 16385)

@@ -10,33 +10,33 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.concurrent.TimeUnit;
 
-/** 工作子进程豁免规则；仅访问宿主文件，不依赖 DSH 核心运行状态。 */
+/** 工作子进程黑名单规则；仅访问宿主文件，不依赖 DSH 核心运行状态。 */
 public final class FreezeWhitelistRepository {
     public static final int MAX_BYTES = 16 * 1024;
-    public static final String PATH = "/data/adb/dsha/run/idle-freeze-whitelist.conf";
-    public static final String GUIDE_PATH = "/data/adb/dsha/run/冻结白名单教程.md";
+    public static final String PATH = "/data/adb/dsha/run/idle-freeze-blacklist.conf";
+    public static final String GUIDE_PATH = "/data/adb/dsha/run/冻结黑名单教程.md";
     private static final String INITIAL_RULES =
-            "# 冻结白名单：每行一条；示例均为注释，不会生效。\n"
+            "# 冻结黑名单：每行一条；示例均为注释，不会生效。\n"
             + "# name:精确进程名\n"
-            + "# script:/完整绝对路径/常驻脚本.cjs\n"
-            + "# 保存后下轮检查生效；详细说明见同目录《冻结白名单教程.md》。\n"
-            + "# 匹配的工作子进程不阻止冻结，冻结时仍会一起挂起。\n";
+            + "# script:/完整绝对路径/需要阻止冻结的脚本.cjs\n"
+            + "# 保存后下轮检查生效；详细说明见同目录《冻结黑名单教程.md》。\n"
+            + "# 只有命中规则的直接子进程才会阻止冻结，未写入的默认放行。\n";
     private static final String GUIDE =
-            "# 冻结白名单规则教程\n\n"
-            + "用支持 Root 的文件管理器编辑同目录 idle-freeze-whitelist.conf，保存为 UTF-8。\n\n"
+            "# 冻结黑名单规则教程\n\n"
+            + "用支持 Root 的文件管理器编辑同目录 idle-freeze-blacklist.conf，保存为 UTF-8。\n\n"
             + "## 两种精确匹配规则\n\n"
             + "- name:进程名：与 /proc/PID/comm 精确匹配；不是 Android 包名，不是完整命令。允许空格，不能含 /，值最多 80 字节 UTF-8。\n"
             + "- script:/完整绝对脚本路径：与 /proc/PID/cmdline 中的单个完整参数精确匹配；空格允许。不按子串、通配符或正则匹配，路径必须以 / 开头。\n\n"
             + "例如（需要自行替换为真实对象后再去掉 #）：\n\n"
-            + "```text\n# name:my-worker\n# script:/root/example/bridge.cjs\n```\n\n"
+            + "```text\n# name:my-worker\n# script:/root/example/long-job.cjs\n```\n\n"
             + "## 格式限制\n\n"
             + "每行一条规则，空行及 # 开头整行注释忽略。只移除整行首尾的空格和 tab，冒号后不要额外加空格。\n"
             + "最多 128 条有效规则，单条规则最多 512 字节 UTF-8，全文最多 16 KiB；规则内部不能有 tab 或控制字符。\n\n"
             + "## 生效范围\n\n"
-            + "保存后下一轮冻结检查生效，无需重启 DSH。清空文件仅清除自定义规则，内置名单保持不变。\n"
-            + "匹配的直接工作子进程不再阻止 DSH 冻结，冻结时仍会一起挂起；不是让进程永不冻结。\n"
-            + "建议匹配具体常驻脚本路径；name:node、name:bash 等宽泛名称会同时忽略同名真实工作进程。\n"
-            + "规则文件格式错误时本轮忽略全部自定义规则，原因会记录到冻结日志。\n";
+            + "保存后下一轮冻结检查生效，无需重启 DSH。未写入黑名单的常驻子进程默认允许冻结，冻结时仍随主进程一起挂起。\n"
+            + "只有命中规则的直接子进程会阻止本轮自动冻结；旧版 idle-freeze-whitelist.conf 不再作为黑名单读取。\n"
+            + "建议优先匹配具体脚本路径；name:MainThread、name:node 等宽泛名称会同时拦截所有同名常驻进程（包括 PTC runtime 等）。\n"
+            + "规则文件损坏、不可读、超过 16 KiB 或格式错误时，为避免漏保护，本轮会阻止冻结并记录到冻结日志。\n";
 
     private FreezeWhitelistRepository() {}
 
@@ -44,12 +44,12 @@ public final class FreezeWhitelistRepository {
     public static String normalize(String input) {
         if (input == null) input = "";
         if (input.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES)
-            throw new IllegalArgumentException("白名单不能超过 16 KiB UTF-8");
+            throw new IllegalArgumentException("黑名单不能超过 16 KiB UTF-8");
         for (int offset = 0; offset < input.length();) {
             int cp = input.codePointAt(offset);
             if ((Character.isISOControl(cp) && cp != '\n' && cp != '\r' && cp != '\t')
                     || cp == 0x2028 || cp == 0x2029 || (cp >= 0xd800 && cp <= 0xdfff))
-                throw new IllegalArgumentException("白名单包含不支持的控制字符或无效字符");
+                throw new IllegalArgumentException("黑名单包含不支持的控制字符或无效字符");
             offset += Character.charCount(cp);
         }
         StringBuilder result = new StringBuilder();
@@ -77,7 +77,7 @@ public final class FreezeWhitelistRepository {
         }
         String normalized = result.toString();
         if (normalized.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES)
-            throw new IllegalArgumentException("规范化后的白名单不能超过 16 KiB UTF-8");
+            throw new IllegalArgumentException("规范化后的黑名单不能超过 16 KiB UTF-8");
         return normalized;
     }
 
@@ -92,20 +92,20 @@ public final class FreezeWhitelistRepository {
         return "BASE=/data/adb/dsha; DIR=\"$BASE/run\"; FILE=" + ShellQuote.arg(PATH) + "; "
                 + "[ -d \"$BASE\" ] && [ -r \"$BASE\" ] && [ -x \"$BASE\" ] || { echo '无法访问DSHA目录' >&2; exit 1; }; "
                 + "if [ -e \"$DIR\" ]; then [ -d \"$DIR\" ] && [ -r \"$DIR\" ] && [ -x \"$DIR\" ] || { echo '无法访问run目录' >&2; exit 1; }; fi; "
-                + "[ ! -L \"$FILE\" ] || { echo '白名单不能是符号链接' >&2; exit 1; }; "
+                + "[ ! -L \"$FILE\" ] || { echo '黑名单不能是符号链接' >&2; exit 1; }; "
                 + "if [ -e \"$FILE\" ]; then "
-                + "[ -f \"$FILE\" ] && [ -r \"$FILE\" ] || { echo '白名单不是可读文件' >&2; exit 1; }; "
+                + "[ -f \"$FILE\" ] && [ -r \"$FILE\" ] || { echo '黑名单不是可读文件' >&2; exit 1; }; "
                 + "SIZE=$(wc -c < \"$FILE\") || exit 1; "
-                + "[ \"$SIZE\" -le 16384 ] || { echo '白名单超过16KiB，拒绝截断读取' >&2; exit 1; }; "
+                + "[ \"$SIZE\" -le 16384 ] || { echo '黑名单超过16KiB，拒绝截断读取' >&2; exit 1; }; "
                 + "head -c 16385 \"$FILE\"; fi";
     }
 
     static String saveCommand(String normalized) {
         return "set -e; umask 077; DIR=/data/adb/dsha/run; FILE=" + ShellQuote.arg(PATH) + "; "
                 + "mkdir -p \"$DIR\"; "
-                + "[ ! -L \"$FILE\" ] || { echo '白名单不能是符号链接' >&2; exit 1; }; "
-                + "[ ! -e \"$FILE\" ] || [ -f \"$FILE\" ] || { echo '白名单目标不是普通文件' >&2; exit 1; }; "
-                + "TMP=$(mktemp \"$DIR/.idle-freeze-whitelist.XXXXXX\"); "
+                + "[ ! -L \"$FILE\" ] || { echo '黑名单不能是符号链接' >&2; exit 1; }; "
+                + "[ ! -e \"$FILE\" ] || [ -f \"$FILE\" ] || { echo '黑名单目标不是普通文件' >&2; exit 1; }; "
+                + "TMP=$(mktemp \"$DIR/.idle-freeze-blacklist.XXXXXX\"); "
                 + "trap 'rm -f \"$TMP\"' EXIT; trap 'exit 1' HUP INT TERM; "
                 + "chmod 600 \"$TMP\"; printf '%s' " + ShellQuote.arg(normalized)
                 + " > \"$TMP\"; mv -f \"$TMP\" \"$FILE\"";
@@ -130,7 +130,7 @@ public final class FreezeWhitelistRepository {
     /** 仅首次建立注释模板及同目录教程，已有规则和教程保持原样。 */
     public static String prepareLocation(File cacheDir) throws IOException, InterruptedException {
         String result = execute(cacheDir, prepareLocationCommand());
-        if (!PATH.equals(result)) throw new IOException("白名单返回了异常位置");
+        if (!PATH.equals(result)) throw new IOException("黑名单返回了异常位置");
         return result;
     }
 

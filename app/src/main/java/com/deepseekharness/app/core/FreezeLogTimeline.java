@@ -100,6 +100,7 @@ public final class FreezeLogTimeline {
             case "DEAD": return "核心已退出";
             case "START": return "守护启动";
             case "WHITELIST": return "白名单";
+            case "BLACKLIST": return "黑名单";
             case "STORAGE": return "共享存储";
             case "PLAN": return "唤醒计划";
             case "ALARM": return "定时唤醒";

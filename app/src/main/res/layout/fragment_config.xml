@@ -1102,7 +1102,7 @@
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- 3. 冻结日志与白名单入口（轻量分组列表行，消除厚重灰色块堆叠） -->
+            <!-- 3. 冻结日志与黑名单入口（轻量分组列表行，消除厚重灰色块堆叠） -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -1213,7 +1213,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="冻结白名单与教程"
+                            android:text="冻结黑名单与教程"
                             android:textColor="@color/text"
                             android:textSize="13.5sp"
                             android:textStyle="bold" />
@@ -1222,7 +1222,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="1dp"
-                            android:text="打开免冻结进程白名单位置与配置说明"
+                            android:text="打开阻止冻结的子进程黑名单与配置说明"
                             android:textColor="@color/text_muted"
                             android:textSize="11.5sp" />
                     </LinearLayout>

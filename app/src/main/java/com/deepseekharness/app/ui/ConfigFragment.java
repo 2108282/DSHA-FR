@@ -614,12 +614,12 @@ public class ConfigFragment extends Fragment implements ConfigPresenter.ViewCall
         if (whitelist && com.deepseekharness.app.util.RootFileLocation.open(requireContext(), path)) return;
         // 外部应用接受 Intent 不等于它有权限读取 Root 目录。先展示可复制的实际位置。
         View root = getLayoutInflater().inflate(R.layout.dialog_confirm_action, null);
-        ((TextView) root.findViewById(R.id.dialogActionTitle)).setText(whitelist ? "白名单位置" : "冻结日志位置");
+        ((TextView) root.findViewById(R.id.dialogActionTitle)).setText(whitelist ? "黑名单位置" : "冻结日志位置");
         TextView message = root.findViewById(R.id.dialogActionMessage);
         message.setTextIsSelectable(true);
         String detail;
         if (whitelist) {
-            detail = "\n\n请使用已授权 Root 的文件管理器访问。白名单规则示例和教程保存在同目录《冻结白名单教程.md》。";
+            detail = "\n\n请使用已授权 Root 的文件管理器访问。黑名单规则示例和教程保存在同目录《冻结黑名单教程.md》。";
         } else if (exists) {
             detail = "\n\n请使用已授权 Root 的文件管理器访问。文件位于 Root 目录，系统自带文件管理器可能无权打开。";
         } else {
