@@ -38,6 +38,10 @@
 
 ## 二、 完整项目目录树
 
+> **控制脚本源码归属**：`start.sh`、`stop.sh`、`status.sh`、`term.sh`、`lan-proxy.sh`、`idle-freezer.sh` 的唯一编辑源是后端 `dsh-magisk` 顶层 `scripts/`；`magisk-module/scripts/` 是同步生成的打包镜像。以下模块产物与宿主部署路径不代表前端源码归属，APK 只调用已安装的 `/data/adb/dsha/scripts/`。
+>
+> 前端旧生命周期副本与 `app/src/main/assets/rootfs-confirm-install.sh` 为已退出的历史遗留，不再保留或用作修复来源；终端守卫与 FIFO 回归归后端 CI。前端 `scripts/` 中其他打包、修复、回归工具仍保留。
+
 ### 1. 模块与构建产物目录 (`/sdcard/Download/DSHA/`)
 
 ```text

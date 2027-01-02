@@ -40,7 +40,11 @@ chmod +x gradlew
 
 ## 二、 Magisk / KernelSU 模块打包 (`dsh-magisk`)
 
-模块源码位于仓库 `magisk-module/` 目录：
+模块源码位于**后端 `dsh-magisk` 仓库**，以下模块打包命令均在该仓库执行，不在 APK 仓库执行。控制脚本以其顶层 `scripts/` 为唯一编辑源，由 `tools/sync-terminal-guard.py` 生成 `magisk-module/scripts/` 打包镜像与守卫 overlay；不要手工修改生成副本。
+
+APK 不再保留旧生命周期副本或 `rootfs-confirm-install.sh` 资产。模块脚本、终端守卫及 FIFO 回归由后端 CI 校验；前端 CI 仅验证 APK 契约，不依赖相邻后端目录，前端其他 `scripts/` 工具与回归继续保留。
+
+后端模块打包目录：
 ```text
 magisk-module/
 ├── META-INF/com/google/android/
@@ -51,7 +55,7 @@ magisk-module/
 ├── service.sh                  # 开机服务（解除 Android 12+ 幽灵进程上限）
 ├── action.sh                   # 模块控制与状态面板
 ├── uninstall.sh                # 卸载自清理
-└── scripts/                    # start.sh / stop.sh / term.sh / status.sh
+└── scripts/                    # 后端顶层 scripts/ 的同步生成镜像
 ```
 
 ### 1. 打包轻量热更模块 (Lite)

@@ -89,7 +89,7 @@ jobs:
           set -euo pipefail
           python3 -B tools/test-native-remote.py
           node --test tools/test-quickchat-transport.mjs
-          for script in scripts/start.sh scripts/stop.sh scripts/status.sh scripts/lan-proxy.sh; do bash -n "$script"; done
+          # 模块脚本语法、终端守卫与 FIFO 回归由 dsh-magisk CI 校验；此处仅验证 APK 契约。
 
       - name: 执行 Release 编译打包 (:app:assembleStandardRelease)
         run: |

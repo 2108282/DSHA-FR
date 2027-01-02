@@ -12,7 +12,7 @@
 
 | 分支名称 | 仓库定位与职责 | 构建产物与发布目标 |
 | :--- | :--- | :--- |
-| **`magisk-apk`** | **Android 前端客户端**（Java 17, minSdk 31, 纯 64 位）<br>- 承载全屏/抽屉 WebView UI (`:3080`)<br>- 提供 3095 设备能力桥 (`HttpShellService`)<br>- 提供 PTY 终端会话连接器 (`term.sh`)<br>- 不含任何 Linux 底包，包体仅 ~25MB | 自动编译 `dsha-v1.2.0-native-debug.apk`<br>(直接安装至 Android 手机) |
+| **`magisk-apk`** | **Android 前端客户端**（Java 17, minSdk 31, 纯 64 位）<br>- 承载全屏/抽屉 WebView UI (`:3080`)<br>- 提供 3095 设备能力桥 (`HttpShellService`)<br>- 提供 PTY 终端会话连接器（调用模块安装的 `term.sh`）<br>- 不含任何 Linux 底包，包体仅 ~25MB | 自动编译 `dsha-v1.2.0-native-debug.apk`<br>(直接安装至 Android 手机) |
 | **`dsh-magisk`** | **KernelSU / Magisk 原生 Linux 底座与模块源码**<br>- 包含完整 Ubuntu ARM64 生产闭包与 7 大插件实体<br>- 包含模块安装器 (`customize.sh`) 与生命周期脚本 (`scripts/`)<br>- 负责打包全内置刷机包与轻量热更新刷机包 | 自动打包 `dsha_ksu_native_full.zip` (~200MB)<br>与 `dsha_ksu_native_lite.zip` (~3.6MB) |
 
 ---
@@ -90,7 +90,11 @@ dsh --version && exit
 /sdcard/Download/DSHA/dsha-ksu-project/tools/export-rootfs.sh
 ```
 
-### 2. 修改或调试控制脚本 (`scripts/`)
+### 2. 修改或调试控制脚本 (`dsh-magisk/scripts/`)
+以下脚本以**后端 `dsh-magisk` 顶层 `scripts/` 为唯一编辑源**，`magisk-module/scripts/` 为同步生成的打包镜像，不手工修改。APK 仅调用 `/data/adb/dsha/scripts/` 下已安装的模块脚本。
+
+前端不再保留旧生命周期副本及 `rootfs-confirm-install.sh` 资产，不能将其作为发布或修复来源；模块脚本、终端守卫与 FIFO 回归由后端 CI 负责。前端 `scripts/` 中其他离线打包、修复与回归工具继续保留，不可整体删除。
+
 - `start.sh`：负责虚拟文件系统安全判重挂载与后台拉起 Node.js；
 - `stop.sh`：按 PID 毫秒级精准杀灭容器主进程及其子进程，普通停止**绝不卸载挂载点**；
 - `term.sh`：利用 `setsid -c /bin/bash -l` 分配独立 PTY 控制终端，彻底杜绝 Inappropriate ioctl 与 job control 报错；
