@@ -43,6 +43,7 @@ final class TaskCapsule {
         if (action.contains("网页") || action.contains("浏览") || action.contains("browser")) return "浏览网页";
         if (action.contains("联网") || action.contains("查资料") || action.startsWith("web_") || action.contains("fetch") || action.contains("http") || action.contains("url")) return "联网搜索";
         if (action.contains("搜索") || action.contains("glob") || action.contains("grep") || action.contains("find")) return "搜索文件";
+        if (action.contains("创建团队") || action.contains("spawn_teammate")) return "创建团队";
         if (action.contains("团队协作") || action.contains("队友") || action.contains("teammate")) return "团队协作";
         if (action.contains("团队任务") || action.contains("team_task")) return "团队任务";
         if (action.contains("目标") || action.contains("goal")) return "管理目标";
@@ -54,10 +55,10 @@ final class TaskCapsule {
         if (action.contains("侧栏") || action.contains("sidebar")) return "打开预览";
         if (action.contains("技能") || action.contains("skill")) return "加载技能";
         if (action.contains("清单") || action.contains("规划") || action.contains("todo")) return "规划任务";
-        if (action.contains("子任务") || action.contains("调度") || action.contains("subagent") || action.contains("workflow") || action.contains("ralph")) return "调度子任务";
+        if (action.contains("子任务") || action.contains("调度") || action.contains("subagent") || action.contains("workflow") || action.contains("ralph")) return "处理子任务";
         if (action.contains("屏幕") || action.contains("tap") || action.contains("swipe") || action.contains("dump") || action.contains("launch")) return "操作屏幕";
         if (action.contains("手机") || action.contains("系统") || action.contains("toast") || action.contains("clip") || action.contains("vibrate")) return "调用系统";
-        if (action.contains("命令") || action.contains("bash") || action.contains("shell") || action.contains("exec") || action.contains("terminal")) return "执行命令";
+        if (action.contains("命令") || action.contains("bash") || action.contains("shell") || action.contains("exec") || action.contains("terminal")) return "运行命令";
         if (action.contains("思考") || action.contains("think") || action.contains("reason")) return "深度思考";
         if (action.contains("智能体") || action.contains("分析") || action.contains("执行任务") || action.contains("生成回复")) return "分析任务";
         return "调用工具";

@@ -19,7 +19,8 @@ public class TaskCapsuleTest {
         check("读取文件", BLUE, TaskCapsule.running("正在读取文件: src/任务失败.js"));
         check("修改文件", BLUE, TaskCapsule.running("正在修改文件: 授权已通过.txt"));
         check("搜索文件", BLUE, TaskCapsule.running("正在搜索文件: 正在执行代码"));
-        check("执行命令", BLUE, TaskCapsule.running("正在执行命令: git status"));
+        check("运行命令", BLUE, TaskCapsule.running("正在运行命令: git status"));
+        check("运行命令", BLUE, TaskCapsule.running("正在执行命令: git status"));
         check("分析任务", BLUE, TaskCapsule.running("正在执行代码"));
         check("分析任务", BLUE, TaskCapsule.running("正在使用工具 run_code"));
         check("分析画面", BLUE, TaskCapsule.running("正在分析画面"));
@@ -29,8 +30,12 @@ public class TaskCapsuleTest {
         check("联网搜索", BLUE, TaskCapsule.running("正在联网查资料"));
         check("管理日程", BLUE, TaskCapsule.running("正在管理日程"));
         check("团队任务", BLUE, TaskCapsule.running("正在团队任务"));
+        check("创建团队", BLUE, TaskCapsule.running("正在创建团队"));
+        check("创建团队", BLUE, TaskCapsule.running("spawn_teammate"));
         check("团队协作", BLUE, TaskCapsule.running("正在团队协作"));
-        check("调度子任务", BLUE, TaskCapsule.running("智能体正在调度子任务执行..."));
+        check("处理子任务", BLUE, TaskCapsule.running("正在处理子任务"));
+        check("处理子任务", BLUE, TaskCapsule.running("智能体正在处理子任务..."));
+        check("处理子任务", BLUE, TaskCapsule.running("智能体正在调度子任务执行..."));
         check("切换目录", BLUE, TaskCapsule.running("正在切换工作区"));
         check("后台作业", BLUE, TaskCapsule.running("正在管理作业"));
         check("交付文件", BLUE, TaskCapsule.running("正在交付文件"));
@@ -49,7 +54,7 @@ public class TaskCapsuleTest {
     @Test public void oldPrefixesAndSeparatorsDoNotExposeArguments() {
         check("读取文件", BLUE, TaskCapsule.running("⚙ 正在读取文件: error.txt"));
         check("修改文件", BLUE, TaskCapsule.running("⚙️ 正在修改文件：任务已完成"));
-        check("执行命令", BLUE, TaskCapsule.running("bash git commit -m 失败"));
+        check("运行命令", BLUE, TaskCapsule.running("bash git commit -m 失败"));
         check("等待回答", AMBER, TaskCapsule.running("等待选择"));
         check("分析任务", BLUE, TaskCapsule.running(null));
     }

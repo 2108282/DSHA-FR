@@ -267,7 +267,7 @@ public final class OverlayStyleDialog {
                         return;
                     }
                     OverlayController.applyStyleNow(app);
-                    OverlayController.push(app, "preview", "text", "这是预览：AI 的回复会像这样流出来，调工具时会变成「⚙ 正在执行命令: ls -la」这种。");
+                    OverlayController.push(app, "preview", "text", "这是预览：AI 的回复会像这样流出来，调工具时会变成「⚙ 正在运行命令: ls -la」这种。");
                 })
                 .setNegativeButton("取消", null)
                 .show();
