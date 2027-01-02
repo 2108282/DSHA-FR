@@ -37,7 +37,7 @@ GUARD="$DSH_DIR/freezer-v1"
 CHILDREN="$GUARD/children"
 ALARM="$RUN_DIR/freezer.alarm"
 RESUMED="$RUN_DIR/freezer.resumed"
-WHITELIST_FILE="$RUN_DIR/idle-freeze-whitelist.conf"
+BLACKLIST_FILE="$RUN_DIR/idle-freeze-blacklist.conf"
 umask 077
 
 SCRIPT_PATH="/data/adb/dsha/scripts/idle-freezer.sh"
@@ -270,22 +270,23 @@ approval_pending() {
     return 0
 }
 
-# 每轮只加载一次自定义规则；整行首尾空白可省略，规则不作为 Shell 或正则执行。
-load_worker_whitelist() {
-    WORKER_WHITELIST=""
-    WHITELIST_ERROR=""
-    [ -e "$WHITELIST_FILE" ] || return 0
-    if [ ! -f "$WHITELIST_FILE" ] || [ ! -r "$WHITELIST_FILE" ]; then
-        WHITELIST_ERROR="白名单不是可读普通文件"
+# 每轮只加载一次黑名单规则；只有命中黑名单的直接子进程才会阻止冻结。
+# 不读取旧 idle-freeze-whitelist.conf，避免将原白名单语义反转成黑名单。
+load_worker_blacklist() {
+    WORKER_BLACKLIST=""
+    BLACKLIST_ERROR=""
+    [ -e "$BLACKLIST_FILE" ] || return 0
+    if [ -L "$BLACKLIST_FILE" ] || [ ! -f "$BLACKLIST_FILE" ] || [ ! -r "$BLACKLIST_FILE" ]; then
+        BLACKLIST_ERROR="黑名单不是可读普通文件，本轮阻止冻结"
         return 0
     fi
-    local bytes=$(wc -c < "$WHITELIST_FILE" 2>/dev/null)
-    case "$bytes" in ''|*[!0-9]*) WHITELIST_ERROR="无法读取白名单大小"; return 0 ;; esac
+    local bytes=$(wc -c < "$BLACKLIST_FILE" 2>/dev/null)
+    case "$bytes" in ''|*[!0-9]*) BLACKLIST_ERROR="无法读取黑名单大小，本轮阻止冻结"; return 0 ;; esac
     if [ "$bytes" -gt 16384 ]; then
-        WHITELIST_ERROR="白名单超过16KiB，已忽略全部自定义规则"
+        BLACKLIST_ERROR="黑名单超过16KiB，本轮阻止冻结"
         return 0
     fi
-    # awk 保留规则中的空格和正则字符；非法文件整体拒绝，不能只应用一部分。
+    # awk 保留规则中的空格和正则字符；非法文件整体拒绝并阻止冻结，避免静默漏拦。
     local parsed
     parsed=$(LC_ALL=C awk '
         { sub(/\r$/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
@@ -299,19 +300,19 @@ load_worker_whitelist() {
             rules=rules $0 "\n"
         }
         END { if (bad) exit 1; printf "%s", rules }
-    ' "$WHITELIST_FILE" 2>/dev/null)
+    ' "$BLACKLIST_FILE" 2>/dev/null)
     if [ "$?" -ne 0 ]; then
-        WHITELIST_ERROR="白名单格式无效，已忽略全部自定义规则"
+        BLACKLIST_ERROR="黑名单格式无效，本轮阻止冻结"
     else
-        WORKER_WHITELIST="$parsed"
+        WORKER_BLACKLIST="$parsed"
     fi
 }
 
-# 使用 NUL 分隔的 argv 精确匹配脚本路径，避免子串/通配符误放行其他工作。
-worker_whitelist_match() {
+# 使用 NUL 分隔的 argv 精确匹配脚本路径，避免子串/通配符误拦其他进程。
+worker_blacklist_match() {
     local cpid="$1" comm="$2" rule="" value=""
     MATCHED_WORKER_RULE=""
-    [ -n "$WORKER_WHITELIST" ] || return 1
+    [ -n "$WORKER_BLACKLIST" ] || return 1
     while IFS= read -r rule; do
         case "$rule" in
             name:*)
@@ -337,32 +338,10 @@ worker_whitelist_match() {
         esac
         MATCHED_WORKER_RULE="$rule"
         return 0
-    done <<FREEZER_WHITELIST_RULES
-$WORKER_WHITELIST
-FREEZER_WHITELIST_RULES
+    done <<FREEZER_BLACKLIST_RULES
+$WORKER_BLACKLIST
+FREEZER_BLACKLIST_RULES
     return 1
-}
-
-resident_worker() {
-    local pid="$1" comm="$2" arg child
-    proc_info "$pid" && [ "$PROC_PARENT" = "$MAIN_PID" ] || return 1
-    case "$comm" in
-        bash|sh|dash|zsh|fish)
-            case ",$TTYS," in *",$pid,"*) ;; *) return 1 ;; esac
-            [ "$PROC_TTY" != 0 ] && [ "$PROC_GROUP:$PROC_FOREGROUND" = "$pid:$pid" ] &&
-                same_exe "$pid" "/usr/bin/$comm" || return 1 ;;
-        *)
-            # 仅认指定二进制和 argv[1]，不依赖可被运行时改名的 /proc/PID/comm（如 Node 24 的 MainThread）。
-            arg=$(tr '\n' '\t' < "/proc/$pid/cmdline" 2>/dev/null | tr '\0' '\n' | sed -n '2p')
-            case "$arg" in
-                acp) same_exe "$pid" /root/.local/bin/agy || return 1 ;;
-                /opt/dsh-app/phone/relay.cjs) same_exe "$pid" /usr/local/bin/node || return 1 ;;
-                *) return 1 ;;
-            esac ;;
-    esac
-    # 即使前台回到 shell，自建后台作业仍不能被当成空终端。
-    child=$(pgrep -P "$pid" 2>/dev/null)
-    [ "$?" = 1 ] && [ -z "$child" ]
 }
 
 control_worker() {
@@ -373,13 +352,17 @@ control_worker() {
     return 1
 }
 
-# 检测主进程是否有活跃的工作子进程（排除僵尸进程 Z 与自身白名单）
+# 黑名单兜底：仅当主进程的直接子进程命中黑名单（或黑名单损坏/无法查询）时阻止冻结。
 has_active_workers() {
     ACTIVE_WORKER_COUNT=0
     ACTIVE_WORKER_DETAILS=""
-    IGNORED_WORKER_COUNT=0
-    IGNORED_WORKER_DETAILS=""
-    load_worker_whitelist
+    load_worker_blacklist
+    if [ -n "$BLACKLIST_ERROR" ]; then
+        ACTIVE_WORKER_DETAILS="$BLACKLIST_ERROR"
+        return 0
+    fi
+    # 黑名单为空时默认放行，无需逐个扫描子进程。
+    [ -n "$WORKER_BLACKLIST" ] || return 1
     local mpid="$1"
     [ -z "$mpid" ] && return 1
     local children rc
@@ -394,21 +377,15 @@ has_active_workers() {
         local cstat=$(sed 's/.*) //' "/proc/$cpid/stat" 2>/dev/null | cut -d ' ' -f1)
         if [ "$cstat" != "Z" ]; then
             local raw_comm=$(cat "/proc/$cpid/comm" 2>/dev/null)
-            resident_worker "$cpid" "$raw_comm" && continue
+            worker_blacklist_match "$cpid" "$raw_comm" || continue
             local comm=$(printf '%s' "$raw_comm" | tr '\n\r\t|' '    ' | cut -c1-80)
-            if worker_whitelist_match "$cpid" "$raw_comm"; then
-                IGNORED_WORKER_COUNT=$((IGNORED_WORKER_COUNT + 1))
-                if [ "$IGNORED_WORKER_COUNT" -le 8 ]; then
-                    IGNORED_WORKER_DETAILS="${IGNORED_WORKER_DETAILS}${IGNORED_WORKER_DETAILS:+; }PID=$cpid 进程=${comm:-未知} 规则=$MATCHED_WORKER_RULE"
-                fi
-                continue
-            fi
+            local safe_rule=$(printf '%s' "$MATCHED_WORKER_RULE" | tr '\n\r\t|' '    ')
             ACTIVE_WORKER_COUNT=$((ACTIVE_WORKER_COUNT + 1))
-            # 只保留前 8 个对象，避免常驻子进程较多时刷满日志。
+            # 只保留前 8 个对象，避免子进程较多时刷满日志。
             if [ "$ACTIVE_WORKER_COUNT" -le 8 ]; then
                 local exe=$(readlink "/proc/$cpid/exe" 2>/dev/null)
                 exe="${exe##*/}"
-                ACTIVE_WORKER_DETAILS="${ACTIVE_WORKER_DETAILS}${ACTIVE_WORKER_DETAILS:+; }PID=$cpid PPID=$mpid 状态=$cstat 进程=${comm:-未知} 可执行文件=${exe:-不可读}"
+                ACTIVE_WORKER_DETAILS="${ACTIVE_WORKER_DETAILS}${ACTIVE_WORKER_DETAILS:+; }PID=$cpid PPID=$mpid 状态=$cstat 进程=${comm:-未知} 可执行文件=${exe:-不可读} 规则=$safe_rule"
             fi
         fi
     done
@@ -418,12 +395,14 @@ has_active_workers() {
 workers_busy() {
     local busy=0
     has_active_workers "$MAIN_PID" && busy=1
-    if [ "$1" = report ]; then
-        [ -z "$WHITELIST_ERROR" ] || log_msg WHITELIST "$WHITELIST_ERROR | code=bad_rules"
-        [ "$IGNORED_WORKER_COUNT" = 0 ] || log_msg WHITELIST "白名单已忽略 $IGNORED_WORKER_COUNT 个子进程 | code=ignored | $IGNORED_WORKER_DETAILS"
-    fi
     [ "$busy" = 1 ] || return 1
-    log_msg CHECK "未冻结：存在工作子进程 | code=worker | 数量: $ACTIVE_WORKER_COUNT | $ACTIVE_WORKER_DETAILS"
+    if [ -n "$BLACKLIST_ERROR" ]; then
+        log_msg BLACKLIST "$BLACKLIST_ERROR | code=bad_rules"
+    elif [ "$ACTIVE_WORKER_COUNT" = 0 ]; then
+        log_msg CHECK "未冻结：工作子进程检查失败 | code=worker | $ACTIVE_WORKER_DETAILS"
+    else
+        log_msg CHECK "未冻结：命中黑名单工作子进程 | code=worker | 数量: $ACTIVE_WORKER_COUNT | $ACTIVE_WORKER_DETAILS"
+    fi
     return 0
 }
 

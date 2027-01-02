@@ -77,8 +77,7 @@ class FreezerProtocol(FreezerFixture):
         self.assertNotIn('wake_grace', log)
         self.assertNotIn('闲置 1 秒', log)
 
-    def test_invalid_snapshot_and_busy_agents_deny_even_if_whitelisted(self):
-        (self.root / 'idle-freeze-whitelist.conf').write_text('name:node\n')
+    def test_invalid_snapshot_and_busy_agents_deny_even_without_blacklist(self):
         self.process(70001, 'node', 'S', 'node')
         for fields in (dict(pid=123), dict(ticks=990), dict(stale=361), dict(stale=-5),
                        dict(ready=0), dict(active=1), dict(age=-10), dict(rev='0'),
@@ -105,6 +104,7 @@ class FreezerProtocol(FreezerFixture):
 
     def test_final_handshake_rejects_races(self):
         self.process(72009, 'new-worker', 'S', 'python')
+        (self.root / 'idle-freeze-blacklist.conf').write_text('name:new-worker\n')
         for reply in ('none', 'wrong', 'changed', 'work', 'approval', 'screen', 'child', 'mismatch'):
             with self.subTest(reply=reply):
                 self.reset(age=360)
@@ -238,46 +238,31 @@ class FreezerProtocol(FreezerFixture):
         self.reset(due=self.epoch + 901, version=45, ack=45)
         self.assertIn('code=frozen', self.run_shell())
 
-    def test_approved_service_must_have_exact_argv_and_binary(self):
-        for pid, cmd in enumerate(('agy acp', '/root/.local/bin/agy ask acp',
-                                   '/root/.local/bin/agy acp-extra', 'node /other/relay.cjs',
-                                   '/usr/local/bin/node /opt/dsh-app/phone/relay.cjs.other',
-                                   '/usr/local/bin/node /root/app/server.js',
-                                   '/usr/bin/python3 /opt/dsh-app/phone/relay.cjs',
-                                   '/usr/bin/python3 acp'), 71000):
-            comm = 'MainThread' if pid >= 71005 else Path(cmd.split()[0]).name
-            self.process(pid, comm, 'S', cmd)
-            with self.subTest(cmd=cmd, comm=comm):
-                self.assertIn('code=worker', self.run_shell(WORKERS=str(pid)))
-                self.assert_running()
+    def test_unlisted_services_and_node24_mainthread_freeze_together(self):
+        # 黑名单模式下未写入规则的常驻进程（如 ptc runtime、codex、relay、agy）默认放行并随主进程挂起
         self.process(73000, 'agy', 'S', '/root/.local/bin/agy acp --disable-telemetry')
-        self.assertIn('code=worker', self.run_shell(WORKERS='73000', NESTED='73001'))
-        self.assert_running()
-        self.assertIn('code=frozen', self.run_shell(WORKERS='73000'))
-        self.assertIn('-STOP 73000', self.events.read_text())
+        self.process(73002, 'MainThread', 'S', '/usr/local/bin/node /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-ptc-runtime-node/lib/process.js 134217728')
+        self.assertIn('code=frozen', self.run_shell(WORKERS='73000\n73002'))
+        events = self.events.read_text()
+        self.assertIn('-STOP 73000', events)
+        self.assertIn('-STOP 73002', events)
 
-    def test_node24_mainthread_relay_exempted_only_with_exact_binary_and_no_children(self):
-        # Node 24 将主线程 /proc/PID/comm 设为 MainThread，仍需按真实二进制与精确 argv[1] 识别常驻中继
-        self.process(73002, 'MainThread', 'S', '/usr/local/bin/node /opt/dsh-app/phone/relay.cjs /var/lib/dsh-app/phone/bridge.json')
-        self.assertIn('code=worker', self.run_shell(WORKERS='73002', NESTED='73003'))
+    def test_blacklisted_script_blocks_freeze_until_removed(self):
+        self.process(73002, 'MainThread', 'S', '/usr/local/bin/node /work/job.js')
+        (self.root / 'idle-freeze-blacklist.conf').write_text('script:/work/job.js\n')
+        self.assertIn('code=worker', self.run_shell(WORKERS='73002'))
         self.assert_running()
+        (self.root / 'idle-freeze-blacklist.conf').write_text('')
         self.assertIn('code=frozen', self.run_shell(WORKERS='73002'))
         self.assertIn('-STOP 73002', self.events.read_text())
 
-    def test_terminal_requires_valid_idle_pid_foreground_and_no_children(self):
-        self.process(73000, 'bash', 'S', 'bash')
-        self.run_shell(WORKERS='73000')
+    def test_final_recheck_rolls_back_if_blacklisted_child_appears_after_stop(self):
+        self.process(72009, 'new-worker', 'S', 'python')
+        (self.root / 'idle-freeze-blacklist.conf').write_text('name:new-worker\n')
+        self.reset(age=360)
+        self.run_shell(REPLY='child', SCREEN_OFF='1')
         self.assert_running()
-        self.reset(ttys='73000')
-        self.run_shell(WORKERS='73000', NESTED='73001')
-        self.assert_running()
-        stat = self.proc / '73000/stat'
-        base = stat.read_text()
-        stat.write_text(base.replace(' 1 73000 ', ' 1 75123 '))
-        self.run_shell(WORKERS='73000')
-        self.assert_running()
-        stat.write_text(base)
-        self.assertIn('code=frozen', self.run_shell(WORKERS='73000'))
+        self.assertNotIn('storage', self.events.read_text())
 
     def test_manual_test_and_already_paused_children(self):
         self.process(74000, 'bash', 'T', 'bash')
@@ -492,9 +477,10 @@ class FreezerProtocol(FreezerFixture):
         self.assert_running()
         self.assertIn('code=screen_unknown', self.log.read_text())
 
-    def test_stale_lan_pid_does_not_exempt_worker(self):
+    def test_stale_lan_pid_does_not_exempt_blacklisted_worker(self):
         self.process(71000, 'node', 'S', '/usr/local/bin/node /work/my-script.js')
         (self.root / 'lan-proxy.pid').write_text('71000')
+        (self.root / 'idle-freeze-blacklist.conf').write_text('script:/work/my-script.js\n')
         self.run_shell(WORKERS='71000')
         self.assert_running()
 

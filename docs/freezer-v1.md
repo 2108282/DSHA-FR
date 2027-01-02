@@ -42,7 +42,11 @@ Android 单静默 RTC_WAKEUP 闹钟于 `due_ms-300000` 触发，广播核对持�
 
 ## 日志
 
-`[YYYY-MM-DD HH:mm:ss] [ACTION] 简短中文结果及原因 | code=固定小写原因码 | 其他已脱敏技术详情`。兼容 CHECK、FREEZE、WAKE、DEAD、START、WHITELIST、STORAGE、FREEZE_TEST，新增 PLAN、ALARM、ERROR。不得记录 token、任务正文、原始命令或完整会话。
+`[YYYY-MM-DD HH:mm:ss] [ACTION] 简短中文结果及原因 | code=固定小写原因码 | 其他已脱敏技术详情`。兼容 CHECK、FREEZE、WAKE、DEAD、START、WHITELIST、BLACKLIST、STORAGE、FREEZE_TEST，新增 PLAN、ALARM、ERROR。不得记录 token、任务正文、原始命令或完整会话。
+
+### 子进程黑名单兜底
+
+`idle-freeze-blacklist.conf` 位于 `$RUN_DIR`（宿主 `/data/adb/dsha/run/idle-freeze-blacklist.conf`），仅当 Host 侧第一关已判定空闲后检查直接子进程。未写入黑名单的进程默认放行冻结（冻结时仍随主进程一起挂起并记录于 `$GUARD/children`），只有精确命中 `name:<comm>` 或 `script:</abs/path>` 规则的进程才会以 `code=worker` 阻止冻结。为避免旧配置语义反转，不再读取 `idle-freeze-whitelist.conf`。若黑名单文件损坏、不可读、超过 16 KiB 或含非法规则，本轮以 `BLACKLIST` / `code=bad_rules` 阻止冻结。
 
 ## 时钟校准与能力检测
 

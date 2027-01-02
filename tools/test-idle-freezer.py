@@ -47,7 +47,7 @@ FREEZER_PID_FILE="$RUN_DIR/freezer.pid"
 PID_FILE="$RUN_DIR/dsh.pid"
 STATE_FILE="$RUN_DIR/freezer.state"
 ENABLED_FILE="$RUN_DIR/enabled"
-WHITELIST_FILE="$RUN_DIR/idle-freeze-whitelist.conf"
+BLACKLIST_FILE="$RUN_DIR/idle-freeze-blacklist.conf"
 CONTROL_LOCK="$RUN_DIR/control.lock"
 GUARD="$RUN_DIR/freezer-v1"
 CHILDREN="$GUARD/children"
@@ -190,72 +190,91 @@ class IdleFreezerTest(FreezerFixture):
             self.assertNotIn('secret', log)
             self.assertNotIn('-STOP', self.events.read_text())
 
-    def test_workers_include_waiting_exclude_zombie_and_relay(self):
+    def blacklist(self, text):
+        (self.root / 'idle-freeze-blacklist.conf').write_text(text)
+
+    def test_unlisted_workers_allow_freeze_and_legacy_whitelist_ignored(self):
+        self.process(70001, 'MainThread', 'S', '/usr/local/bin/node /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-ptc-runtime-node/lib/process.js 134217728')
+        self.process(70002, 'codex', 'S', '/usr/local/bin/codex app-server')
+        self.process(70003, 'python3', 'S', 'python3 worker.py')
+        (self.root / 'idle-freeze-whitelist.conf').write_text('name:MainThread\nname:codex\nname:python3\n')
+        log = self.run_shell(WORKERS='70001\n70002\n70003')
+        self.assertIn('code=frozen', log)
+        self.assertIn('-STOP 55555', self.events.read_text())
+        self.assertNotIn('code=worker', log)
+
+    def test_blacklisted_workers_include_waiting_exclude_zombie_and_control(self):
         self.process(70001, 'build (worker)', 'S', 'python3 secret-script --token secret-value')
         self.process(70002, 'zombie', 'Z', 'dead')
-        self.process(70003, 'node', 'S', '/usr/local/bin/node /opt/dsh-app/phone/relay.cjs')
-        self.process(70005, 'MainThread', 'S', '/usr/local/bin/node /opt/dsh-app/phone/relay.cjs /var/lib/dsh-app/phone/bridge.json')
+        self.process(70003, 'node', 'S', '/usr/local/bin/node /root/.dsh/dsha-lan-proxy.js')
         self.process(70004, 'paused', 'T', 'bash')
-        log = self.run_shell(WORKERS='70001\n70002\n70003\n70005\n70004\n')
+        (self.root / 'lan-proxy.pid').write_text('70003')
+        self.blacklist('name:build (worker)\nname:zombie\nname:node\nname:paused\n')
+        log = self.run_shell(WORKERS='70001\n70002\n70003\n70004\n')
         self.assertIn('数量: 2', log)
         self.assertIn('PID=70001 PPID=55555 状态=S 进程=build (worker)', log)
+        self.assertIn('规则=name:build (worker)', log)
         self.assertIn('PID=70004 PPID=55555 状态=T', log)
         self.assertNotIn('70002', log)
         self.assertNotIn('70003', log)
-        self.assertNotIn('70005', log)
         self.assertNotIn('secret', log)
+        self.assertNotIn('-STOP', self.events.read_text())
 
-    def test_worker_log_cap_and_whitelist(self):
+    def test_worker_log_cap_with_blacklist(self):
         self.process(71000, 'node', 'S', '/usr/local/bin/node /root/.dsh/dsha-lan-proxy.js')
         for pid in range(71001, 71011):
             self.process(pid, 'worker', 'S', 'sh')
         (self.root / 'lan-proxy.pid').write_text('71000')
+        self.blacklist('name:node\nname:worker\n')
         log = self.run_shell(WORKERS='\n'.join(map(str, range(71000, 71011))))
         self.assertIn('数量: 10', log)
         self.assertNotIn('PID=71000', log)
         self.assertIn('PID=71008', log)
         self.assertNotIn('PID=71009', log)
 
-    def whitelist(self, text):
-        (self.root / 'idle-freeze-whitelist.conf').write_text(text)
-
-    def test_exact_name_whitelist(self):
-        self.process(72001, 'bridge', 'S', 'node')
-        self.process(72002, 'bridge-extra', 'S', 'node')
-        self.whitelist('# only this name\n name:bridge \n')
+    def test_exact_name_blacklist(self):
+        self.process(72001, 'build', 'S', 'node')
+        self.process(72002, 'build-extra', 'S', 'node')
+        self.blacklist('# only this name\n name:build \n')
         log = self.run_shell(WORKERS='72001\n72002')
-        self.assertIn('规则=name:bridge', log)
         self.assertIn('数量: 1', log)
-        self.assertIn('PID=72002 PPID=55555', log)
+        self.assertIn('PID=72001 PPID=55555', log)
+        self.assertIn('规则=name:build', log)
+        self.assertNotIn('PID=72002', log)
+        self.assertNotIn('-STOP', self.events.read_text())
 
     def test_script_argv_exact_with_spaces_and_metacharacters(self):
         self.process(72001, 'node', 'S', 'node')
         self.process(72002, 'node', 'S', 'node')
-        script = '/work dir/bridge[1]$x.cjs'
+        script = '/work dir/job[1]$x.cjs'
         (self.proc / '72001/cmdline').write_bytes(b'node\0' + script.encode() + b'\0')
         (self.proc / '72002/cmdline').write_bytes(b'node\0' + (script + '.other').encode() + b'\0')
-        self.whitelist('script:' + script)
+        self.blacklist('script:' + script)
         log = self.run_shell(WORKERS='72001\n72002')
-        self.assertIn('PID=72001 进程=node 规则=script:' + script, log)
-        self.assertIn('PID=72002 PPID=55555', log)
+        self.assertIn('数量: 1', log)
+        self.assertIn('PID=72001 PPID=55555', log)
+        self.assertIn('规则=script:' + script, log)
+        self.assertNotIn('PID=72002', log)
+        self.assertNotIn('-STOP', self.events.read_text())
 
     def test_busybox_awk_exact_argv_compatibility(self):
         import shutil
         if not shutil.which('busybox'):
             self.skipTest('busybox unavailable')
-        self.process(72001, 'node', 'S', 'node /srv/relay-extra.cjs')
-        self.whitelist('script:/srv/relay-extra.cjs\n')
+        self.process(72001, 'node', 'S', 'node /srv/long-job.cjs')
+        self.blacklist('script:/srv/long-job.cjs\n')
         self.setup += '\nawk() { busybox awk "$@"; }\n'
         log = self.run_shell(WORKERS='72001')
-        self.assertIn('规则=script:/srv/relay-extra.cjs', log)
-        self.assertNotIn('存在非白名单', log)
+        self.assertIn('规则=script:/srv/long-job.cjs', log)
+        self.assertIn('code=worker', log)
+        self.assertNotIn('-STOP', self.events.read_text())
 
     def test_invalid_rule_and_control_bytes_rejected(self):
         for text in ('name:', 'name:node/foo', 'script:relative', 'shell:node',
                      'name:no\tde', 'name:no\x00de', 'name:' + 'x' * 81):
             with self.subTest(rule=repr(text)):
-                self.whitelist(text)
-                result = self.run_shell('load_worker_whitelist; printf "%s|%s" "$WHITELIST_ERROR" "$WORKER_WHITELIST"')
+                self.blacklist(text)
+                result = self.run_shell('load_worker_blacklist; printf "%s|%s" "$BLACKLIST_ERROR" "$WORKER_BLACKLIST"')
                 self.assertIn('格式无效', result)
                 self.assertTrue(result.endswith('|'))
 
@@ -263,46 +282,56 @@ class IdleFreezerTest(FreezerFixture):
         self.process(72001, 'node', 'S', 'node')
         payload = '/srv/$(touch SHOULD_NOT_EXIST);`id`\\x.cjs'
         (self.proc / '72001/cmdline').write_bytes(b'node\0' + payload.encode() + b'\0')
-        self.whitelist('script:' + payload)
+        self.blacklist('script:' + payload)
         log = self.run_shell(WORKERS='72001')
         self.assertIn('规则=script:' + payload, log)
         self.assertFalse((self.root / 'SHOULD_NOT_EXIST').exists())
 
-    def test_bad_file_never_partially_whitelists(self):
-        self.process(72001, 'bridge', 'S', 'node')
-        self.whitelist('name:bridge\nunknown:node\n')
+    def test_bad_file_fails_closed_and_blocks_freeze(self):
+        self.process(72001, 'build', 'S', 'node')
+        self.blacklist('name:build\nunknown:node\n')
         log = self.run_shell(WORKERS='72001')
         self.assertIn('格式无效', log)
-        self.assertIn('PID=72001 PPID=55555', log)
-        self.assertNotIn('规则=name:bridge', log)
+        self.assertIn('code=bad_rules', log)
+        self.assertIn('[BLACKLIST]', log)
+        self.assertNotIn('-STOP', self.events.read_text())
 
-    def test_whitelist_size_and_rule_count_limits(self):
-        for rules in ('#' + 'x' * 16384, 'name:bridge\n' * 129, 'script:/' + 'x' * 510):
+    def test_symlink_blacklist_fails_closed(self):
+        real = self.root / 'real.conf'
+        real.write_text('name:build\n')
+        (self.root / 'idle-freeze-blacklist.conf').symlink_to(real)
+        log = self.run_shell()
+        self.assertIn('code=bad_rules', log)
+        self.assertNotIn('-STOP', self.events.read_text())
+
+    def test_blacklist_size_and_rule_count_limits(self):
+        for rules in ('#' + 'x' * 16384, 'name:build\n' * 129, 'script:/' + 'x' * 510):
             with self.subTest(size=len(rules)):
-                self.whitelist(rules)
-                output = self.run_shell('load_worker_whitelist; printf "%s|%s" "$WHITELIST_ERROR" "$WORKER_WHITELIST"')
-                self.assertIn('白名单', output)
+                self.blacklist(rules)
+                output = self.run_shell('load_worker_blacklist; printf "%s|%s" "$BLACKLIST_ERROR" "$WORKER_BLACKLIST"')
+                self.assertIn('黑名单', output)
                 self.assertTrue(output.endswith('|'))
 
     def test_crlf_empty_and_comment_rules(self):
-        self.process(72001, 'bridge', 'S', 'node')
-        self.whitelist('  # comment\r\n\tname:bridge\t\r\n\r\n')
+        self.process(72001, 'build', 'S', 'node')
+        self.blacklist('  # comment\r\n\tname:build\t\r\n\r\n')
         log = self.run_shell(WORKERS='72001')
-        self.assertIn('规则=name:bridge', log)
-        self.assertIn('-STOP 55555', self.events.read_text())
+        self.assertIn('规则=name:build', log)
+        self.assertIn('code=worker', log)
+        self.assertNotIn('-STOP', self.events.read_text())
 
-    def test_whitelist_is_reloaded_each_check(self):
-        self.process(72001, 'bridge', 'S', 'node')
-        self.whitelist('name:bridge')
+    def test_blacklist_is_reloaded_each_check(self):
+        self.process(72001, 'build', 'S', 'node')
+        self.blacklist('name:build')
         result = self.run_shell('''
 WORKERS=72001
 has_active_workers 55555
-printf '%s:%s\\n' "$ACTIVE_WORKER_COUNT" "$IGNORED_WORKER_COUNT"
-printf '' > "$WHITELIST_FILE"
+printf '%s\\n' "$ACTIVE_WORKER_COUNT"
+printf '' > "$BLACKLIST_FILE"
 has_active_workers 55555
-printf '%s:%s\\n' "$ACTIVE_WORKER_COUNT" "$IGNORED_WORKER_COUNT"
+printf '%s\\n' "$ACTIVE_WORKER_COUNT"
 ''')
-        self.assertEqual(result, '0:1\n1:0\n')
+        self.assertEqual(result, '1\n0\n')
 
     def test_idle_still_reaches_freeze_decision(self):
         self.assertIn('code=frozen', self.run_shell())
