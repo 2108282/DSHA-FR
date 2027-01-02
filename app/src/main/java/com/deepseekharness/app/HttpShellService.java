@@ -2117,6 +2117,10 @@ public final class HttpShellService {
             case "qwen"     -> R.drawable.ic_model_qwen;
             case "kimi"     -> R.drawable.ic_model_kimi;
             case "glm"      -> R.drawable.ic_model_glm;
+            case "mimo"     -> R.drawable.ic_model_mimo;
+            case "hunyuan"  -> R.drawable.ic_model_hunyuan;
+            case "meta"     -> R.drawable.ic_model_meta;
+            case "minimax"  -> R.drawable.ic_model_minimax;
             default         -> R.drawable.ic_whale_logo;
         };
     }
@@ -2162,6 +2166,10 @@ public final class HttpShellService {
             case "kimi"     -> 0.96f; // 原图 86%×83% → 约 83%×80%
             case "glm"      -> 1.00f; // 原图 90%×75% → 约 90%×75%
             case "deepseek" -> 1.00f; // 原图 92%×68% → 约 92%×68%
+            case "hunyuan"  -> 0.92f; // 原图 91%×91% → 约 83%×83%
+            case "minimax"  -> 0.98f; // 原图 92%×77% → 约 90%×75%
+            case "meta"     -> 1.00f; // 原图 92%×61% → 约 92%×61%
+            case "mimo"     -> 0.92f; // 原图 91%×91% → 约 83%×83%
             default         -> 0.96f; // 原版鲸鱼 97%×73% → 约 93%×70%
         };
     }

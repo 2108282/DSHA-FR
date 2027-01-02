@@ -24,11 +24,18 @@ final class ModelBrand {
     static final ModelBrand QWEN     = new ModelBrand("qwen",     "Qwen",   "#8B7CFF");
     static final ModelBrand KIMI     = new ModelBrand("kimi",     "Kimi",   "#4DA6FF");
     static final ModelBrand GLM      = new ModelBrand("glm",      "GLM",    "#5B8CFF");
+    static final ModelBrand MIMO     = new ModelBrand("mimo",     "MiMo",    "#FF6900");
+    static final ModelBrand HUNYUAN  = new ModelBrand("hunyuan",  "混元",    "#29B6F6");
+    static final ModelBrand META     = new ModelBrand("meta",     "Meta",    "#1C8BFF");
+    static final ModelBrand MINIMAX  = new ModelBrand("minimax",  "Mnimax",  "#F23F5D");
 
     private static final Pattern OPENAI_O_SERIES = Pattern.compile("(?:^|[^a-z0-9])o[134](?:[-_.]|$|[^a-z0-9])");
     private static final Pattern DS_PREFIX = Pattern.compile("(?:^|[^a-z0-9])ds[-_](?:r1|v\\d|chat|reasoner|coder)");
     private static final Pattern GPT_WORD = Pattern.compile("(?:^|[^a-z0-9])(?:gpt|chatgpt)(?:[-_\\d]|$)");
     private static final Pattern GLM_WORD = Pattern.compile("(?:^|[^a-z0-9])(?:chatglm|glm)(?:[-_\\d]|$)");
+    private static final Pattern MIMO_WORD = Pattern.compile("(?:^|[^a-z0-9])(?:xiaomi[-_]?mimo|mimo)(?:[-_.\\d]|$|[^a-z0-9])");
+    private static final Pattern HY_PREFIX = Pattern.compile("(?:^|[^a-z0-9])hy[-_]?\\d");
+    private static final Pattern META_WORD = Pattern.compile("(?:^|[^a-z0-9])(?:meta[-_]?ai|codellama|llama)(?:[-_.\\d]|$|[^a-z0-9])");
 
     private static String clean(String value) {
         return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
@@ -44,6 +51,10 @@ final class ModelBrand {
         if (vendor.equals("qwen") || vendor.contains("dashscope") || vendor.contains("tongyi") || vendor.equals("alibaba")) return QWEN;
         if (vendor.equals("moonshot") || vendor.equals("moonshotai") || vendor.contains("kimi")) return KIMI;
         if (vendor.equals("zhipu") || vendor.equals("zhipuai") || vendor.equals("bigmodel") || vendor.equals("zai") || vendor.equals("z-ai") || vendor.equals("glm")) return GLM;
+        if (vendor.equals("mimo") || vendor.equals("xiaomi") || vendor.contains("xiaomimimo") || vendor.startsWith("xiaomi-") || vendor.startsWith("xiaomi_") || vendor.startsWith("mimo-") || vendor.startsWith("mimo_")) return MIMO;
+        if (vendor.equals("hunyuan") || vendor.equals("tencent") || vendor.startsWith("tencent-") || vendor.startsWith("tencent_") || vendor.startsWith("hunyuan-") || vendor.contains("hunyuan")) return HUNYUAN;
+        if (vendor.equals("meta") || vendor.equals("meta-llama") || vendor.equals("metaai") || vendor.equals("meta-ai") || vendor.startsWith("meta-") || vendor.startsWith("meta_") || vendor.equals("llama")) return META;
+        if (vendor.equals("minimax") || vendor.startsWith("minimax-") || vendor.startsWith("minimax_") || vendor.equals("hailuo")) return MINIMAX;
         return null;
     }
 
@@ -62,6 +73,10 @@ final class ModelBrand {
         if (model.contains("qwen") || model.contains("qwq") || model.contains("tongyi")) return QWEN;
         if (model.contains("kimi") || model.contains("moonshot")) return KIMI;
         if (GLM_WORD.matcher(model).find() || model.contains("zhipu")) return GLM;
+        if (MIMO_WORD.matcher(model).find()) return MIMO;
+        if (model.contains("hunyuan") || HY_PREFIX.matcher(model).find()) return HUNYUAN;
+        if (META_WORD.matcher(model).find()) return META;
+        if (model.contains("minimax") || model.contains("abab") || model.contains("hailuo")) return MINIMAX;
         return null;
     }
 
@@ -88,11 +103,11 @@ final class ModelBrand {
         return (brand != null ? brand : DEFAULT).color;
     }
 
-    /** 是否属于左侧较短的品牌组（Qwen/GLM/Grok/Kimi/GPT）：右侧不补 •，且完成/失败缩写为 4 字。 */
+    /** 是否属于左侧较短的品牌组（GPT/混元/GLM/Kimi/Grok/Meta/MiMo/Qwen）：右侧不补 •，且完成/失败缩写为 4 字。 */
     static boolean isShortBrand(ModelBrand brand) {
         if (brand == null) return false;
         return switch (brand.id) {
-            case "qwen", "glm", "grok", "kimi", "gpt" -> true;
+            case "qwen", "glm", "grok", "kimi", "gpt", "mimo", "hunyuan", "meta" -> true;
             default -> false;
         };
     }
